@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["declarative_basic"],
+  "pages": [
+    {
+      "id": "calendar",
+      "title": "版本日历",
+      "description": "明日方舟当前活动、内容更新节点与卡池（含卫戍寻访等特殊卡池）。数据来自 PRTS Wiki 的活动一览、卡池一览与活动公告，每 60 秒自动刷新一次。",
+      "placement": "sidebar",
+      "icon": "chart",
+      "auto_refresh": true,
+      "poll_interval_seconds": 60,
+      "queries": {
+        "cal": {
+          "api": "arknights_calendar",
+          "version": "1"
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 4,
+          "children": [
+            {
+              "type": "stat",
+              "label": "进行中活动",
+              "value": {"scope": "query", "source": "cal", "field": "stats.current"}
+            },
+            {
+              "type": "stat",
+              "label": "即将开启",
+              "value": {"scope": "query", "source": "cal", "field": "stats.upcoming"}
+            },
+            {
+              "type": "stat",
+              "label": "近两周刚结束",
+              "value": {"scope": "query", "source": "cal", "field": "stats.ended"}
+            },
+            {
+              "type": "stat",
+              "label": "当前卡池",
+              "value": {"scope": "query", "source": "cal", "field": "stats.banners"}
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "进行中活动",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "activities.current"},
+              "columns": [
+                {"field": "name", "label": "活动"},
+                {"field": "kind", "label": "类型"},
+                {"field": "span", "label": "时间"},
+                {"field": "left", "label": "剩余"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "活动内容更新（EX 关卡、赛季序列等）",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "phases"},
+              "columns": [
+                {"field": "activity", "label": "活动"},
+                {"field": "title", "label": "内容"},
+                {"field": "start", "label": "开放时间"},
+                {"field": "left", "label": "状态"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "即将开启",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "activities.upcoming"},
+              "columns": [
+                {"field": "name", "label": "活动"},
+                {"field": "kind", "label": "类型"},
+                {"field": "start", "label": "开始"},
+                {"field": "end", "label": "结束"},
+                {"field": "left", "label": "还有"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "刚结束（近两周）",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "activities.ended"},
+              "columns": [
+                {"field": "name", "label": "活动"},
+                {"field": "kind", "label": "类型"},
+                {"field": "span", "label": "时间"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "当前卡池",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "banners.current"},
+              "columns": [
+                {"field": "name", "label": "卡池"},
+                {"field": "series", "label": "系列"},
+                {"field": "end", "label": "结束"},
+                {"field": "left", "label": "剩余"},
+                {"field": "six", "label": "六星"},
+                {"field": "five", "label": "五星"},
+                {"field": "note", "label": "说明"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "即将开启的卡池",
+          "children": [
+            {
+              "type": "table",
+              "value": {"scope": "query", "source": "cal", "field": "banners.upcoming"},
+              "columns": [
+                {"field": "name", "label": "卡池"},
+                {"field": "series", "label": "系列"},
+                {"field": "start", "label": "开始"},
+                {"field": "end", "label": "结束"},
+                {"field": "left", "label": "还有"}
+              ]
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "label": "数据时间",
+          "value": {"scope": "query", "source": "cal", "field": "updated"},
+          "format": "plain"
+        }
+      ]
+    }
+  ]
+}

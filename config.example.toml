@@ -1,0 +1,97 @@
+# 憧憬成为明日方舟糕手 —— 配置示例
+# 复制为 config.toml 后按需修改；MaiBot 也会根据 manifest 自动生成可编辑的表单。
+# 注意：[plugin] 是 MaiBot 的保留节，必须存在且带 config_version，缺了会配置校验失败。
+
+[plugin]
+# 是否启用插件
+enabled = true
+# 配置结构版本号，请勿随意修改（改配置结构时才递增）
+config_version = "2.4.4"
+
+[basic]
+# 指令前缀，可配多个；大小写不敏感。留空数组则完全依赖大模型工具调用
+command_prefixes = ["#ark", "/ark", "ark"]
+# 群聊里没带前缀、但话题明确是明日方舟时是否自动作答
+group_auto_reply = true
+# 数据缓存目录，留空 = <插件目录>/data/cache
+cache_dir = ""
+# 是否在日志中记录每次查询
+log_queries = false
+# 有人发「公开招募」界面截图时，自动识别标签并生成组合可能性图
+scan_recruit_image = true
+
+[render]
+# 是否发送干员数据卡图片
+send_image = true
+# 卡片宽度（像素），600 ~ 2000
+max_width = 1080
+# 单次渲染 + 取图总超时（秒），超时降级为纯文本
+timeout_sec = 45.0
+# 发图失败时降级为纯文本数值摘要
+text_fallback = true
+
+[data]
+# PRTS wiki 缓存有效期（小时）
+prts_ttl_hours = 168.0
+# 企鹅物流掉率缓存有效期（小时）
+drops_ttl_hours = 6.0
+# 一图流估值缓存有效期（小时）
+yituliu_ttl_hours = 12.0
+# 一图流材料估值取样量，不得小于 50
+sample_size = 300
+# 企鹅物流掉率统计的最小样本量（太小的样本不可靠）
+min_samples = 30
+# 刷材料推荐里是否包含活动关卡
+include_event_stages = true
+
+[sync]
+# 是否开启后台定时更新数据
+enabled = true
+# 每隔多少小时更新一次（1~720；常用 6 / 12 / 24 / 168）
+interval_hours = 24
+# 插件启动时，若距上次更新已超过间隔则立即更新一次
+run_on_start = true
+
+[broadcast]
+# 是否开启「活动即将结束」的主动播报
+enabled = true
+# 播报白名单群：只往这些群里主动推提醒（每行一个群号，可发「#ark 状态」查）
+group_ids = []
+# 活动结束前一天的几点之后才开始播报（0~23，默认 16 = 下午四点）
+at_hour = 16
+# 离结束只剩多少小时以内才提醒（1~168，默认 24 = 前一天）
+hours_before = 24
+# 卡池到期是否也提醒
+include_banners = true
+# 播报用的平台名，用于推算群会话号（一般不用改）
+platform = "qq"
+# 用人设语气补一段文字播报（关掉就发固定格式的清单）
+persona = true
+# 人设文案生成超时（秒），超时用固定文案
+timeout_sec = 30.0
+
+[permission]
+# 管理员 QQ 号（不受黑白名单限制）
+admin_users = []
+
+[access]
+# 名单模式：off 不限制 / whitelist 只有名单内可用 / blacklist 名单内不可用
+mode = "off"
+# 是否允许私聊使用
+allow_private = true
+# 是否允许群聊使用
+allow_group = true
+# 管理员是否无视名单（建议保持 true，否则自己也用不了）
+admin_bypass = true
+# 群聊白名单（填群号；mode = whitelist 时生效，只管群聊）
+group_whitelist = []
+# 群聊黑名单（填群号；任何模式下都生效，只管群聊）
+group_blacklist = []
+# 私聊白名单（填 QQ 号；mode = whitelist 时生效，只管私聊）
+private_whitelist = []
+# 私聊黑名单（填 QQ 号；任何模式下都生效，只管私聊）
+private_blacklist = []
+# 全局用户黑名单（填 QQ 号；群里私聊都屏蔽，优先级最高）
+user_blacklist = []
+# 被拒绝时的回复文案；留空 = 静默不理
+refused_hint = ""

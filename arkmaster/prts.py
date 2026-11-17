@@ -1,0 +1,314 @@
+"""PRTS 明日方舟 Wiki 数据访问层。
+
+三件套：
+
+* ``action=query&list=search``        —— 关键词模糊搜索
+* ``action=query&redirects=1``        —— 解析社区维护的绰号重定向（如 小羊 → 艾雅法拉）
+* ``action=parse&prop=wikitext``      —— 取结构化 wikitext（干员数值的唯一数据源）
+* ``action=cargoquery``               —— 结构化表格查询（干员索引、材料索引）
+
+所有网络结果都落磁盘缓存，插件重启后可直接离线出图。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from . import net
+from .model import Operator, parse_operator
+
+API = "https://prts.wiki/api.php"
+
+# 不是干员页面的常见命名空间/特殊页，解析时直接跳过
+_SKIP_TITLE_RE = re.compile(r"^(分类|模板|文件|帮助|Widget|模块|MediaWiki|特殊)[:：]")
+
+
+class PrtsError(RuntimeError):
+    pass
+
+
+class Prts:
+    """PRTS 访问器。
+
+    :param cache_dir: 磁盘缓存目录，``None`` 表示只做内存缓存
+    :param ttl: 缓存有效期（秒），默认 7 天
+    """
+
+    def __init__(self, cache_dir: Optional[str] = None, ttl: float = 7 * 86400) -> None:
+        self.cache_dir = cache_dir
+        self.ttl = ttl
+        self._mem: Dict[str, Any] = {}
+        self._mem_ts: Dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._chars: Optional[List[Dict[str, Any]]] = None
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+
+    # ------------------------------------------------------------ 底层
+    def _cache_path(self, key: str) -> Optional[str]:
+        if not self.cache_dir:
+            return None
+        h = hashlib.sha1(key.encode("utf-8")).hexdigest()
+        return os.path.join(self.cache_dir, "prts", h[:2], h + ".json")
+
+    def _cache_read(self, key: str, ignore_ttl: bool = False) -> Any:
+        with self._lock:
+            ts = self._mem_ts.get(key)
+            if ts is not None and (ignore_ttl or time.time() - ts <= self.ttl):
+                return self._mem[key]
+        path = self._cache_path(key)
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    blob = json.load(fh)
+                if ignore_ttl or time.time() - blob.get("ts", 0) <= self.ttl:
+                    with self._lock:
+                        self._mem[key] = blob["data"]
+                        self._mem_ts[key] = blob.get("ts", 0)
+                    return blob["data"]
+            except Exception:
+                pass
+        return None
+
+    def _cache_write(self, key: str, data: Any) -> None:
+        with self._lock:
+            self._mem[key] = data
+            self._mem_ts[key] = time.time()
+        path = self._cache_path(key)
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": time.time(), "data": data}, fh, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def api(self, params: Dict[str, Any], cache_key: Optional[str] = None,
+            ignore_ttl: bool = False) -> Dict[str, Any]:
+        params = dict(params)
+        params.setdefault("format", "json")
+        key = cache_key or (API + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False))
+        hit = self._cache_read(key, ignore_ttl)
+        if hit is not None:
+            return hit
+        try:
+            data = net.fetch_json(API, params=params)
+        except Exception as exc:
+            stale = self._cache_read(key, ignore_ttl=True)
+            if stale is not None:
+                return stale
+            raise PrtsError(f"PRTS 请求失败：{exc}") from exc
+        self._cache_write(key, data)
+        return data
+
+    # ------------------------------------------------------------ 搜索
+    def search(self, query: str, limit: int = 10) -> List[str]:
+        data = self.api({
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "srlimit": limit,
+            "srnamespace": 0,
+        })
+        return [h.get("title", "") for h in (data.get("query", {}) or {}).get("search", []) or []]
+
+    def resolve(self, query: str) -> Optional[str]:
+        """把用户输入解析成 PRTS 页面标题（先重定向，再搜索）。"""
+        query = (query or "").strip()
+        if not query:
+            return None
+        data = self.api({
+            "action": "query",
+            "titles": query,
+            "redirects": 1,
+            "converttitles": 1,
+        })
+        q = data.get("query") or {}
+        pages = q.get("pages") or {}
+        for _pid, page in pages.items():
+            title = page.get("title") or ""
+            if title and not page.get("missing") and not _SKIP_TITLE_RE.match(title):
+                return title
+        for title in self.search(query, limit=1):
+            if not _SKIP_TITLE_RE.match(title):
+                return title
+        return None
+
+    # ------------------------------------------------------------ wikitext
+    def wikitext(self, page: str, ignore_ttl: bool = False) -> str:
+        key = f"wikitext:{page}"
+        hit = self._cache_read(key, ignore_ttl)
+        if hit is not None:
+            return hit
+        data = self.api(
+            {"action": "parse", "page": page, "prop": "wikitext", "formatversion": 2},
+            cache_key=key,
+            ignore_ttl=ignore_ttl,
+        )
+        if "error" in data:
+            raise PrtsError(f"PRTS 页面解析失败：{data['error'].get('info')}")
+        text = (data.get("parse") or {}).get("wikitext") or ""
+        if not text:
+            raise PrtsError(f"PRTS 页面没有 wikitext：{page}")
+        self._cache_write(key, text)
+        return text
+
+    # ------------------------------------------------------------ Cargo
+    def cargo(self, tables: str, fields: str, where: str = "", limit: int = 50,
+              order_by: str = "", group_by: str = "") -> List[Dict[str, Any]]:
+        params = {
+            "action": "cargoquery",
+            "tables": tables,
+            "fields": fields,
+            "limit": limit,
+        }
+        if where:
+            params["where"] = where
+        if order_by:
+            params["order_by"] = order_by
+        if group_by:
+            params["group_by"] = group_by
+        data = self.api(params)
+        if "error" in data:
+            raise PrtsError(f"PRTS Cargo 查询失败：{data['error'].get('info')}")
+        return [row.get("title", {}) for row in data.get("cargoquery", []) or []]
+
+    # ------------------------------------------------------------ 干员
+    def all_chars(self, refresh: bool = False) -> List[Dict[str, Any]]:
+        """全部干员索引（Cargo chara 表），用于绰号/模糊匹配。"""
+        if self._chars is not None and not refresh:
+            return self._chars
+        try:
+            rows = self.cargo(
+                "chara",
+                "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org",
+                limit=1000,
+            )
+        except Exception:
+            rows = []
+        if rows:
+            self._chars = rows
+        return self._chars or []
+
+    def find_char(self, query: str, threshold: float = 0.62) -> Optional[str]:
+        """在全部干员里做名字模糊匹配（含中/日/英文名），返回干员中文名。"""
+        query = (query or "").strip()
+        if not query:
+            return None
+        chars = self.all_chars()
+        if not chars:
+            return None
+        best: Tuple[float, Optional[str]] = (0.0, None)
+        q = query.lower()
+        for row in chars:
+            cn = (row.get("cn") or "").strip()
+            if not cn:
+                continue
+            for cand in {cn, (row.get("en") or "").strip(), (row.get("jp") or "").strip()}:
+                if not cand:
+                    continue
+                c = cand.lower()
+                if c == q:
+                    return cn
+                score = _similarity(q, c)
+                if score > best[0]:
+                    best = (score, cn)
+            if q and q in cn:
+                score = 0.9 + 0.1 * (len(q) / len(cn))
+                if score > best[0]:
+                    best = (score, cn)
+        return best[1] if best[0] >= threshold else None
+
+    def operator(self, query: str) -> Operator:
+        """按名字（支持绰号）取干员完整数据。"""
+        tried: List[str] = []
+        for title in self._candidate_titles(query):
+            if title in tried:
+                continue
+            tried.append(title)
+            try:
+                text = self.wikitext(title)
+            except PrtsError:
+                # 页面不存在 / 解析失败：换下一个候选，别把 MediaWiki 的英文报错抛给用户
+                continue
+            op = parse_operator(text, title)
+            if op.name:
+                return op
+        if not tried:
+            raise PrtsError(f"没找到干员「{query}」，可以试试全名或常用绰号。")
+        raise PrtsError(f"没找到干员「{query}」的数据（试过：{'、'.join(tried[:3])}）。")
+
+    def _candidate_titles(self, query: str) -> List[str]:
+        """把用户输入拆成一串「可能就是干员页」的候选标题。"""
+        query = (query or "").strip()
+        if not query:
+            return []
+        out: List[str] = []
+        title = self.resolve(query)
+        if title:
+            out.append(title)
+        hit = self.find_char(query)
+        if hit:
+            out.append(hit)
+        # 「帮我看看逻各斯的数值」这类整句：按已知干员名做最长子串匹配
+        chars = self.all_chars()
+        best = ""
+        for row in chars or []:
+            cn = (row.get("cn") or "").strip()
+            if len(cn) >= 2 and cn in query and len(cn) > len(best):
+                best = cn
+        if best:
+            out.append(best)
+        return out
+
+    def suggest(self, query: str, limit: int = 3) -> List[str]:
+        """给「找不到干员」兜个相似名字，方便用户重试。"""
+        query = (query or "").strip()
+        chars = self.all_chars() or []
+        names = [(row.get("cn") or "").strip() for row in chars]
+        names = [n for n in names if n]
+        scored: List[Tuple[float, str]] = []
+        for name in names:
+            score = _similarity(query, name) if query else 0.0
+            if query and query in name:
+                score = max(score, 0.9)
+            if score >= 0.34:
+                scored.append((score, name))
+        scored.sort(reverse=True)
+        return [name for _score, name in scored[:limit]]
+
+    # ------------------------------------------------------------ 材料索引
+    def item_index(self) -> List[Dict[str, Any]]:
+        try:
+            return self.cargo("item", "itemId,name,rarity,iconId,itemType", limit=2000)
+        except Exception:
+            return []
+
+
+def _similarity(a: str, b: str) -> float:
+    """归一化编辑距离相似度（0~1），对短中文名够用。"""
+    if not a or not b:
+        return 0.0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return 0.0
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cur[j] = min(
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (0 if ca == b[j - 1] else 1),
+            )
+        prev = cur
+    dist = prev[lb]
+    return 1.0 - dist / max(la, lb)

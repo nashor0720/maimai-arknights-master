@@ -1,0 +1,40 @@
+{
+  "manifest_version": 2,
+  "id": "github.arkmaster.arknights-master",
+  "version": "2.4.4",
+  "name": "憧憬成为明日方舟糕手",
+  "description": "明日方舟综合助手：干员数值卡图片渲染、公开招募截图识图与组合可能性图、企鹅物流掉率刷取推荐；另有版本日历（近结束/进行中/即将开启的活动与卡池）、WebUI 控制台页面与活动到期提醒，支持群聊前缀指令与群聊/私聊分离的黑名单。",
+  "author": {
+    "name": "arkmaster",
+    "url": "https://prts.wiki/"
+  },
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.png",
+      "fallback": "sword",
+      "background": "#4b3f72"
+    }
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/arkmaster/arknights-master"
+  },
+  "host_application": {
+    "min_version": "1.0.0",
+    "max_version": "3.99.99"
+  },
+  "sdk": {
+    "min_version": "2.5.1",
+    "max_version": "2.99.99"
+  },
+  "plugin_type": "extension",
+  "dependencies": [],
+  "capabilities": [
+    "send.text",
+    "send.image"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN"
+  }
+}

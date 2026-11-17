@@ -1,0 +1,33 @@
+# ---- 运行期产物 ----
+/data/
+/dist/
+/tests/_cache/
+/tests/_cold/
+/tools/_cache/
+/tools/_cache2/
+/tests/sync_state.json
+/tests/group_sessions.json
+/tests/broadcast_state.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# ---- 本机配置：含管理员 QQ 与群号，绝不入库 ----
+/config.toml
+/config_back/
+*.local.toml
+
+# ---- 调试产物（截图/对照图，跑脚本可重新生成） ----
+/tools/_*.png
+/tools/_*.jpg
+/tools/demo_*.png
+/tools/card_*.png
+/tools/svc_*.png
+
+# ---- 系统 / 编辑器 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
