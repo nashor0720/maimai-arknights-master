@@ -10,15 +10,23 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def grab(rel: str, pattern: str) -> str:
-    text = (ROOT / rel).read_text(encoding="utf-8")
+    path = ROOT / rel
+    if not path.exists():
+        return "?"  # 全新 clone 可能没有 config.toml（被 gitignore）
+    text = path.read_text(encoding="utf-8-sig")
     m = re.search(pattern, text)
     return m.group(1) if m else "?"
 
 
 def main() -> int:
+    # BOM 检查与解析放最前：manifest 带 BOM 时不能让 json.loads 先抛晦涩异常
+    raw = (ROOT / "_manifest.json").read_bytes()
+    bom = raw[:3] == b"\xef\xbb\xbf"
+    manifest_version = json.loads(raw.decode("utf-8-sig")).get("version", "?")
+
     values = {
         "plugin.py CONFIG_VERSION": grab("plugin.py", r'CONFIG_VERSION\s*=\s*"([^"]+)"'),
-        "_manifest.json version": json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))["version"],
+        "_manifest.json version": manifest_version,
         "arkmaster/__init__.py": grab("arkmaster/__init__.py", r'__version__\s*=\s*"([^"]+)"'),
         "config.example.toml": grab("config.example.toml", r'config_version\s*=\s*"([^"]+)"'),
         "config.toml": grab("config.toml", r'config_version\s*=\s*"([^"]+)"'),
@@ -26,11 +34,14 @@ def main() -> int:
     width = max(len(k) for k in values)
     for key, val in values.items():
         print(f"  {key.ljust(width)} = {val}")
-    uniq = {v for v in values.values() if v != "?"}
-    ok = len(uniq) == 1
-    raw = (ROOT / "_manifest.json").read_bytes()
-    bom = raw[:3] == b"\xef\xbb\xbf"
     print(f"  manifest BOM      = {bom}")
+
+    # 任何 '?'（缺文件/正则没匹配到）都算失败，不能从一致性判断里剔除掉
+    missing = [k for k, v in values.items() if v == "?"]
+    uniq = set(values.values())
+    ok = not missing and len(uniq) == 1
+    if missing:
+        print(f"  未取到版本号：{', '.join(missing)}")
     print("  一致" if ok else f"  不一致：{sorted(uniq)}")
     return 0 if ok and not bom else 1
 

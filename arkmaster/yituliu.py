@@ -28,6 +28,7 @@ class Yituliu:
         self.ttl = ttl
         self._stages: Optional[List[Dict[str, Any]]] = None
         self._values: Optional[Dict[str, Dict[str, Any]]] = None
+        self._values_sample: Optional[int] = None  # _values 对应的 sample_size
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
@@ -58,8 +59,7 @@ class Yituliu:
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"ts": time.time(), "data": data}, fh, ensure_ascii=False)
+            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -90,8 +90,13 @@ class Yituliu:
 
     # ------------------------------------------------------------ 材料价值
     def item_values(self, sample_size: int = 300, refresh: bool = False) -> Dict[str, Dict[str, Any]]:
-        """``itemName -> {itemValue, itemValueAp, rarity, itemId}``。"""
-        if self._values is not None and not refresh:
+        """``itemName -> {itemValue, itemValueAp, rarity, itemId}``。
+
+        内存缓存会记下对应的 ``sample_size``：拉取过 300 后，无参调用（内部方法
+        都用默认值）能直接复用；只有请求了不同的取样量才重拉，避免两套数据互相覆盖。
+        """
+        sample_size = max(50, int(sample_size))
+        if self._values is not None and not refresh and self._values_sample == sample_size:
             return self._values
         name = f"values_{sample_size}"
         data = None if refresh else self._read(name)
@@ -116,15 +121,21 @@ class Yituliu:
                 "itemId": row.get("itemId"),
             }
         self._values = idx
+        self._values_sample = sample_size
         return idx
 
     def item_value(self, item_name: str) -> Optional[Dict[str, Any]]:
         vals = self.item_values()
         if item_name in vals:
             return vals[item_name]
-        for name, v in vals.items():
-            if item_name and item_name in name:
-                return v
+        if not item_name:
+            return None
+        # 兜底子串匹配：候选按名称长度升序，取最短的那个（「源岩」命中「固源岩」
+        # 而非「固源岩组」），避免依赖 dict 插入顺序返回不相干材料。
+        cands = [(name, v) for name, v in vals.items() if item_name in name]
+        if cands:
+            cands.sort(key=lambda pair: len(pair[0]))
+            return cands[0][1]
         return None
 
     # ------------------------------------------------------------ 关卡性价比
@@ -133,9 +144,10 @@ class Yituliu:
         drops: Sequence[Tuple[str, Optional[int], float]],
         ap_cost: int,
     ) -> float:
-        """``Σ(单个掉率 × 材料价值) + 龙门币价值 / 理智``。
+        """``Σ(单次掉率 × 材料理智价值) / 理智``（龙门币未计入）。
 
-        :param drops: ``[(材料名, 企鹅 itemId, 单次掉率)]``
+        :param drops: ``[(材料名, 企鹅 itemId, 单次掉率)]``；itemId 为预留字段，
+            当前按材料名查估值（名称来自企鹅物品表，可靠）。
         """
         vals = self.item_values()
         total = 0.0

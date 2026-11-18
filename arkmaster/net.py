@@ -15,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+import os
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 UA = (
@@ -136,8 +138,28 @@ def open_image(raw: bytes):
     return Image.open(io.BytesIO(raw))
 
 
+def atomic_write_text(path: str | os.PathLike, text: str) -> None:
+    """写临时文件后原子替换，避免并发/崩溃留下半截缓存 JSON。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".tmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
 class TTLCache:
-    """线程安全的内存 TTL 缓存。"""
+    """线程安全的内存 TTL 缓存。
+
+    通用工具，目前各数据层（prts/drops/yituliu/calendar）用各自的方案，
+    这里留作备用；接入前请确认不会与那些层的磁盘缓存重复缓存同一份数据。
+    """
 
     def __init__(self, ttl: float = 600.0, max_items: int = 4096) -> None:
         self.ttl = ttl

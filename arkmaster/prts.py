@@ -57,17 +57,23 @@ class Prts:
         h = hashlib.sha1(key.encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, "prts", h[:2], h + ".json")
 
-    def _cache_read(self, key: str, ignore_ttl: bool = False) -> Any:
+    def _cache_read(self, key: str, allow_stale: bool = False) -> Any:
+        """读缓存。``allow_stale=True`` 时连过期项也返回（仅用于网络失败兜底）。
+
+        注意：这里不能用同一个开关表达「强制刷新」。强制刷新意味着**跳过**缓存
+        直接走网络，而 ``allow_stale`` 意味着**接受**旧缓存；两者语义相反，
+        已拆成 :meth:`api` / :meth:`wikitext` 的 ``refresh`` 参数。
+        """
         with self._lock:
             ts = self._mem_ts.get(key)
-            if ts is not None and (ignore_ttl or time.time() - ts <= self.ttl):
+            if ts is not None and (allow_stale or time.time() - ts <= self.ttl):
                 return self._mem[key]
         path = self._cache_path(key)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if ignore_ttl or time.time() - blob.get("ts", 0) <= self.ttl:
+                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
                     with self._lock:
                         self._mem[key] = blob["data"]
                         self._mem_ts[key] = blob.get("ts", 0)
@@ -84,24 +90,23 @@ class Prts:
         if not path:
             return
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"ts": time.time(), "data": data}, fh, ensure_ascii=False)
+            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
         except Exception:
             pass
 
     def api(self, params: Dict[str, Any], cache_key: Optional[str] = None,
-            ignore_ttl: bool = False) -> Dict[str, Any]:
+            refresh: bool = False) -> Dict[str, Any]:
         params = dict(params)
         params.setdefault("format", "json")
         key = cache_key or (API + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False))
-        hit = self._cache_read(key, ignore_ttl)
-        if hit is not None:
-            return hit
+        if not refresh:
+            hit = self._cache_read(key)
+            if hit is not None:
+                return hit
         try:
             data = net.fetch_json(API, params=params)
         except Exception as exc:
-            stale = self._cache_read(key, ignore_ttl=True)
+            stale = self._cache_read(key, allow_stale=True)
             if stale is not None:
                 return stale
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
@@ -142,15 +147,16 @@ class Prts:
         return None
 
     # ------------------------------------------------------------ wikitext
-    def wikitext(self, page: str, ignore_ttl: bool = False) -> str:
+    def wikitext(self, page: str, refresh: bool = False) -> str:
         key = f"wikitext:{page}"
-        hit = self._cache_read(key, ignore_ttl)
-        if hit is not None:
-            return hit
+        if not refresh:
+            hit = self._cache_read(key)
+            if hit is not None:
+                return hit
         data = self.api(
             {"action": "parse", "page": page, "prop": "wikitext", "formatversion": 2},
             cache_key=key,
-            ignore_ttl=ignore_ttl,
+            refresh=refresh,
         )
         if "error" in data:
             raise PrtsError(f"PRTS 页面解析失败：{data['error'].get('info')}")

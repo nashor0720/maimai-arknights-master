@@ -89,6 +89,36 @@ class FontLibrary:
                 return p
         return None
 
+    # 最后兜底：扫描常见字体目录里任何名字像 CJK 字体的文件，避免落到
+    # load_default()（它画不了中文，会抛 UnicodeEncodeError 或出豆腐块）。
+    _CJK_HINTS = ("cjk", "noto", "simhei", "simsun", "msyh", "wqy", "sourcehan",
+                  "sarasa", "lxgw", "arialuni", "deng", "kaiti", "fangsong")
+    _FALLBACK_DIRS = (
+        r"C:\Windows\Fonts",
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        os.path.expanduser("~/.fonts"),
+        "/System/Library/Fonts",
+        "/Library/Fonts",
+    )
+
+    @classmethod
+    def _fallback_cjk(cls) -> str | None:
+        for directory in cls._FALLBACK_DIRS:
+            if not directory or not os.path.isdir(directory):
+                continue
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for fn in names:
+                low = fn.lower()
+                if not low.endswith((".ttf", ".ttc", ".otf")):
+                    continue
+                if any(hint in low for hint in cls._CJK_HINTS):
+                    return os.path.join(directory, fn)
+        return None
+
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:
         key = (size, weight)
         hit = self._cache.get(key)
@@ -107,9 +137,12 @@ class FontLibrary:
             bold = weight >= 600
             path = self._first_existing(self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES)
             if path is None:
-                font = ImageFont.load_default()
-            else:
-                font = ImageFont.truetype(path, size)
+                path = self._fallback_cjk()
+            if path is None:
+                # 实在找不到任何 CJK 字体：宁可抛明确异常让上层降级为纯文本，
+                # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
+                raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
+            font = ImageFont.truetype(path, size)
 
         self._cache[key] = font
         return font
@@ -134,5 +167,8 @@ _LIB: FontLibrary | None = None
 def fonts() -> FontLibrary:
     global _LIB
     if _LIB is None:
-        _LIB = FontLibrary()
+        # 若插件目录自带字体（assets/fonts/），优先使用，避免依赖系统字体。
+        bundled = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "assets", "fonts")
+        _LIB = FontLibrary(extra_dirs=(bundled,) if os.path.isdir(bundled) else ())
     return _LIB

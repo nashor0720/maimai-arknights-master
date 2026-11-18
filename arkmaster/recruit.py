@@ -38,7 +38,8 @@ ROOKIE = "新手"
 RARITY_GATE: Dict[str, Tuple[int, ...]] = {
     TOP_SENIOR: (6,),
     SENIOR: (5,),
-    ROOKIE: (2,),
+    # 公招「新手」标签会出 1★ 机器人和 2★，与 match() 里「1★ 只走新手」一致
+    ROOKIE: (1, 2),
 }
 
 AVATAR_RE = re.compile(r"\{\{干员头像\|([^}|]+)")
@@ -222,10 +223,14 @@ class Recruit:
 
     # ---------- 计算 ----------
     def _gate(self, tags: Sequence[str]) -> Optional[Tuple[int, ...]]:
-        for tag in tags:
-            if tag in RARITY_GATE:
-                return RARITY_GATE[tag]
-        return None
+        # 可能同时出现多个稀有度标签（如「资深」+「高级资深」）。取并集，
+        # 与 _max_rarity 的「有高级资深就到 6★」口径一致，避免只取第一个标签
+        # 结果依赖标签顺序、把 6★ 误过滤掉。
+        gates = [RARITY_GATE[tag] for tag in tags if tag in RARITY_GATE]
+        if not gates:
+            return None
+        merged: Tuple[int, ...] = tuple(sorted({r for g in gates for r in g}))
+        return merged
 
     @staticmethod
     def _max_rarity(tags: Sequence[str]) -> int:
@@ -277,7 +282,7 @@ class Recruit:
                 matches = self.match(combo)
                 if not matches:
                     continue
-                low = min(op.rarity for op in matches if op.rarity)
+                low = min((op.rarity for op in matches if op.rarity), default=0)
                 if low and low >= min_rarity:
                     found.append((combo, matches))
         found.sort(key=lambda item: (-min(o.rarity for o in item[1]), item[0]))
@@ -295,7 +300,7 @@ class Recruit:
             matches = self.match(combo)
             if not matches:
                 continue
-            low = min(op.rarity for op in matches if op.rarity)
+            low = min((op.rarity for op in matches if op.rarity), default=0)
             scored.append((low, combo, matches))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [(combo, matches) for _, combo, matches in scored[:top]]

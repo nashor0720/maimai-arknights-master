@@ -51,12 +51,13 @@ def main() -> None:
         b = int(114 + (58 - 114) * t)
         draw.line([(0, y), (SIZE, y)], fill=(r, g, b))
 
-    # 背景细网格
+    # 背景细网格（画布是 RGB，4 元组 alpha 会被忽略，直接用预混后的浅色）
+    grid_color = (96, 88, 138)
     for i in range(1, 8):
         x = SIZE * i / 8
-        draw.line([(x, 0), (x, SIZE)], fill=(255, 255, 255, 12), width=1)
+        draw.line([(x, 0), (x, SIZE)], fill=grid_color, width=1)
         y = SIZE * i / 8
-        draw.line([(0, y), (SIZE, y)], fill=(255, 255, 255, 12), width=1)
+        draw.line([(0, y), (SIZE, y)], fill=grid_color, width=1)
 
     # 柔光
     glow = Image.new("RGB", (SIZE, SIZE), (0, 0, 0))
@@ -69,13 +70,13 @@ def main() -> None:
     # 金色细环
     ring = (214, 178, 92)
     draw.arc([28, 28, SIZE - 28, SIZE - 28], start=0, end=360, fill=ring, width=3)
-    draw.arc([44, 44, SIZE - 44, SIZE - 44], start=0, end=360, fill=(255, 255, 255, 40), width=1)
+    draw.arc([44, 44, SIZE - 44, SIZE - 44], start=0, end=360, fill=(126, 112, 166), width=1)
 
     # 中央斜置菱形装饰
     cx = cy = SIZE / 2
     draw.polygon(
         [(cx, cy - 176), (cx + 132, cy), (cx, cy + 176), (cx - 132, cy)],
-        outline=(255, 255, 255, 26),
+        outline=(110, 100, 150),
     )
 
     # 主文字
@@ -85,7 +86,7 @@ def main() -> None:
     tw, th = box[2] - box[0], box[3] - box[1]
     tx = (SIZE - tw) / 2 - box[0]
     ty = (SIZE - th) / 2 - box[1] - 26
-    draw.text((tx + 4, ty + 6), text, font=font, fill=(0, 0, 0, 90))
+    draw.text((tx + 4, ty + 6), text, font=font, fill=(28, 23, 50))
     draw.text((tx, ty), text, font=font, fill=(255, 255, 255))
 
     # 底部小字

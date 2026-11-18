@@ -82,7 +82,8 @@ class AssetStore(Assets):
         path = self._cache_file(key)
         if path and os.path.exists(path):
             try:
-                return Image.open(path).convert("RGBA")
+                with Image.open(path) as im:
+                    return im.convert("RGBA")
             except Exception:
                 try:
                     os.remove(path)
@@ -222,6 +223,16 @@ class AssetStore(Assets):
 
     def close(self) -> None:
         self._pool.shutdown(wait=False)
+        # 立绘是 RGBA 大图，长驻进程不清会持续占内存
+        with self._lock:
+            for img in self._mem.values():
+                if img is not None:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
+            self._mem.clear()
+            self._missing.clear()
 
 
 _ASSET_CACHE: Dict[str, AssetStore] = {}

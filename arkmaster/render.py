@@ -627,9 +627,10 @@ class SkillCard(Card):
 
                 sx = ix + icon_size + 10
                 sy = y + 4
-                rows = [("▶", "初始", lv.sp_init), ("⚡", "消耗", lv.sp_cost)]
+                # 用通用中文单字代替 ▶/⚡/◔：后两者多数中文字体缺字形会出豆腐块
+                rows = [("初", "初始", lv.sp_init), ("耗", "消耗", lv.sp_cost)]
                 if lv.duration:
-                    rows.append(("◔", "持续", lv.duration))
+                    rows.append(("续", "持续", lv.duration))
                 for glyph, lab, val in rows:
                     self.ops.append(("text", sx, sy, glyph, T.fonts().regular(11), T.BLUE))
                     self.ops.append(("text", sx + 14, sy + 1, lab, flab, T.TEXT_DIM))

@@ -39,7 +39,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.4.4"
+CONFIG_VERSION = "2.4.5"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -505,9 +505,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _last_chat_id: str = ""
     _service: Optional[ArkService] = None
     _executor: Optional[ThreadPoolExecutor] = None
-    _last_sync: float = 0.0
     _sync_task: Optional["asyncio.Task[None]"] = None
     _broadcast_task: Optional["asyncio.Task[None]"] = None
+    _warmup_task: Optional["asyncio.Task[None]"] = None
     _known_sessions: Dict[str, str] = {}
     _announced: Dict[str, float] = {}
     _op_names: set = set()
@@ -533,7 +533,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         )
         if cfg.plugin.enabled:
             # 后台预热最常用的轻量索引，失败不影响使用
-            asyncio.create_task(self._warmup())
+            self._warmup_task = asyncio.create_task(self._warmup())
             # 后台定时更新数据
             self._sync_task = asyncio.create_task(self._auto_sync_loop())
             self.ctx.logger.info(
@@ -552,6 +552,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             )
 
     async def on_unload(self) -> None:
+        if self._warmup_task is not None:
+            self._warmup_task.cancel()
+            try:
+                await self._warmup_task
+            except (asyncio.CancelledError, Exception):  # noqa: B014 - 卸载时尽量不抛
+                pass
+            self._warmup_task = None
         if self._broadcast_task is not None:
             self._broadcast_task.cancel()
             try:
@@ -631,10 +638,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     def _write_last_sync(self, stamp: float) -> None:
         try:
-            path = self._sync_state_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps({"last_sync": stamp}, ensure_ascii=False), encoding="utf-8"
+            self._atomic_write_text(
+                self._sync_state_path(),
+                json.dumps({"last_sync": stamp}, ensure_ascii=False),
             )
         except Exception as exc:
             self.ctx.logger.warning("写入同步时间失败：%s", exc)
@@ -658,7 +664,6 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         try:
             text = await asyncio.wait_for(self._run(self.svc.sync, False), timeout=1800)
             self._write_last_sync(time.time())
-            self._last_sync = time.time()
             self.ctx.logger.info(
                 "后台更新完成（%.1fs）：%s",
                 time.time() - started,
@@ -705,6 +710,21 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _state_file(self, name: str) -> Path:
         return Path(self._cache_dir()).parent / name
 
+    @staticmethod
+    def _atomic_write_text(path: Path, text: str) -> None:
+        """写临时文件后 os.replace，避免进程崩溃时留下半截 JSON。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{time.time_ns()}")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
     def _read_json_state(self, name: str) -> Dict[str, Any]:
         try:
             data = json.loads(self._state_file(name).read_text(encoding="utf-8"))
@@ -714,9 +734,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     def _write_json_state(self, name: str, data: Dict[str, Any]) -> None:
         try:
-            path = self._state_file(name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            self._atomic_write_text(
+                self._state_file(name), json.dumps(data, ensure_ascii=False)
+            )
         except Exception as exc:
             self.ctx.logger.warning("写入状态文件 %s 失败：%s", name, exc)
 
@@ -773,7 +793,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         stamp = time.time() if now is None else float(now)
         rows: List[Dict[str, Any]] = []
         try:
-            items = self.svc.calendar.ending_soon(stamp, hours=max(1, int(cfg.broadcast.hours_before)))
+            items = self.svc.calendar.ending_soon(
+                stamp,
+                hours=max(1, int(cfg.broadcast.hours_before)),
+                missed_grace=_MISS_GRACE,
+            )
         except Exception as exc:
             self.ctx.logger.warning("读取待提醒活动失败：%s", exc)
             return []
@@ -862,8 +886,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if force and not rows:
             # 测试播报：挑离现在最近的未结束内容，哪怕还没到窗口
             try:
+                # 测试播报用不带 end 的 key，刻意与正常播报的 key 区分：
+                # 试发不应被正式播报的去重抑制，也不应占用正式条目的去重名额。
                 rows = [
-                    {**row, "key": f"{row.get('type')}:{row.get('name')}", "missed": False}
+                    {**row, "key": f"test:{row.get('type')}:{row.get('name')}", "missed": False}
                     for row in self.svc.calendar.ending_soon(now, hours=24 * 7)[:2]
                 ]
             except Exception as exc:
@@ -1082,6 +1108,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         chat_id = str(chat_id or "").strip()
         user_id = str(user_id or "").strip()
 
+        # 管理员豁免优先级最高：「永远可用」是配置的明确意图，避免管理员把
+        # 自己锁在名单外。全局黑名单对普通用户仍是最高优先级（见下方）。
+        if acc.admin_bypass and self._is_admin(user_id):
+            return None
+
         if is_group and not acc.allow_group:
             return "本插件已在群聊中关闭"
         if not is_group and not acc.allow_private:
@@ -1090,8 +1121,6 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         users = {str(s).strip() for s in acc.user_blacklist if str(s).strip()}
         if user_id and user_id in users:
             return "你在全局黑名单里"
-        if acc.admin_bypass and self._is_admin(user_id):
-            return None
 
         if is_group:
             denied = {str(s).strip() for s in acc.group_blacklist if str(s).strip()}
@@ -1461,7 +1490,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if hit is None:
             return False
 
-        blocked = self._blocked_reply(stream_id, self._last_user_id)
+        # 权限校验已在 handle_command 用真实 is_group/chat_id 做过一次；这里若被
+        # 别处直接调用，也要带全参数，否则群聊会被当成私聊判名单（见 _session_info）。
+        blocked = self._blocked_reply(
+            stream_id, self._last_user_id,
+            is_group=self._last_is_group, chat_id=self._last_chat_id,
+        )
         if blocked is not None:
             if blocked:
                 await self.ctx.send.text(blocked, stream_id)
@@ -1578,7 +1612,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             head = body[:2]
             refresh = "刷新" in body or "更新" in body
             return "calendar", {"refresh": refresh, "head": head}
-        if lowered.startswith("刷") or lowered.startswith("掉率"):
+        if lowered.startswith("掉率"):
+            return "drop", {"item": body[2:].strip()}
+        if lowered.startswith("刷"):
             return "drop", {"item": body[1:].strip()}
         name, _known = self._extract_operator_name(body)
         return "operator", {"name": name or body}
@@ -1623,19 +1659,23 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         raw = str(text or "").strip()
         if len(raw) < 2:
             return None
-        item = self._find_item_name(raw)
-        if not item:
-            item = self._fuzzy_item_name(raw)
-        if item and self._has_drop_intent(raw):
-            return "drop", {"item": item}
+        # 先判刷取意图：没有「刷/掉/去哪」之类字眼就不碰材料名，
+        # 更不做昂贵的模糊匹配（_fuzzy_item_name 是数百材料名 × 滑动窗口）。
+        if self._has_drop_intent(raw):
+            item = self._find_item_name(raw)
+            if not item:
+                item = self._fuzzy_item_name(raw)
+            if item:
+                return "drop", {"item": item}
         if any(k in raw for k in ("掉率", "在哪刷", "哪里刷", "哪关", "刷什么")):
             item = self._extract_item_name(raw)
             return ("drop", {"item": item}) if item else None
         if not _has_data_intent(raw):
             return None
-        name, _known = self._extract_operator_name(raw)
-        if name:
-            # quiet：自然语言查不到干员时静默，不回「没找到干员…」
+        name, known = self._extract_operator_name(raw)
+        # 自然语言必须确认是真干员名；_known=False 只是去噪残余（如「这个技能怎么样」），
+        # 拿它去查会白跑一次网络请求，直接放弃交给大模型。
+        if name and known:
             return "operator", {"name": name, "quiet": True}
         return None
 
@@ -1704,9 +1744,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if block is None:
             return None
         self.ctx.logger.info("工具调用被名单拦截：tool=%s 原因=%s", name, block)
+        # 不要把内部拦截原因（如「你在全局黑名单里」）喂给大模型——会泄漏管理策略。
+        # 与钩子路径一致：有 refused_hint 就用它，否则只给一句无原因的通用拒答。
+        hint = (cfg.access.refused_hint or "").strip()
+        message = hint if hint else "这个功能当前不可用。"
         return {
             "name": name,
-            "content": f"当前会话无权使用明日方舟查询（{block}）。请直接告诉用户这个功能不可用，不要重试。",
+            "content": f"{message}请直接这样告诉用户并停止，不要重试，也不要追问原因。",
         }
 
     @Tool(
@@ -1751,8 +1795,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if image:
             if stream_id:
                 self._mark_served("operator", {"name": name}, stream_id)
-                asyncio.create_task(self._send_image(image, stream_id))
-                note = "\n（数据卡已直接发出；不要再输出任何文字，不要复述、点评或补充说明）"
+                # 等发送结果再决定话术：发失败时让大模型用下面的数值摘要兜底，
+                # 而不是谎称「已发出」又禁止它输出任何文字。
+                sent = await self._send_image(image, stream_id)
+                note = (
+                    "\n（数据卡已直接发出；不要再输出任何文字，不要复述、点评或补充说明）"
+                    if sent else "\n（图片发送失败，请用上面的数值摘要用文字回答，不要声称发了图片）"
+                )
             else:
                 note = "\n（暂时定位不到会话，未能发送图片，可用纯文本数值回答）"
         elif not cast(ArknightsConfig, self.config).render.send_image:
@@ -1787,23 +1836,31 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if blocked:
             return blocked
         stream_id = self._resolve_stream(kwargs)
+        # 与 tool_operator 对齐：去重检查放在渲染之前，避免并发调用重复发图
+        if stream_id and self._already_served("drop", {"item": item}, stream_id):
+            return {
+                "name": "arknights_material_drop",
+                "content": "「" + item + "」的刷取推荐图刚刚已经发在聊天里了，不要再发一次，"
+                "也不要复述图片内容。",
+            }
         try:
             text, image = await self._answer("drop", {"item": item, "limit": limit})
         except Exception as exc:
             return {"name": "arknights_material_drop", "content": f"查询「{item}」掉率失败：{exc}"}
         if image:
-            if self._already_served("drop", {"item": item}, stream_id):
+            if stream_id:
+                self._mark_served("drop", {"item": item}, stream_id)
+            sent = await self._send_image(image, stream_id) if stream_id else False
+            if sent:
+                note = text or f"「{item}」的刷取推荐图已发送。"
                 return {
                     "name": "arknights_material_drop",
-                    "content": "「" + item + "」的刷取推荐图刚刚已经发在聊天里了，不要再发一次，"
-                    "也不要复述图片内容。",
+                    "content": note + "（图片已直接发出；不要再输出任何文字，不要复述、点评或补充说明）",
                 }
-            self._mark_served("drop", {"item": item}, stream_id)
-            asyncio.create_task(self._send_image(image, stream_id))
-            note = text or f"「{item}」的刷取推荐图已发送。"
             return {
                 "name": "arknights_material_drop",
-                "content": note + "（图片已直接发出；不要再输出任何文字，不要复述、点评或补充说明）",
+                "content": text + "\n（图片发送失败或定位不到会话，请用上面的文字内容回答，不要声称发了图片）"
+                if text else f"未能发送「{item}」的推荐图，请告诉用户稍后再试。",
             }
         return {"name": "arknights_material_drop", "content": text}
 

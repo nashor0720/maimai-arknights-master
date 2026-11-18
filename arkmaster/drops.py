@@ -20,6 +20,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import net
+from .data import item_alias
 
 BASE = "https://penguin-stats.cn/PenguinStats/api/v2"
 
@@ -65,8 +66,7 @@ class Penguin:
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"ts": time.time(), "data": data}, fh, ensure_ascii=False)
+            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -98,6 +98,9 @@ class Penguin:
             if isinstance(data, dict):
                 data = data.get("matrix") or data.get("data") or []
             self._matrix = data if isinstance(data, list) else []
+            # 倒排索引依赖 _matrix，重拉后必须失效，否则推荐停留在旧快照
+            with self._lock:
+                self._by_key = {}
         return self._matrix or []
 
     def items(self, refresh: bool = False) -> List[Dict[str, Any]]:
@@ -142,12 +145,7 @@ class Penguin:
         return None
 
     def _apply_local_alias(self, q: str) -> str:
-        try:
-            from .data import item_alias
-
-            return item_alias(q)
-        except Exception:
-            return q
+        return item_alias(q)
 
     # ------------------------------------------------------------ 掉率
     def _matrix_index(self, server: str = "CN") -> Dict[Tuple[str, str], Dict[str, Any]]:

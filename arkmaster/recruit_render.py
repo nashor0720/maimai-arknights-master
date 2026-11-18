@@ -126,8 +126,12 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             rows.append(cur)
         return rows
 
+    # 标签块的实际绘制参数：测量与绘制必须用同一组，否则高度算不准
+    CHIP_H, CHIP_GAP, CHIP_PAD = 34, 6, 10
+
     def row_height(combo: Combo) -> int:
-        chip_h = _chips(probe, combo.tags, f_chip_s, 0, 0, chip_col_w)
+        chip_h = _chips(probe, combo.tags, f_chip_s, 0, 0, chip_col_w,
+                        h=CHIP_H, gap=CHIP_GAP, pad=CHIP_PAD)
         ops = ops_layout(combo.matches)
         ops_h = max(1, len(ops)) * 44
         return max(chip_h, ops_h, 44) + 10
@@ -204,9 +208,10 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     d.line((hx, y - 12, WIDTH - MARGIN - PAD, y - 12), fill=T.DIVIDER)
 
     for combo in combos:
-        h = row_height(combo) - 10
+        row_top = y
         # 组合标签
-        _chips(d, combo.tags, f_chip_s, hx, y + 4, chip_col_w, h=34, gap=6, pad=10)
+        chip_h = _chips(d, combo.tags, f_chip_s, hx, y + 4, chip_col_w,
+                        h=CHIP_H, gap=CHIP_GAP, pad=CHIP_PAD)
         # 保底
         gc = _rarity_color(combo.guarantee)
         gx = hx + chip_col_w
@@ -218,9 +223,11 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             tx = (255, 255, 255) if combo.must else T.ACCENT
             d.rounded_rectangle((gx + 40, y + 6, gx + 40 + bw, y + 26), radius=6, fill=fill)
             d.text((gx + 46, y + 9), badge, font=lib.get(13, 700), fill=tx)
-        # 干员
+        # 干员（用独立光标绘制，最后按本行实际占用高度对齐主 y）
         ox = hx + chip_col_w + gauge_w
-        for line in ops_layout(combo.matches):
+        op_y = y
+        ops_lines = ops_layout(combo.matches)
+        for line in ops_lines:
             cx = ox
             for op in line:
                 col = _rarity_color(op.rarity)
@@ -229,16 +236,15 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
                     thumb = av.convert("RGB").resize((34, 34), Image.LANCZOS)
                     mask = Image.new("L", (34, 34), 0)
                     ImageDraw.Draw(mask).rounded_rectangle((0, 0, 33, 33), radius=8, fill=255)
-                    img.paste(thumb, (int(cx), int(y + 2)), mask)
-                    d.rounded_rectangle((cx, y + 2, cx + 33, y + 35), radius=8, outline=col)
+                    img.paste(thumb, (int(cx), int(op_y + 2)), mask)
+                    d.rounded_rectangle((cx, op_y + 2, cx + 33, op_y + 35), radius=8, outline=col)
                 else:
-                    d.rounded_rectangle((cx, y + 2, cx + 34, y + 36), radius=8, fill=col)
-                d.text((cx + 41, y + 19), op.name, font=f_name, fill=col, anchor="lm")
+                    d.rounded_rectangle((cx, op_y + 2, cx + 34, op_y + 36), radius=8, fill=col)
+                d.text((cx + 41, op_y + 19), op.name, font=f_name, fill=col, anchor="lm")
                 cx += 34 + 6 + d.textlength(op.name, font=f_name) + 18
-            y += 44
-        if not combo.matches:
-            y += 44
-        y += 10
+            op_y += 44
+        ops_h = max(1, len(ops_lines)) * 44
+        y = row_top + max(chip_h, ops_h, 44) + 10
         d.line((hx, y - 4, WIDTH - MARGIN - PAD, y - 4), fill=T.DIVIDER)
 
     y = table_bottom + 16

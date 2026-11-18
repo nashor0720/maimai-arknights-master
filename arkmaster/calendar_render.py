@@ -268,10 +268,13 @@ def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
         # 干员头像：6★ 金圈 46px，5★ 紫圈 38px
         ax = MARGIN + PAD
         ay = ry + 48
+        overflow = False
         for names, size, ring in (
             (item.get("six_list") or [], 46, GOLD),
             (item.get("five_list") or [], 38, PURPLE),
         ):
+            if overflow:
+                break
             name_color = (150, 106, 32) if size == 46 else (118, 92, 168)
             for op_name in names[:6]:
                 pic = _avatar(assets, op_name, size)
@@ -286,6 +289,7 @@ def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
                 step = size + 7 + int(d.textlength(label, font=f_ava)) + 14
                 ax += step
                 if ax > WIDTH - MARGIN - PAD - 120:
+                    overflow = True
                     break
 
 

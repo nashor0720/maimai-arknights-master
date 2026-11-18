@@ -57,14 +57,11 @@ def main() -> None:
     print(f"带 .git 的插件：{len(dirs)} 个 | 模式：{'修复' if APPLY else '只诊断'}\n")
     for d in dirs:
         head = git(d, "rev-parse", "--short", "HEAD").stdout.strip()
-        shallow = git(d, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
         if not APPLY:
             print(f"{d.name:<45} {state(d)} head={head}")
             continue
-        need = shallow or not git(d, "tag").stdout.strip()
-        if not need:
-            # 仍补齐一次 tag，保证父链完整
-            pass
+        # 无论是否 shallow 都补齐 tags/分支，保证新 commit 的父链在本地存在
+        # （merge-base 依赖它）。shallow 只用于诊断展示，不作为跳过条件。
         steps = repair(d)
         print(f"{d.name:<45} {state(d)}  " + " ".join(steps))
     print()
@@ -72,4 +69,5 @@ def main() -> None:
         print("加 --apply 执行修复")
 
 
-main()
+if __name__ == "__main__":
+    main()

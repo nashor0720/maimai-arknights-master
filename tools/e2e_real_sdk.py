@@ -285,8 +285,9 @@ async def main() -> int:
     print("11. 同会话工具 ->", describe(dup))
     if has_image(dup):
         fails.append("同会话 tool_operator 重复发了图")
+    # before 应包含上一步前缀指令发的图：没有它，「不重复发图」这个断言就没有意义
     if not has_image(before):
-        pass
+        fails.append("前缀指令没有先发图，步骤 11 的去重前提不成立")
 
     # 12) 新会话的工具调用应当正常发图
     res = await p.tool_operator(QUERY, stream_id="qq_group_100000002")
@@ -300,8 +301,11 @@ async def main() -> int:
 
     # 13) 公招截图识图：发图 → 自动识别标签 → 回组合可能性图
     sample = None
+    _tools_dir = Path(__file__).resolve().parent
     for cand in (
-        Path(__file__).resolve().parents[1] / "tools" / "_recruit_sample.png",
+        _tools_dir / "fixtures" / "recruit_sample.png",
+        _tools_dir / "fixtures" / "recruit_sample_gold.png",
+        _tools_dir / "_recruit_sample.png",
         Path("tools/_recruit_sample.png").resolve(),
         PLUGIN_DIR / "tools" / "_recruit_sample.png",
     ):
@@ -327,7 +331,9 @@ async def main() -> int:
         if (LAST.get("result") or {}).get("action") != "abort":
             fails.append("公招截图没有 abort 后续链路")
     else:
-        print("13. 公招截图   -> 跳过（找不到样例图）")
+        # 公招识图是四大功能之一，夹具缺失必须算失败，不能静默跳过让整条链路从未被验证
+        print("13. 公招截图   -> 失败（找不到样例图 tools/fixtures/recruit_sample.png）")
+        fails.append("公招截图夹具缺失，端到端识图链路未验证")
 
     # 14) 自然语言（无前缀）= 与带前缀一致：发图后 abort，不进大模型
     private = real_session(user_id="10001")

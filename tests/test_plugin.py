@@ -19,6 +19,11 @@ import tempfile
 import time
 import traceback
 
+
+class Skipped(Exception):
+    """用例因缺少可选夹具而跳过：不算通过，也不算失败。"""
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(HERE, "stub_sdk"))
@@ -358,8 +363,9 @@ async def test_access(p) -> None:
     p._last_is_group = True
     p._last_chat_id = gid
     res = await p.tool_drop(item="固源岩")
-    assert "无权" in res["content"], res
-    print("  ✓ @Tool 入口也走黑白名单")
+    # 工具入口的拒答不应泄漏具体拦截原因（如「你在黑名单里」），只给通用文案
+    assert "不可用" in res["content"] and "黑名单" not in res["content"], res
+    print("  ✓ @Tool 入口也走黑白名单（且不泄漏拦截原因）")
 
     # 还原
     cfg.access.user_blacklist = []
@@ -381,9 +387,7 @@ async def test_access(p) -> None:
 async def test_recruit_scan(p) -> None:
     # 用仓库里的公招截图样例跑「发图 → 自动识别 → 回组合图」这条路径
     sample = os.path.join(ROOT, "tools", "fixtures", "recruit_sample.png")
-    if not os.path.exists(sample):
-        print("  · 跳过：缺少 tools/_recruit_sample.png 样例")
-        return
+    assert os.path.exists(sample), "随仓库提供的公招夹具缺失：tools/fixtures/recruit_sample.png"
     import base64
 
     with open(sample, "rb") as fh:
@@ -419,9 +423,7 @@ async def test_recruit_scan_gold(p) -> None:
     from arkmaster import recruit_scan
 
     sample = os.path.join(ROOT, "tools", "fixtures", "recruit_sample_gold.png")
-    if not os.path.exists(sample):
-        print("  · 跳过：缺少 tools/_recruit_sample2.png 样例")
-        return
+    assert os.path.exists(sample), "随仓库提供的金色标签夹具缺失：tools/fixtures/recruit_sample_gold.png"
     tags = recruit_scan.read_tags(sample)
     expect = ["先锋", "高级资深干员", "支援", "减速", "支援机械"]
     missing = [t for t in expect if t not in tags]
@@ -435,8 +437,7 @@ async def test_recruit_scan_gold5(p) -> None:
 
     sample = os.path.join(ROOT, "tools", "_recruit_gold5.png")
     if not os.path.exists(sample):
-        print("  · 跳过：缺少 tools/_recruit_gold5.png 夹具")
-        return
+        raise Skipped("缺少可选夹具 tools/_recruit_gold5.png（运行 tools/make_recruit_fixture.py 生成）")
     tags = recruit_scan.read_tags(sample)
     expect = ["先锋", "资深干员", "支援", "群攻", "减速"]
     missing = [t for t in expect if t not in tags]
@@ -450,8 +451,7 @@ async def test_schema_labels(p) -> None:
     try:
         from maibot_sdk import config as cfg_mod
     except ImportError:
-        print("  · 跳过：当前用替身 SDK，真校验见 tools/validate_config.py")
-        return
+        raise Skipped("替身 SDK 无 config 模块；UI 汉化真校验见 tools/validate_config.py")
 
     schema = cfg_mod.generate_plugin_config_schema(
         plugin_mod.ArknightsConfig,
@@ -658,7 +658,7 @@ class _FakeCalendarSvc:
         """真 ArkService 通过 .calendar 暴露 Calendar，这里直接指向自己。"""
         return self
 
-    def ending_soon(self, now=None, hours: float = 24.0):
+    def ending_soon(self, now=None, hours: float = 24.0, missed_grace: float = 0.0):
         return list(self.rows)
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False):
@@ -865,17 +865,24 @@ async def main(argv) -> int:
                   test_calendar]
 
     failed = 0
+    skipped = 0
     for case in cases:
         t0 = time.time()
         print(f"[{case.__name__}]")
         try:
             await case(p)
+        except Skipped as exc:
+            skipped += 1
+            print(f"  ⊘ 跳过：{exc}")
         except Exception:
             failed += 1
             print(f"  ✗ 失败（{time.time() - t0:.1f}s）")
             traceback.print_exc()
     await p.on_unload()
-    print(f"\n{'全部通过' if failed == 0 else str(failed) + ' 个用例失败'}")
+    summary = f"{failed} 个用例失败" if failed else "全部通过"
+    if skipped:
+        summary += f"，{skipped} 个跳过（缺可选夹具）"
+    print(f"\n{summary}")
     return 1 if failed else 0
 
 

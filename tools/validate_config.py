@@ -7,6 +7,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+if len(sys.argv) < 2:
+    print("用法: python tools/validate_config.py <插件目录>")
+    raise SystemExit(2)
 PLUGIN_DIR = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(PLUGIN_DIR))
 
@@ -33,6 +36,7 @@ try:
     print("version:", cfg_mod.extract_plugin_config_version(on_disk))
 except Exception as exc:  # noqa: BLE001
     print("FAIL:", type(exc).__name__, exc)
+    raise SystemExit(1)
 
 print("\n== 4. merge + validate ==")
 merged, changed = cfg_mod.merge_plugin_config_data(defaults, on_disk)

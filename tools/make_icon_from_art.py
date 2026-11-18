@@ -26,10 +26,11 @@ def cut_background(img: Image.Image) -> Image.Image:
         ImageDraw.floodfill(work, seed, SENTINEL, thresh=42)
     arr = np.asarray(work)
     bg = np.all(arr == np.array(SENTINEL, dtype=np.uint8), axis=2)
-    # 把背景边缘再往外吃 1px，去掉泛洪残留的浅色描边
-    alpha = np.where(bg, 0, 255).astype(np.uint8)
-    edge = np.asarray(Image.fromarray(alpha).filter(ImageFilter.MaxFilter(3)))
-    alpha = np.where(bg, 0, np.where(edge > 0, alpha, 0)).astype(np.uint8)
+    # 把背景往外扩 1px（即前景边缘收缩 1px），去掉泛洪残留的浅色描边。
+    # 旧写法对 alpha 做 MaxFilter 后判断恒为真，实际是 no-op；这里改为膨胀背景遮罩。
+    bg_img = Image.fromarray((bg * 255).astype(np.uint8))
+    bg_expanded = np.asarray(bg_img.filter(ImageFilter.MaxFilter(3))) > 0
+    alpha = np.where(bg_expanded, 0, 255).astype(np.uint8)
     out = rgb.convert("RGBA")
     out.putalpha(Image.fromarray(alpha))
     return out

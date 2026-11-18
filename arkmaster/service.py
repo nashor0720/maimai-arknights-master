@@ -237,11 +237,14 @@ class ArkService:
         except Exception:
             return 0.0
         info = values.get(name)
-        if not info:
-            for key, val in values.items():
-                if name and (name in key or key in name):
-                    info = val
-                    break
+        if not info and name:
+            # 子串兜底：候选按名称长度升序取最短，避免「固源岩」误配到「固源岩组」
+            # 或反过来。只接受查询词与候选互相包含且不太离谱的情况。
+            cands = [(key, val) for key, val in values.items()
+                     if (name in key or key in name)]
+            if cands:
+                cands.sort(key=lambda pair: len(pair[0]))
+                info = cands[0][1]
         if not info:
             return 0.0
         try:

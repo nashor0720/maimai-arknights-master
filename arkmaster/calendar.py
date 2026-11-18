@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .net import HttpError
+from .net import HttpError, atomic_write_text
 from .prts import Prts, PrtsError
 
 CN_TZ = timezone(timedelta(hours=8))
@@ -617,12 +617,18 @@ def _month_day_ts(month: int, day: int, hour: int, minute: int, year: int) -> Op
 
 
 def _year_for(month: int, start_ts: Optional[int]) -> int:
-    """按活动开启年份补年份，处理跨年（12 月底→1 月）的情况。"""
+    """按活动开启年份补年份，处理跨年（12 月底→1 月）的情况。
+
+    公告里只写「1 月 10 日」不带年份，这里按「阶段月份比开启月份早约半年
+    及以上就当次年」来推。边界取等号：7 月开启、阶段写在次年 1 月时月差
+    正好 6，必须算次年（旧代码用严格小于，恰差 6 个月会推成同年、时间倒流）。
+    这是启发式，极少数活动跨整年时仍可能有偏差。
+    """
     if not start_ts:
         return datetime.now(CN_TZ).year
     start = datetime.fromtimestamp(start_ts, CN_TZ)
     year = start.year
-    if month + 6 < start.month:  # 例如活动在 12 月开启、阶段写在 1 月
+    if month + 6 <= start.month:  # 例如活动在 12 月开启、阶段写在 1 月
         year += 1
     elif month > start.month + 6:  # 反过来（活动 1 月开启、阶段写在 12 月）
         year -= 1
@@ -668,9 +674,7 @@ class Phase:
             "source": self.source,
             "span": fmt_span(self.start, self.end),
             "left": left,
-            "note": self.note,
             "start_ts": self.start,
-            "source": self.source,
         }
 
 
@@ -948,13 +952,13 @@ class Calendar:
         items: List[Banner] = []
         failed = False
         try:
-            items.extend(parse_banners(self.prts.wikitext(BANNER_PAGE, ignore_ttl=refresh)))
+            items.extend(parse_banners(self.prts.wikitext(BANNER_PAGE, refresh=refresh)))
         except PrtsError:
             failed = True
         try:
-            items.extend(parse_rotating_banners(self.prts.wikitext(BANNER_PAGE_ALL, ignore_ttl=refresh)))
+            items.extend(parse_rotating_banners(self.prts.wikitext(BANNER_PAGE_ALL, refresh=refresh)))
         except PrtsError:
-            failed = failed and True
+            failed = True
 
         # 公告里的专属寻访（卫戍寻访这类不进卡池一览的池子）
         if activities is None:
@@ -1010,7 +1014,7 @@ class Calendar:
             cached = self._read_disk(key, self.ttl)
             if isinstance(cached, str):
                 return cached
-        text = self.prts.wikitext(page, ignore_ttl=refresh)
+        text = self.prts.wikitext(page, refresh=refresh)
         self._write_disk(key, text)
         return text
 
@@ -1095,8 +1099,7 @@ class Calendar:
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"ts": time.time(), "data": data}, fh, ensure_ascii=False)
+            atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
         except Exception:
             pass
 
@@ -1149,20 +1152,35 @@ class Calendar:
         return rows
 
     # ---------------------------------------------------- 即将结束（播报）
-    def ending_soon(self, now: Optional[float] = None, hours: float = 24.0) -> List[Dict[str, Any]]:
-        """一天内会结束的活动与卡池（供「结束前一天 16 点后」播报用）。"""
+    def ending_soon(self, now: Optional[float] = None, hours: float = 24.0,
+                    missed_grace: float = 0.0) -> List[Dict[str, Any]]:
+        """「即将结束」以及刚结束的活动与卡池（供结束提醒用）。
+
+        ``hours``：结束时间距现在不超过这么多小时的才算「即将结束」。
+        ``missed_grace``：额外纳入「已结束但不超过这么久」的项，供机器人错过
+        窗口后补一句「已经结束」（0 表示不纳入，保持旧行为）。
+        """
         now = time.time() if now is None else now
         deadline = now + hours * 3600
+        grace_floor = now - missed_grace if missed_grace > 0 else now
+
+        def wanted(end: Optional[float]) -> bool:
+            if not end:
+                return False
+            if end <= now:
+                return missed_grace > 0 and end >= grace_floor
+            return end <= deadline
+
         out: List[Dict[str, Any]] = []
         for item in self.activities(now):
-            if not item.end or item.end <= now or item.end > deadline:
+            if not wanted(item.end):
                 continue
             row = item.to_dict(now)
             row["type"] = "activity"
             row["end_ts"] = item.end
             out.append(row)
         for banner in self.banners():
-            if not banner.end or banner.end <= now or banner.end > deadline:
+            if not wanted(banner.end):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"
