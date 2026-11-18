@@ -39,7 +39,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.4.5"
+CONFIG_VERSION = "2.4.6"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -479,6 +479,78 @@ class SyncConfig(PluginConfigBase):
     )
 
 
+class KeywordConfig(PluginConfigBase):
+    """关键词固定回复（从 325 关键词插件合并而来）。"""
+
+    __ui_label__ = "关键词回复"
+    __ui_icon__ = "message"
+    __ui_order__ = 5
+
+    enabled: bool = Field(
+        default=True,
+        description="是否开启关键词固定回复",
+        json_schema_extra=_ui("启用关键词回复", "命中关键词后单条固定回复并中止后续链路"),
+    )
+    keywords: List[str] = Field(
+        default=["325是什么意思"],
+        description="任一关键词出现在消息文本中即触发（逐条判定）",
+        json_schema_extra=_ui("关键词", "消息文本包含其中任一条即触发；留空则关闭此功能"),
+    )
+    reply_text: str = Field(
+        default="",
+        description="命中后原样发出的完整文案（单条消息）",
+        json_schema_extra=_ui("回复文案", "命中关键词后原样发送，留空则不回复"),
+    )
+    case_sensitive: bool = Field(
+        default=False,
+        description="是否区分大小写",
+        json_schema_extra=_ui("区分大小写", "默认不区分"),
+    )
+    reply_in_group: bool = Field(
+        default=True,
+        description="群聊中是否触发",
+        json_schema_extra=_ui("群聊触发", "群聊里命中关键词是否回复"),
+    )
+    reply_in_private: bool = Field(
+        default=True,
+        description="私聊中是否触发",
+        json_schema_extra=_ui("私聊触发", "私聊里命中关键词是否回复"),
+    )
+    cooldown_seconds: int = Field(
+        default=3,
+        ge=0,
+        description="同一会话两次固定回复的最小间隔（秒），0 表示不限制",
+        json_schema_extra=_ui("冷却秒数", "冷却期内的命中按普通消息放行"),
+    )
+    echo_guard_phrases: List[str] = Field(
+        default=["真拿你没办法，坐好喽"],
+        description="消息含这些片段时视为机器人自身回显，直接忽略（防自问自答）",
+        json_schema_extra=_ui("回显过滤片段", "回复文案本身含关键词时务必保留"),
+    )
+
+
+class DelayConfig(PluginConfigBase):
+    """回复延迟：避免机器人秒回。"""
+
+    __ui_label__ = "回复延迟"
+    __ui_icon__ = "clock"
+    __ui_order__ = 6
+
+    send_delay_seconds: float = Field(
+        default=1.5,
+        ge=0.0,
+        le=30.0,
+        description="插件发出回复前的等待秒数，0 表示立即发送",
+        json_schema_extra=_ui(
+            "发送延迟（秒）",
+            "0~30 秒。命中关键词或查询后先等一会儿再发，避免秒回；只影响本插件发的消息",
+            min=0,
+            max=30,
+            step=0.5,
+        ),
+    )
+
+
 class ArknightsConfig(PluginConfigBase):
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     basic: BasicConfig = Field(default_factory=BasicConfig)
@@ -488,6 +560,8 @@ class ArknightsConfig(PluginConfigBase):
     broadcast: BroadcastConfig = Field(default_factory=BroadcastConfig)
     permission: PermissionConfig = Field(default_factory=PermissionConfig)
     access: AccessConfig = Field(default_factory=AccessConfig)
+    keyword: KeywordConfig = Field(default_factory=KeywordConfig)
+    delay: DelayConfig = Field(default_factory=DelayConfig)
 
 
 # =========================================================================
@@ -513,6 +587,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _op_names: set = set()
     _item_names: set = set()
     _served: Dict[str, float] = {}
+    _keyword_last_at: Dict[str, float] = {}
+    _keyword_last_msg: Dict[str, str] = {}
+    _self_ids: set = set()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
         super().__init__(*args, **kwargs)
@@ -523,13 +600,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._served = {}
         self._known_sessions = {}
         self._announced = {}
+        self._keyword_last_at = {}
+        self._keyword_last_msg = {}
+        self._self_ids = set()
 
     # ------------------------------------------------------------ 生命周期
     async def on_load(self) -> None:
         cfg = cast(ArknightsConfig, self.config)
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="arkmaster")
+        await self._refresh_self_ids()
         self.ctx.logger.info(
-            "憧憬成为明日方舟糕手 已加载：缓存 %s", self._cache_dir()
+            "憧憬成为明日方舟糕手 已加载：缓存 %s，关键词回复=%s，发送延迟=%.1fs",
+            self._cache_dir(), "开" if cfg.keyword.enabled else "关",
+            float(cfg.delay.send_delay_seconds),
         )
         if cfg.plugin.enabled:
             # 后台预热最常用的轻量索引，失败不影响使用
@@ -581,7 +664,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         self.ctx.logger.info("配置已更新: scope=%s version=%s", scope, version)
         self._service = None  # 参数变了，重建 service
+        if scope == "bot":
+            await self._refresh_self_ids()  # 换号后更新防自触发名单
         # 间隔/开关跟着新配置走：循环每轮都会重读配置，无需重启任务
+
+    async def _refresh_self_ids(self) -> None:
+        """读宿主 bot 配置里的自身账号，用于关键词回复防自问自答。"""
+        ids: set = set()
+        try:
+            qq = await self.ctx.config.get("bot.qq_account", "")
+            if isinstance(qq, str) and qq.strip() not in ("", "0"):
+                ids.add(qq.strip())
+            platforms = await self.ctx.config.get("bot.platforms", [])
+            if isinstance(platforms, list):
+                for entry in platforms:
+                    text = str(entry or "").strip()
+                    if ":" in text:
+                        account = text.split(":", 1)[1].strip()
+                        if account:
+                            ids.add(account)
+        except Exception as exc:  # noqa: BLE001 读不到不影响主流程
+            self.ctx.logger.debug("读取机器人自身账号失败（不影响回复）：%s", exc)
+        self._self_ids = ids
 
     # ------------------------------------------------------------ 基础设施
     def _cache_dir(self) -> str:
@@ -953,12 +1057,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not cfg.broadcast.enabled:
             lines.append("状态：已关闭（插件设置 → 活动提醒播报 → 开启）")
         elif not targets:
-            lines.append("状态：已开启，但没有配置播报群（插件设置 → 活动提醒播报 → 播报白名单群）")
+            lines.append("状态：已开启，但还没有配置播报白名单群")
         else:
-            lines.append(f"状态：已开启，播报群 {'、'.join(targets)}")
+            lines.append(f"状态：已开启，白名单共 {len(targets)} 个群")
+        # 只提示「本群是否在白名单」，不暴露任何具体群号
+        if cfg.broadcast.enabled and targets:
+            here = str(self._last_chat_id or "").strip()
+            in_list = bool(here and here in targets)
+            lines.append(f"本群：{'在播报白名单内' if in_list else '不在播报白名单内'}")
         lines.append(
-            f"规则：内容结束前一天的 {cfg.broadcast.at_hour}:00 之后提醒"
-            f"（提前 {cfg.broadcast.hours_before} 小时），卡池{'也提醒' if cfg.broadcast.include_banners else '不提醒'}"
+            f"规则：内容结束前一天的 {cfg.broadcast.at_hour}:00 之后提醒，"
+            f"卡池{'也提醒' if cfg.broadcast.include_banners else '不提醒'}"
         )
         try:
             rows = self._pending_reminders()
@@ -975,9 +1084,6 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 lines.append("还没到提醒时间，最近会结束的是：\n" + self._reminder_lines(upcoming[:3]))
             else:
                 lines.append("最近没有会结束的内容。")
-        for gid in targets:
-            learned = self._known_sessions.get(gid, "")
-            lines.append(f"· 群 {gid} 会话号：{learned or '未记录（在该群发一次「#ark 状态」即可）'}")
         lines.append("发「#ark 播报 测试」可以立刻在当前会话试发一次。")
         return "\n".join(lines)
 
@@ -1211,6 +1317,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not data or not stream_id:
             return False
         try:
+            delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
+            if delay > 0:
+                await asyncio.sleep(delay)
             await self.ctx.send.image(base64.b64encode(data).decode("ascii"), stream_id)
             return True
         except Exception as exc:
@@ -1357,6 +1466,78 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if text and stream_id:
             await self.ctx.send.text(text, stream_id)
 
+    async def _send_text_delayed(self, text: str, stream_id: str) -> None:
+        """按配置延迟后发送文本，避免秒回。"""
+        delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await self.ctx.send.text(text, stream_id)
+
+    # ------------------------------------------------------------ 关键词固定回复
+    @staticmethod
+    def _kw_match(text: str, keywords: List[str], case_sensitive: bool) -> Optional[str]:
+        hay = str(text or "")
+        if not hay.strip():
+            return None
+        if not case_sensitive:
+            hay = hay.casefold()
+        for raw in keywords or []:
+            kw = str(raw or "").strip()
+            if not kw:
+                continue
+            needle = kw if case_sensitive else kw.casefold()
+            if needle in hay:
+                return kw
+        return None
+
+    def _kw_is_echo(self, text: str, phrases: List[str]) -> bool:
+        low = str(text or "").casefold()
+        for phrase in phrases or []:
+            needle = str(phrase or "").strip().casefold()
+            if needle and needle in low:
+                return True
+        return False
+
+    async def _try_keyword_reply(
+        self, message: Dict[str, Any], text: str, stream_id: str, user_id: str,
+        is_group: bool, message_id: str,
+    ) -> bool:
+        """命中关键词则延迟后固定回复并返回 True（调用方据此 abort）。"""
+        cfg = cast(ArknightsConfig, self.config).keyword
+        if not cfg.enabled or not cfg.keywords or not str(cfg.reply_text or "").strip():
+            return False
+        if is_group and not cfg.reply_in_group:
+            return False
+        if not is_group and not cfg.reply_in_private:
+            return False
+        # 自身消息 / 回显保护：回复文案本身含关键词，不拦会自问自答
+        if user_id and user_id in self._self_ids:
+            return False
+        if self._kw_is_echo(text, cfg.echo_guard_phrases):
+            return False
+        hit = self._kw_match(text, cfg.keywords, cfg.case_sensitive)
+        if not hit:
+            return False
+        # 同一条消息只回一次（hook 重复派发兜底）
+        if message_id and self._keyword_last_msg.get(stream_id) == message_id:
+            return True
+        now = time.time()
+        cooldown = int(cfg.cooldown_seconds or 0)
+        if cooldown > 0 and now - self._keyword_last_at.get(stream_id, 0.0) < cooldown:
+            return False
+        if not stream_id:
+            return False
+        try:
+            await self._send_text_delayed(str(cfg.reply_text).strip(), stream_id)
+        except Exception as exc:  # 发送失败则放行，避免吞消息
+            self.ctx.logger.warning("关键词固定回复发送失败，放行：%s", exc)
+            return False
+        self._keyword_last_at[stream_id] = now
+        if message_id:
+            self._keyword_last_msg[stream_id] = message_id
+        self.ctx.logger.info("关键词「%s」命中（stream=%s user=%s），已固定回复", hit, stream_id, user_id)
+        return True
+
     # ------------------------------------------------------------ 消息钩子
     @HookHandler(
         "chat.receive.after_process",
@@ -1391,6 +1572,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if is_group and chat_id and stream_id:
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
             self._remember_session(chat_id, stream_id)
+
+        # -1) 关键词固定回复（从 325 插件合并）：优先级最高，命中即延迟回复并中止
+        if text:
+            message_id = str(
+                (message.get("message_id") or message.get("msg_id")
+                 or (message.get("message_info") or {}).get("message_id") or "")
+            )
+            if await self._try_keyword_reply(
+                message, text, stream_id, self._last_user_id, is_group, message_id
+            ):
+                return _ABORT
 
         # 0) 图片：公开招募界面截图 → 识别标签并出组合可能性图
         if cfg.basic.scan_recruit_image:
@@ -1520,30 +1712,20 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     def _help_text(self, prefix: str) -> str:
         cfg = cast(ArknightsConfig, self.config)
-        if cfg.sync.enabled:
-            fresh = f"后台每 {int(cfg.sync.interval_hours)} 小时自动更新一次"
-        else:
-            fresh = "自动更新已关闭，数据会在首次查询时现拉"
-        return (
-            "【憧憬成为明日方舟糕手 · 可用指令】\n"
-            f"　{prefix} 逻各斯　｜　{prefix} 小羊　—— 干员数值卡（属性/天赋/技能/模组/材料）\n"
-            f"　{prefix} 刷 固源岩　—— 材料在哪关刷最好（综合效率推荐图）\n"
-            f"　{prefix} 日历　—— 版本日历：进行中/即将开启/刚结束的活动与卡池（发图）\n"
-            f"　{prefix} 播报　—— 活动提醒播报的状态；{prefix} 播报 测试 立刻试发一次\n"
-            f"　{prefix} 状态　—— 查看会话号、名单模式与是否放行\n"
-            f"　{prefix} 帮助　—— 就是这张表\n"
-            "\n直接发一张「公开招募」界面截图，不用指令：我会自己认出已选标签，"
-            "回一张按保底星级排序的组合可能性图（含 4★/6★ 候选与必出标记）。\n"
-            "也可以直接用大白话问，例如「逻各斯数值」「固源岩哪关刷」。\n"
-            "前缀支持：" + "、".join(cfg.basic.command_prefixes) + "\n"
-            "数据更新：" + fresh + f"（上次 {self._fmt_ago(self._read_last_sync())}），间隔可在插件设置里改。"
-            + (
-                f"\n活动提醒：已开启，{', '.join(self._broadcast_targets())} 群会在活动结束前一天 "
-                f"{int(cfg.broadcast.at_hour)}:00 后收到提醒。"
-                if cfg.broadcast.enabled and self._broadcast_targets()
-                else ""
-            )
-        )
+        targets = self._broadcast_targets()
+        here = str(self._last_chat_id or "").strip()
+        lines = [
+            "【方舟糕手 · 指令】",
+            f"{prefix} 干员名　干员数值卡（属性/技能/模组/材料）",
+            f"{prefix} 刷 材料　刷取推荐图（哪关最划算）",
+            f"{prefix} 日历　版本日历（活动与卡池，发图）",
+            f"{prefix} 播报　提醒状态；加「测试」立即试发",
+            f"{prefix} 状态　名单判定；{prefix} 帮助　这张表",
+            "发公招截图自动出组合图；也能直接用大白话问。",
+        ]
+        if cfg.broadcast.enabled and targets:
+            lines.append("本群" + ("在" if here and here in targets else "不在") + "播报白名单")
+        return "\n".join(lines)
 
 
     async def _dispatch(

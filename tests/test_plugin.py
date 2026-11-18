@@ -76,7 +76,7 @@ async def test_usage_help(p) -> None:
     result = await call_hook(p, "#ark")
     stream, text = p.ctx.send.texts[-1]
     assert stream == "sess-1", stream
-    assert "可用指令" in text, text
+    assert "指令" in text, text
     assert "#ark 刷" in text, text
     # 现在只保留三个功能：干员卡、材料卡、公招截图
     for gone in ("公招 减速", "性价比", "估值", "同步", "攒抽", "结局"):
@@ -87,7 +87,7 @@ async def test_usage_help(p) -> None:
     before = len(p.ctx.send.texts)
     result = await call_hook(p, "#ark 帮助")
     assert len(p.ctx.send.texts) == before + 1, "帮助子命令没有回复"
-    assert "可用指令" in p.ctx.send.texts[-1][1]
+    assert "指令" in p.ctx.send.texts[-1][1]
     print("  ✓ #ark 帮助 子命令")
 
     # 已彻底移除的功能不再有关键词回复（落到干员查询的「没找到」提示）
@@ -227,7 +227,73 @@ async def test_config(p) -> None:
     assert p.config.sync.enabled is True
     assert 1 <= p.config.sync.interval_hours <= 720
     assert p.config.data.include_event_stages is True, "当期活动关卡应默认参与推荐"
+    assert p.config.keyword.enabled is True
+    assert "325是什么意思" in p.config.keyword.keywords
+    assert 0.0 <= p.config.delay.send_delay_seconds <= 30.0
     print(f"  ✓ 配置模型可实例化（含嵌套段，config_version={p.config.plugin.config_version}）")
+
+
+async def test_keyword_reply(p) -> None:
+    """从 325 插件合并来的关键词固定回复：命中→单条原样文案→abort；回显不触发；延迟生效。"""
+    cfg = p.config
+    cfg.keyword.enabled = True
+    cfg.keyword.keywords = ["325是什么意思"]
+    cfg.keyword.reply_text = "坐好喽，答案是325分"
+    cfg.keyword.cooldown_seconds = 0
+    cfg.keyword.reply_in_group = True
+    cfg.delay.send_delay_seconds = 0.0  # 测试不等延迟
+    cfg.access.mode = "off"
+
+    _reset_send(p)
+    p._keyword_last_at.clear()
+    p._keyword_last_msg.clear()
+    p._self_ids = set()
+
+    # 1) 命中关键词 → 原样单条回复 + abort
+    res = await call_hook(p, "325是什么意思？", group_id="726536549")
+    assert isinstance(res, dict) and res.get("action") == "abort", res
+    assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "坐好喽，答案是325分", p.ctx.send.texts
+    assert len(p.ctx.send.texts) == 1, "关键词只回一条"
+    assert not p.ctx.send.images
+    print("  ✓ 关键词命中：单条原样回复并 abort")
+
+    # 2) 回显片段（文案自身）→ 不触发，放行给正常链路
+    _reset_send(p)
+    res = await call_hook(p, "真拿你没办法，坐好喽", group_id="726536549")
+    assert res is None, res
+    assert not p.ctx.send.texts
+    print("  ✓ 自身回显不触发（防自问自答）")
+
+    # 3) 机器人自己的账号发的 → 不触发
+    _reset_send(p)
+    p._self_ids = {"99999"}
+    res = await call_hook(p, "325是什么意思", user_id="99999", group_id="726536549")
+    assert res is None, res
+    assert not p.ctx.send.texts
+    p._self_ids = set()
+    print("  ✓ 自身消息不触发")
+
+    # 4) 无关消息不触发
+    _reset_send(p)
+    res = await call_hook(p, "今天天气不错", group_id="726536549")
+    assert res is None, res
+    print("  ✓ 无关消息放行")
+
+    # 5) 延迟配置真的被读取（用 monkeypatch 计数 sleep）
+    cfg.delay.send_delay_seconds = 2.0
+    slept = []
+    orig_sleep = p._send_text_delayed
+    async def spy(text, stream):
+        slept.append(cfg.delay.send_delay_seconds)
+        await orig_sleep(text, stream)
+    p._send_text_delayed = spy  # type: ignore[assignment]
+    _reset_send(p)
+    cfg.keyword.reply_text = "延迟测试"
+    await call_hook(p, "325是什么意思", group_id="726536549")
+    assert slept and slept[0] == 2.0, "关键词回复应走延迟发送路径"
+    p._send_text_delayed = orig_sleep  # type: ignore[assignment]
+    cfg.delay.send_delay_seconds = 0.0
+    print("  ✓ 回复延迟路径已接入")
 
 
 async def test_fuzzy_item(p) -> None:
@@ -257,7 +323,7 @@ async def test_prefix_and_group(p) -> None:
     _reset_send(p)
     result = await call_hook(p, "/ark")
     _, text = p.ctx.send.texts[-1]
-    assert "可用指令" in text, text
+    assert "指令" in text, text
     assert isinstance(result, dict) and result.get("action") == "abort"
     print("  ✓ /ark 前缀命中并 abort")
 
@@ -812,13 +878,17 @@ async def test_broadcast(p) -> None:
     assert p.ctx.send.images[-1][0] == "learned-session", p.ctx.send.images[-1]
     print("  ✓ 优先使用学到的群会话号")
 
-    # 4b. 状态文案与测试播报
+    # 4b. 状态文案：不暴露具体群号，只提示本群是否在白名单
+    p._last_chat_id = "828684887"
     text = p._broadcast_status_text()
-    assert "828684887" in text and "16:00" in text, text
+    assert "828684887" not in text, "播报状态不能列出具体群号"
+    assert "本群：在播报白名单内" in text and "16:00" in text, text
+    p._last_chat_id = "别的群"
+    assert "本群：不在播报白名单内" in p._broadcast_status_text()
     p.config.broadcast.group_ids = []
-    assert "没有配置播报群" in p._broadcast_status_text()
+    assert "没有配置播报白名单群" in p._broadcast_status_text()
     p.config.broadcast.group_ids = orig_ids
-    print("  ✓ 播报状态文案（含未配置群提示）")
+    print("  ✓ 播报状态文案脱敏（只提示本群是否在名单）")
 
     # 4c. 指令： 播报 / 播报 测试
     assert p._parse_command("播报")[0] == "broadcast"
@@ -856,7 +926,7 @@ async def main(argv) -> int:
     await p.on_load()
 
     cases = [test_config, test_tools_registered, test_usage_help, test_removed_features,
-             test_prefix_and_group, test_access, test_schema_labels,
+             test_prefix_and_group, test_access, test_schema_labels, test_keyword_reply,
              test_auto_sync, test_fuzzy_item, test_natural_language, test_riic_removed,
              test_broadcast]
     if not quick:
