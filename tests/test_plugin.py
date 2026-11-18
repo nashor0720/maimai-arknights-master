@@ -805,7 +805,30 @@ async def test_calendar(p) -> None:
     assert all(d[2] for d in disp), f"卡池缺少 display_name：{disp}"
     up_names = [d[2] for d in disp if d[2] and "标准寻访 ·" in d[2]]
     assert up_names, "应有带 up 干员的标准寻访池"
+    # 每个池都要有日历图名；常驻用 PRTS 小节标题，限时用池本名
+    for r in all_bans:
+        assert r.get("calendar_name"), f"卡池缺 calendar_name：{r}"
+        is_rotating = "常驻" in (r.get("section") or "")
+        if is_rotating:
+            assert r["calendar_name"] in ("常驻标准寻访", "常驻中坚寻访&中坚甄选"), r
     print(f"  ✓ 卡池去重 + 规范名（{len(all_bans)} 个池，{len(up_names)} 个带 up 名）")
+
+    # 6. 命名规则（合成数据，不依赖当天池子）：限时=池名+干员，常驻=标准/中坚+干员
+    from arkmaster.calendar import Banner
+    limited = Banner(name="海渊巡游", page="", series="", start=0, end=1, six=["克莱门莎"])
+    assert limited.display_name == "海渊巡游 · 克莱门莎", limited.display_name
+    assert limited.calendar_name == "海渊巡游", limited.calendar_name
+    std = Banner(name="轮换 #197", page="", series="标准寻访", start=0, end=1,
+                 six=["薇薇安娜", "隐德来希"], section="常驻标准寻访")
+    assert std.display_name == "标准寻访 · 薇薇安娜/隐德来希", std.display_name
+    assert std.calendar_name == "常驻标准寻访", std.calendar_name
+    kernel = Banner(name="甄选 15", page="", series="中坚甄选", start=0, end=1,
+                    section="常驻中坚寻访&中坚甄选")
+    assert kernel.display_name == "中坚甄选" and not kernel.six
+    assert kernel.calendar_name == "常驻中坚寻访&中坚甄选", kernel.calendar_name
+    # 播报优先用 display_name
+    assert limited.to_dict(0)["display_name"] == "海渊巡游 · 克莱门莎"
+    print("  ✓ 卡池命名规则（限时池名+干员 / 常驻标准·中坚 / 日历图名）")
 
     # 4. webui.json 与本插件 API 对得上
     decl = json.loads(

@@ -194,18 +194,42 @@ class Banner:
         return not self.end
 
     @property
-    def display_name(self) -> str:
-        """播报/展示用的规范名：寻访系列 + up 六星干员名。
+    def is_rotating(self) -> bool:
+        """是否常驻轮换寻访（常驻标准 / 常驻中坚&甄选）。
 
-        中坚甄选没有固定 up，保留原名；其余按「标准寻访/中坚寻访 · 干员名」
-        组合，up 太多时只取前三位，避免播报文本过长。
+        常驻池来自 ``卡池一览`` 主页面，section 带「常驻」；限时寻访的
+        section 为空或来自活动公告，据此区分，无需新增持久化字段。
         """
-        if self.series == "中坚甄选" or "甄选" in self.name:
-            return "中坚甄选"
-        base = "中坚寻访" if "中坚" in self.series or "中坚" in self.name else "标准寻访"
-        if not self.six:
-            return base
-        return f"{base} · {'/'.join(self.six[:3])}"
+        return "常驻" in (self.section or "")
+
+    @property
+    def display_name(self) -> str:
+        """播报用的规范名。
+
+        - 限时寻访：用 PRTS 卡池本名 + up 六星，如「海渊巡游 · 克莱门莎」；
+        - 常驻标准/中坚：沿用「标准寻访/中坚寻访 · 干员」；
+        - 中坚甄选没有固定 up，保留「中坚甄选」。
+        up 太多只取前三位，避免播报文本过长。
+        """
+        up = "/".join(self.six[:3])
+        if self.is_rotating:
+            if "中坚" in self.section:
+                if "甄选" in self.name or not self.six:
+                    return "中坚甄选"
+                return f"中坚寻访 · {up}" if up else "中坚寻访"
+            return f"标准寻访 · {up}" if up else "标准寻访"
+        return f"{self.name} · {up}" if up else self.name
+
+    @property
+    def calendar_name(self) -> str:
+        """版本日历图里显示的名字。
+
+        限时寻访直接用 PRTS 卡池本名；两类常驻寻访用 PRTS 小节标题，
+        不再显示内部轮换编号（如「轮换 #197」）。
+        """
+        if self.is_rotating:
+            return "常驻中坚寻访&中坚甄选" if "中坚" in self.section else "常驻标准寻访"
+        return self.name
 
     def status(self, now: float) -> str:
         if now < self.start:
@@ -225,6 +249,7 @@ class Banner:
         return {
             "name": self.name,
             "display_name": self.display_name,
+            "calendar_name": self.calendar_name,
             "series": self.series,
             "section": self.section,
             "status": status,

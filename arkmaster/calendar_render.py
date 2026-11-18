@@ -222,8 +222,8 @@ def _draw_event_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
 
 
 def _banner_row_h(item: Dict[str, Any]) -> int:
-    """有干员头像的池子留出头像行，只带说明的池子压缩高度。"""
-    if item.get("six_list") or item.get("five_list"):
+    """有 up 六星头像的池子留出头像行，只带说明的池子压缩高度。"""
+    if item.get("six_list"):
         return BANNER_ROW_H
     return 64 if (item.get("note") or "").strip() else 54
 
@@ -255,23 +255,22 @@ def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
                        height=22, pad=9)
             x += kw + 10
         name_max = WIDTH - MARGIN - PAD - lw - 22 - x
-        d.text((x, ry + 12), _clip(d, item.get("name") or "—", f_name, name_max),
-               font=f_name, fill=dim)
+        d.text((x, ry + 12), _clip(d, item.get("calendar_name") or item.get("name") or "—",
+                                   f_name, name_max), font=f_name, fill=dim)
 
-        # 没有干员名单的池子（卫戍寻访这类）用一行说明代替头像条
+        # 没有 up 六星的池子（中坚甄选这类）用一行说明代替头像条
         note_text = (item.get("note") or "").strip()
-        if note_text and not (item.get("six_list") or item.get("five_list")):
+        if note_text and not item.get("six_list"):
             d.text((MARGIN + PAD, ry + 40),
                    _clip(d, note_text, fonts["note"], WIDTH - MARGIN * 2 - PAD * 2),
                    font=fonts["note"], fill=T.TEXT_FAINT)
 
-        # 干员头像：6★ 金圈 46px，5★ 紫圈 38px
+        # 只画 up 六星头像（金圈 46px）；五星不展示，避免画面拥挤
         ax = MARGIN + PAD
         ay = ry + 48
         overflow = False
         for names, size, ring in (
             (item.get("six_list") or [], 46, GOLD),
-            (item.get("five_list") or [], 38, PURPLE),
         ):
             if overflow:
                 break
