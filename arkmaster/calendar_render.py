@@ -318,7 +318,7 @@ def _draw_phase_rows(d: Any, top: int, items: List[Dict[str, Any]],
 
 
 def render_calendar(snapshot: Dict[str, Any], *, note: str = "",
-                    max_events: int = 6, max_banners: int = 4,
+                    max_events: int = 6, max_banners: int = 8,
                     assets: Any = None) -> Image.Image:
     """把 ``Calendar.snapshot()`` 的结果画成一张日历图。"""
     lib = T.fonts()

@@ -39,7 +39,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.4.7"
+CONFIG_VERSION = "2.4.8"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -925,7 +925,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return rows
 
     def _reminder_lines(self, rows: Sequence[Dict[str, Any]]) -> str:
-        return "\n".join(f"· {r.get('name')}　{r.get('left')}（{r.get('end')}）" for r in rows)
+        def label(r: Dict[str, Any]) -> str:
+            return str(r.get("display_name") or r.get("name") or "")
+        return "\n".join(f"· {label(r)}　{r.get('left')}（{r.get('end')}）" for r in rows)
 
     async def _persona_reminder(self, stream_id: str, rows: Sequence[Dict[str, Any]]) -> str:
         """让宿主用自己的回复人设写一句提醒；失败就退回固定文案。"""
@@ -934,7 +936,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not cfg.broadcast.persona:
             return head
         facts = "\n".join(
-            f"{r.get('name')}：{'已于 ' + str(r.get('end')) + ' 结束' if r.get('missed') else str(r.get('left')) + '后结束（' + str(r.get('end')) + '）'}"
+            f"{r.get('display_name') or r.get('name')}：{'已于 ' + str(r.get('end')) + ' 结束' if r.get('missed') else str(r.get('left')) + '后结束（' + str(r.get('end')) + '）'}"
             for r in rows
         )
         reference = f"明日方舟里即将到期的内容（北京时间）：\n{facts}"

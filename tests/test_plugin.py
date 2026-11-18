@@ -794,6 +794,19 @@ async def test_calendar(p) -> None:
         assert row.get("note"), row
     print(f"  ✓ 阶段节点 {len(phases)} 个 / 特殊卡池 {len(special)} 个")
 
+    # 5. 卡池去重：同时间窗只留一个（公告空壳不能挤掉有 up 干员的真池）
+    bans = snap.get("banners") or {}
+    all_bans = [row for bucket in ("current", "upcoming", "ended") for row in bans.get(bucket) or []]
+    windows = [(r.get("start_ts") or r.get("start"), r.get("end_ts") or r.get("end")) for r in all_bans]
+    # 用显示时间判重（start/end 文案一致即同一窗口）
+    disp = [(r.get("span"), r.get("series"), r.get("display_name")) for r in all_bans]
+    spans = [d[0] for d in disp]
+    assert len(spans) == len(set(spans)), f"同时间窗卡池重复：{spans}"
+    assert all(d[2] for d in disp), f"卡池缺少 display_name：{disp}"
+    up_names = [d[2] for d in disp if d[2] and "标准寻访 ·" in d[2]]
+    assert up_names, "应有带 up 干员的标准寻访池"
+    print(f"  ✓ 卡池去重 + 规范名（{len(all_bans)} 个池，{len(up_names)} 个带 up 名）")
+
     # 4. webui.json 与本插件 API 对得上
     decl = json.loads(
         open(os.path.join(ROOT, "webui.json"), encoding="utf-8").read()

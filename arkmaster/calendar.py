@@ -193,6 +193,20 @@ class Banner:
         """没有结束时间的池子（新人特惠之类）算常驻。"""
         return not self.end
 
+    @property
+    def display_name(self) -> str:
+        """播报/展示用的规范名：寻访系列 + up 六星干员名。
+
+        中坚甄选没有固定 up，保留原名；其余按「标准寻访/中坚寻访 · 干员名」
+        组合，up 太多时只取前三位，避免播报文本过长。
+        """
+        if self.series == "中坚甄选" or "甄选" in self.name:
+            return "中坚甄选"
+        base = "中坚寻访" if "中坚" in self.series or "中坚" in self.name else "标准寻访"
+        if not self.six:
+            return base
+        return f"{base} · {'/'.join(self.six[:3])}"
+
     def status(self, now: float) -> str:
         if now < self.start:
             return "upcoming"
@@ -210,6 +224,7 @@ class Banner:
             left_text = fmt_left(self.end - now)
         return {
             "name": self.name,
+            "display_name": self.display_name,
             "series": self.series,
             "section": self.section,
             "status": status,
@@ -993,15 +1008,22 @@ class Calendar:
                 return [Banner(**item) for item in stale]
             raise PrtsError("卡池一览暂时读不出来")
 
-        # 同一池子可能被两个页面同时收录，按名字+开启时间去重
-        seen = set()
-        unique: List[Banner] = []
+        # 同一池子可能被卡池一览/活动公告两处各收一次。空壳公告版与真池的
+        # 起止时间完全相同（如「卫戍寻访」vs「卫戍寻访01」），只是名字少了编号、
+        # 没有 up 干员。按时间窗归并，保留带干员的那个，避免空壳占掉展示名额。
+        by_window: Dict[tuple, Banner] = {}
         for item in items:
-            key = (item.name, item.start)
-            if key in seen:
+            key = (item.start, item.end)
+            old = by_window.get(key)
+            if old is None:
+                by_window[key] = item
                 continue
-            seen.add(key)
-            unique.append(item)
+            # 优先留有 up 六星的；都没有则保留非「特殊寻访」的正式条目
+            if len(item.six) > len(old.six):
+                by_window[key] = item
+            elif len(item.six) == len(old.six) and old.series == "特殊寻访" and item.series != "特殊寻访":
+                by_window[key] = item
+        unique = list(by_window.values())
         unique.sort(key=lambda item: -item.start)
         self._write_disk("banners", [item.__dict__ for item in unique])
         return unique
