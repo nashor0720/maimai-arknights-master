@@ -39,7 +39,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.4.6"
+CONFIG_VERSION = "2.4.7"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -482,7 +482,7 @@ class SyncConfig(PluginConfigBase):
 class KeywordConfig(PluginConfigBase):
     """关键词固定回复（从 325 关键词插件合并而来）。"""
 
-    __ui_label__ = "关键词回复"
+    __ui_label__ = "!?325?!"
     __ui_icon__ = "message"
     __ui_order__ = 5
 

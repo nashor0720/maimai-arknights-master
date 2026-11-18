@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "github.arkmaster.arknights-master",
-  "version": "2.4.6",
+  "version": "2.4.7",
   "name": "憧憬成为明日方舟糕手",
-  "description": "明日方舟综合助手：干员数值卡、公招截图识图、材料刷取推荐、版本日历与到期提醒；并内置关键词固定回复（原 325 插件）与可配置的回复延迟。支持群聊/私聊分离的黑白名单。",
+  "description": "明日方舟综合助手：干员数值卡、公招截图识图、材料刷取推荐、版本日历与到期提醒，另有可配置的回复延迟；内有神秘数字小彩蛋。支持群聊/私聊分离的黑白名单。",
   "author": {
     "name": "arkmaster",
     "url": "https://prts.wiki/"
