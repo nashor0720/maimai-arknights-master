@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import threading
 import time
@@ -32,6 +33,24 @@ from .prts import Prts, PrtsError
 from .recruit import Recruit
 from .render import render_operator, to_png_bytes
 from .yituliu import Yituliu
+
+
+def _jpeg_data_url(img: Any, max_chars: int = 23000) -> str:
+    """把图片压成声明式 WebUI 能接受的 data URL（宿主限制 24KB 以内）。"""
+    from io import BytesIO
+
+    for width, quality in ((320, 72), (280, 66), (240, 60), (200, 55)):
+        try:
+            small = img.copy()
+            small.thumbnail((width, 10000))
+            buf = BytesIO()
+            small.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+            data = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            continue
+        if len(data) + 23 <= max_chars:
+            return f"data:image/jpeg;base64,{data}"
+    return ""
 
 
 @dataclass
@@ -378,6 +397,40 @@ class ArkService:
     def calendar_snapshot(self, refresh: bool = False) -> Dict[str, Any]:
         """活动 + 卡池的当前快照（控制台页面与播报共用）。"""
         return self.calendar.snapshot(refresh=refresh)
+
+    def calendar_highlights(self, snapshot: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
+        """WebUI 用的活动缩略图 + 进度（data URL，声明式页面只能吃内联图片）。
+
+        进行中活动按快照顺序取前 ``limit`` 个，不足的位置补空占位：
+        声明式页面没有循环能力，只能按固定下标绑定再用 when 隐藏空位。
+        """
+        items = list((snapshot.get("activities") or {}).get("current") or [])[:limit]
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            thumb = ""
+            image = str(item.get("image") or "")
+            if image:
+                try:
+                    img = self.store.thumb(image, 320)
+                    if img is not None:
+                        thumb = _jpeg_data_url(img)
+                except Exception:
+                    thumb = ""
+            out.append(
+                {
+                    "name": str(item.get("name") or ""),
+                    "full_name": str(item.get("full_name") or item.get("name") or ""),
+                    "kind": str(item.get("kind") or ""),
+                    "span": str(item.get("span") or ""),
+                    "thumb": thumb,
+                    "progress": float(item.get("progress") or 0.0),
+                }
+            )
+        while len(out) < limit:
+            out.append(
+                {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
+            )
+        return out
 
     def calendar_summary(self, snapshot: Optional[Dict[str, Any]] = None) -> str:
         """日历的纯文本摘要，图发不出去时降级用。"""

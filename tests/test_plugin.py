@@ -714,8 +714,9 @@ async def test_riic_removed(p) -> None:
 class _FakeCalendarSvc:
     """只提供日历相关方法的替身：不联网、时间可控。"""
 
-    def __init__(self, rows=None, png: bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 40000) -> None:
+    def __init__(self, rows=None, start_rows=None, png: bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 40000) -> None:
         self.rows = rows or []
+        self.start_rows = start_rows or []
         self.png = png
         self.cards = 0
 
@@ -726,6 +727,9 @@ class _FakeCalendarSvc:
 
     def ending_soon(self, now=None, hours: float = 24.0, missed_grace: float = 0.0):
         return list(self.rows)
+
+    def starting_soon(self, now=None, grace_hours: float = 12.0):
+        return list(self.start_rows)
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False):
         self.cards += 1
@@ -774,9 +778,29 @@ async def test_calendar(p) -> None:
 
     # 3. WebUI 静态 API 的返回结构
     api = await p.api_calendar()
-    assert set(api) == {"updated", "activities", "banners", "stats", "phases"}, api
+    assert set(api) == {
+        "updated",
+        "activities",
+        "banners",
+        "stats",
+        "phases",
+        "highlights",
+    }, api
     assert api["stats"]["current"] == len(api["activities"]["current"])
-    print("  ✓ WebUI API 返回结构完整")
+    # 缩略图槽位固定 6 个（声明式页面没有循环，只能按下标绑定）
+    slots = api["highlights"]
+    assert len(slots) == 6, len(slots)
+    assert all({"name", "thumb", "progress", "span"} <= set(s) for s in slots), slots
+    filled = [s for s in slots if s["name"]]
+    assert len(filled) == min(6, len(api["activities"]["current"])), slots
+    for slot in filled:
+        assert slot["thumb"].startswith("data:image/jpeg;base64,"), slot["thumb"][:40]
+        # 宿主限制 data URL ≤ 24KB
+        assert len(slot["thumb"]) < 24000, len(slot["thumb"])
+        assert 0 <= slot["progress"] <= 100, slot["progress"]
+    blanks = [s for s in slots if not s["name"]]
+    assert all(not s["thumb"] for s in blanks), blanks
+    print(f"  ✓ WebUI API 返回结构完整（缩略图 {len(filled)} 个）")
 
     # 4. 阶段节点与特殊卡池（含卫戍寻访这类只在公告里的池子）
     snap = p.svc.calendar_snapshot()
@@ -939,7 +963,47 @@ async def test_broadcast(p) -> None:
     p._last_stream_id = ""
     print("  ✓ #ark 播报 测试 在当前会话立刻试发")
 
-    # 5. 关掉开关就什么都不做
+    # 5. 开播播报：刚开启的活动即时提醒
+    saved_rows = fake.rows
+    fake.rows = []
+    p.config.broadcast.group_ids = ["828684887"]
+    started = time.time() - 3600
+    fake.start_rows = [
+        {
+            "type": "activity",
+            "name": "新活动",
+            "display_name": "新活动",
+            "span": "11-22 16:00 → 12-02 03:59",
+            "start": "2026-11-22 16:00",
+            "end": "2026-12-02 03:59",
+            "left": "剩 9.7 天",
+            "status": "current",
+            "start_ts": started,
+        }
+    ]
+    p.config.broadcast.notify_start = True
+    p._announced = {}
+    p.ctx.persona_text = ""
+    _reset_send(p)
+    fired = await p._broadcast_once(now=started + 3600)
+    assert fired, f"活动开启却没有播报 texts={p.ctx.send.texts} logs={p.ctx.logger.records[-6:]}"
+    assert "新活动开启" in p.ctx.send.texts[-1][1], p.ctx.send.texts[-1]
+    assert any(k.startswith("start:") for k in p._announced), p._announced
+    print("  ✓ 活动开始也会播报")
+
+    # 5b. 关掉开播开关后安静
+    p.config.broadcast.notify_start = False
+    p._announced = {}
+    _reset_send(p)
+    assert await p._broadcast_once(now=started + 3600) == []
+    assert not p.ctx.send.images
+    p.config.broadcast.notify_start = True
+    fake.start_rows = []
+    fake.rows = saved_rows
+    p.config.broadcast.group_ids = orig_ids
+    print("  ✓ 关闭开播提醒后安静")
+
+    # 6. 关掉总开关就什么都不做
     p.config.broadcast.enabled = False
     p._announced = {}
     _reset_send(p)

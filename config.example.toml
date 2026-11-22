@@ -6,7 +6,7 @@
 # 是否启用插件
 enabled = true
 # 配置结构版本号，请勿随意修改（改配置结构时才递增）
-config_version = "2.4.9"
+config_version = "2.5.0"
 
 [basic]
 # 指令前缀，可配多个；大小写不敏感。留空数组则完全依赖大模型工具调用
@@ -63,6 +63,8 @@ at_hour = 16
 hours_before = 24
 # 卡池到期是否也提醒
 include_banners = true
+# 活动/卡池刚开启时是否也提醒
+notify_start = true
 # 播报用的平台名，用于推算群会话号（一般不用改）
 platform = "qq"
 # 用人设语气补一段文字播报（关掉就发固定格式的清单）

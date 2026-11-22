@@ -45,16 +45,205 @@
         },
         {
           "type": "card",
-          "label": "进行中活动",
+          "label": "活动速览（缩略图 + 进度）",
+          "children": [
+            {
+              "type": "grid",
+              "columns": 3,
+              "children": [
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.0.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.0.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.0.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.0.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.0.span"},
+                      "format": "plain"
+                    }
+                  ]
+                },
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.1.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.1.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.1.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.1.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.1.span"},
+                      "format": "plain"
+                    }
+                  ]
+                },
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.2.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.2.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.2.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.2.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.2.span"},
+                      "format": "plain"
+                    }
+                  ]
+                },
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.3.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.3.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.3.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.3.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.3.span"},
+                      "format": "plain"
+                    }
+                  ]
+                },
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.4.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.4.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.4.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.4.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.4.span"},
+                      "format": "plain"
+                    }
+                  ]
+                },
+                {
+                  "type": "card",
+                  "when": {
+                    "reference": {"scope": "query", "source": "cal", "field": "highlights.5.name"},
+                    "operator": "not_empty"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.5.name"},
+                      "format": "plain"
+                    },
+                    {
+                      "type": "image",
+                      "label": "活动图",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.5.thumb"}
+                    },
+                    {
+                      "type": "progress",
+                      "label": "活动进度",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.5.progress"}
+                    },
+                    {
+                      "type": "text",
+                      "value": {"scope": "query", "source": "cal", "field": "highlights.5.span"},
+                      "format": "plain"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "进行中活动（点任意一行看简介）",
           "children": [
             {
               "type": "table",
+              "selection": "act",
+              "detail": "act_detail",
               "value": {"scope": "query", "source": "cal", "field": "activities.current"},
               "columns": [
                 {"field": "name", "label": "活动"},
                 {"field": "kind", "label": "类型"},
                 {"field": "span", "label": "时间"},
-                {"field": "left", "label": "剩余"}
+                {"field": "left", "label": "剩余"},
+                {"field": "progress_text", "label": "进度"}
               ]
             }
           ]
@@ -77,10 +266,12 @@
         },
         {
           "type": "card",
-          "label": "即将开启",
+          "label": "即将开启（点任意一行看简介）",
           "children": [
             {
               "type": "table",
+              "selection": "next_act",
+              "detail": "next_act_detail",
               "value": {"scope": "query", "source": "cal", "field": "activities.upcoming"},
               "columns": [
                 {"field": "name", "label": "活动"},
@@ -115,12 +306,11 @@
               "type": "table",
               "value": {"scope": "query", "source": "cal", "field": "banners.current"},
               "columns": [
-                {"field": "name", "label": "卡池"},
+                {"field": "calendar_name", "label": "卡池"},
                 {"field": "series", "label": "系列"},
                 {"field": "end", "label": "结束"},
                 {"field": "left", "label": "剩余"},
                 {"field": "six", "label": "六星"},
-                {"field": "five", "label": "五星"},
                 {"field": "note", "label": "说明"}
               ]
             }
@@ -134,7 +324,7 @@
               "type": "table",
               "value": {"scope": "query", "source": "cal", "field": "banners.upcoming"},
               "columns": [
-                {"field": "name", "label": "卡池"},
+                {"field": "calendar_name", "label": "卡池"},
                 {"field": "series", "label": "系列"},
                 {"field": "start", "label": "开始"},
                 {"field": "end", "label": "结束"},
@@ -148,6 +338,45 @@
           "label": "数据时间",
           "value": {"scope": "query", "source": "cal", "field": "updated"},
           "format": "plain"
+        },
+        {
+          "type": "dialog",
+          "name": "act_detail",
+          "label": "活动详情",
+          "children": [
+            {
+              "type": "text",
+              "value": {"scope": "selection", "source": "act", "field": "full_name"},
+              "format": "plain"
+            },
+            {
+              "type": "progress",
+              "label": "活动进度",
+              "value": {"scope": "selection", "source": "act", "field": "progress"}
+            },
+            {
+              "type": "text",
+              "value": {"scope": "selection", "source": "act", "field": "desc"},
+              "format": "plain"
+            }
+          ]
+        },
+        {
+          "type": "dialog",
+          "name": "next_act_detail",
+          "label": "活动详情",
+          "children": [
+            {
+              "type": "text",
+              "value": {"scope": "selection", "source": "next_act", "field": "full_name"},
+              "format": "plain"
+            },
+            {
+              "type": "text",
+              "value": {"scope": "selection", "source": "next_act", "field": "desc"},
+              "format": "plain"
+            }
+          ]
         }
       ]
     }

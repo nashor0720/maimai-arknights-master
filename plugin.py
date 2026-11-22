@@ -39,7 +39,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.4.9"
+CONFIG_VERSION = "2.5.0"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -333,6 +333,11 @@ class BroadcastConfig(PluginConfigBase):
         default=True,
         description="卡池结束前是否也提醒",
         json_schema_extra=_ui("卡池也提醒", "开启后寻访卡池到期也会一起播报"),
+    )
+    notify_start: bool = Field(
+        default=True,
+        description="活动/卡池开始时是否也播报",
+        json_schema_extra=_ui("开播也提醒", "开启后活动或卡池刚开启时也会推一条播报"),
     )
     platform: str = Field(
         default="qq",
@@ -924,27 +929,90 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             rows.append({**row, "key": key, "missed": missed})
         return rows
 
-    def _reminder_lines(self, rows: Sequence[Dict[str, Any]]) -> str:
+    def _pending_start_reminders(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """刚开启、且还没播报过开播的活动/卡池。
+
+        开播即时提醒（不等结束前一天的时刻）；若开播时机器人不在线，
+        恢复后 12 小时内也会补一句「已开启」。
+        """
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.broadcast.notify_start:
+            return []
+        stamp = time.time() if now is None else float(now)
+        rows: List[Dict[str, Any]] = []
+        try:
+            items = self.svc.calendar.starting_soon(stamp, grace_hours=12.0)
+        except Exception as exc:
+            self.ctx.logger.warning("读取待开播活动失败：%s", exc)
+            return []
+        for row in items:
+            if row.get("type") == "banner" and not cfg.broadcast.include_banners:
+                continue
+            start = float(row.get("start_ts") or 0.0)
+            if not start:
+                continue
+            key = f"start:{row.get('type')}:{row.get('name')}:{int(start)}"
+            rows.append({**row, "key": key, "missed": False, "start_event": True})
+        return rows
+
+    def _reminder_lines(self, rows: Sequence[Dict[str, Any]], mode: str = "end") -> str:
         def label(r: Dict[str, Any]) -> str:
             return str(r.get("display_name") or r.get("name") or "")
+        if mode == "start":
+            return "\n".join(
+                f"· {label(r)}　已开启（{r.get('span') or ''}）" for r in rows
+            )
         return "\n".join(f"· {label(r)}　{r.get('left')}（{r.get('end')}）" for r in rows)
 
-    async def _persona_reminder(self, stream_id: str, rows: Sequence[Dict[str, Any]]) -> str:
+    async def _persona_reminder(
+        self,
+        stream_id: str,
+        rows: Sequence[Dict[str, Any]],
+        start_rows: Sequence[Dict[str, Any]] = (),
+    ) -> str:
         """让宿主用自己的回复人设写一句提醒；失败就退回固定文案。"""
         cfg = cast(ArknightsConfig, self.config)
-        head = "【活动即将结束】\n" + self._reminder_lines(rows)
+        blocks: List[str] = []
+        if start_rows:
+            blocks.append("【新活动开启】\n" + self._reminder_lines(start_rows, "start"))
+        if rows:
+            blocks.append("【活动即将结束】\n" + self._reminder_lines(rows))
+        head = "\n\n".join(blocks)
         if not cfg.broadcast.persona:
             return head
-        facts = "\n".join(
-            f"{r.get('display_name') or r.get('name')}：{'已于 ' + str(r.get('end')) + ' 结束' if r.get('missed') else str(r.get('left')) + '后结束（' + str(r.get('end')) + '）'}"
-            for r in rows
-        )
-        reference = f"明日方舟里即将到期的内容（北京时间）：\n{facts}"
-        instruction = (
-            "你是这个群里的老玩家，用你自己平时的说话语气口语化地提醒大家这件事："
-            "一到两句，别用列表和序号，别把每个数字都念一遍，只说他快到期了和还剩多久；"
-            "不要编造卡池或活动内容，也不要承诺官方未公布的事。"
-        )
+        facts: List[str] = []
+        for r in start_rows:
+            facts.append(
+                f"{r.get('display_name') or r.get('name')}：刚刚开启（{r.get('span') or ''}）"
+            )
+        for r in rows:
+            facts.append(
+                f"{r.get('display_name') or r.get('name')}："
+                + (
+                    "已于 " + str(r.get("end")) + " 结束"
+                    if r.get("missed")
+                    else str(r.get("left")) + "后结束（" + str(r.get("end")) + "）"
+                )
+            )
+        reference = "明日方舟里最近有变动的内容（北京时间）：\n" + "\n".join(facts)
+        if start_rows and rows:
+            instruction = (
+                "你是这个群里的老玩家，用你自己平时的说话语气口语化地提醒大家："
+                "有哪些新内容刚开、哪些快到期了；两到三句，别用列表和序号，"
+                "别把每个数字都念一遍；不要编造卡池或活动内容，也不要承诺官方未公布的事。"
+            )
+        elif start_rows:
+            instruction = (
+                "你是这个群里的老玩家，用你自己平时的说话语气口语化地告诉大家有新内容开了："
+                "一到两句，别用列表和序号，别把每个数字都念一遍；"
+                "不要编造卡池或活动内容，也不要承诺官方未公布的事。"
+            )
+        else:
+            instruction = (
+                "你是这个群里的老玩家，用你自己平时的说话语气口语化地提醒大家这件事："
+                "一到两句，别用列表和序号，别把每个数字都念一遍，只说他快到期了和还剩多久；"
+                "不要编造卡池或活动内容，也不要承诺官方未公布的事。"
+            )
         try:
             result = await asyncio.wait_for(
                 self.ctx.maisaka.reply.generate(
@@ -989,7 +1057,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not targets:
             return []
         rows = self._pending_reminders(now)
-        if force and not rows:
+        start_rows = self._pending_start_reminders(now)
+        if force and not rows and not start_rows:
             # 测试播报：挑离现在最近的未结束内容，哪怕还没到窗口
             try:
                 # 测试播报用不带 end 的 key，刻意与正常播报的 key 区分：
@@ -1001,17 +1070,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             except Exception as exc:
                 self.ctx.logger.warning("测试播报取数失败：%s", exc)
                 rows = []
-        if not rows:
+        if not rows and not start_rows:
             return []
+
+        def unannounced(item: Dict[str, Any]) -> bool:
+            return any(f"{item['key']}@{stream}" not in self._announced for _gid, stream in targets)
+
         # 所有目标都已经播过的条目不再重复渲染
-        rows = [
-            r for r in rows
-            if any(f"{r['key']}@{stream}" not in self._announced for _gid, stream in targets)
-        ]
-        if not rows:
+        rows = [r for r in rows if unannounced(r)]
+        start_rows = [r for r in start_rows if unannounced(r)]
+        if not rows and not start_rows:
             return []
         stamp = time.time() if now is None else float(now)
-        names = "、".join(str(r.get("name") or "") for r in rows[:4])
+        names = "、".join(str(r.get("name") or "") for r in (start_rows + rows)[:4])
         try:
             image, _summary = await asyncio.wait_for(
                 self._run(self.svc.calendar_card, cfg.render.max_width, False),
@@ -1021,17 +1092,20 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self.ctx.logger.warning("活动提醒图渲染失败：%s", exc)
             image = None
         if dry_run:
-            return rows
+            return start_rows + rows
         delivered = 0
         for gid, stream in targets:
             pending = [r for r in rows if f"{r['key']}@{stream}" not in self._announced]
-            if not pending:
+            pending_start = [
+                r for r in start_rows if f"{r['key']}@{stream}" not in self._announced
+            ]
+            if not pending and not pending_start:
                 continue
             sent_any = False
             try:
                 if image:
                     sent_any = bool(await self._send_image(image, stream)) or sent_any
-                text = await self._persona_reminder(stream, pending)
+                text = await self._persona_reminder(stream, pending, pending_start)
                 if text:
                     await self.ctx.send.text(text, stream)
                     sent_any = True
@@ -1045,12 +1119,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if not sent_any:
                 continue
             delivered += 1
-            for row in pending:
+            for row in pending + pending_start:
                 self._announced[f"{row['key']}@{stream}"] = stamp
             self.ctx.logger.info("活动提醒已播报到 %s（%s）", gid, names)
         if delivered:
             self._write_json_state("broadcast_state.json", {"announced": dict(self._announced)})
-        return rows if delivered else []
+        return (start_rows + rows) if delivered else []
 
     def _broadcast_status_text(self) -> str:
         cfg = cast(ArknightsConfig, self.config)
@@ -1071,12 +1145,22 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             f"规则：内容结束前一天的 {cfg.broadcast.at_hour}:00 之后提醒，"
             f"卡池{'也提醒' if cfg.broadcast.include_banners else '不提醒'}"
         )
+        lines.append(f"开播提醒：{'开启（新内容开启时即时播报）' if cfg.broadcast.notify_start else '关闭'}")
         try:
             rows = self._pending_reminders()
         except Exception:
             rows = []
+        try:
+            start_rows = self._pending_start_reminders()
+        except Exception:
+            start_rows = []
+        pending_lines: List[str] = []
+        if start_rows:
+            pending_lines.append("待播报（已开启）：\n" + self._reminder_lines(start_rows, "start"))
         if rows:
-            lines.append("待播报：\n" + self._reminder_lines(rows))
+            pending_lines.append("待播报（即将结束）：\n" + self._reminder_lines(rows))
+        if pending_lines:
+            lines.extend(pending_lines)
         else:
             try:
                 upcoming = self.svc.calendar.ending_soon(time.time(), hours=max(1, cfg.broadcast.hours_before))
@@ -2060,6 +2144,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             "updated": "",
             "activities": {"current": [], "upcoming": [], "ended": []},
             "banners": {"current": [], "upcoming": [], "ended": []},
+            "highlights": [
+                {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
+                for _ in range(6)
+            ],
             "stats": {"current": 0, "upcoming": 0, "ended": 0, "banners": 0},
             "phases": [],
         }
@@ -2072,18 +2160,35 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return empty
         acts = snap.get("activities") or {}
         bans = snap.get("banners") or {}
+
+        def with_progress(rows: Any) -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
+            for row in rows or []:
+                prog = row.get("progress")
+                if not isinstance(prog, (int, float)):
+                    prog = 0.0
+                out.append({**row, "progress": float(prog), "progress_text": f"{float(prog):.0f}%"})
+            return out
+
+        try:
+            highlights = await self._run(self.svc.calendar_highlights, snap, 6)
+        except Exception as exc:
+            self.ctx.logger.warning("WebUI 活动缩略图生成失败：%s", exc)
+            highlights = []
+
         return {
             "updated": str(snap.get("updated") or ""),
             "activities": {
-                "current": list(acts.get("current") or []),
-                "upcoming": list(acts.get("upcoming") or []),
-                "ended": list(acts.get("ended") or []),
+                "current": with_progress(acts.get("current")),
+                "upcoming": with_progress(acts.get("upcoming")),
+                "ended": with_progress(acts.get("ended")),
             },
             "banners": {
                 "current": list(bans.get("current") or []),
                 "upcoming": list(bans.get("upcoming") or []),
                 "ended": list(bans.get("ended") or []),
             },
+            "highlights": highlights,
             "stats": {
                 "current": len(acts.get("current") or []),
                 "upcoming": len(acts.get("upcoming") or []),

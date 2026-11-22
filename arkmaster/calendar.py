@@ -140,6 +140,35 @@ class Activity:
             return None
         return self.end - now
 
+    def progress_pct(self, now: float) -> Optional[float]:
+        """活动进行进度（0~100）。未开始 0、已结束 100，常驻玩法返回 None。"""
+        if not (self.start and self.end) or self.permanent:
+            return None
+        if now < self.start:
+            return 0.0
+        if now >= self.end:
+            return 100.0
+        return round((now - self.start) / (self.end - self.start) * 100, 1)
+
+    def describe(self, now: float) -> str:
+        """活动的结构化简述：全名、类型、起止、兑换截止、进度等。
+
+        PRTS 活动页正文结构不统一，没有稳定的简介字段，因此用活动自身的
+        元数据拼出一段比「名字 + 时间」更丰富的说明。
+        """
+        status = self.status(now)
+        head = {"current": "进行中", "upcoming": "未开始", "ended": "已结束"}.get(status, "")
+        meta = " · ".join(x for x in (self.kind or "活动", head) if x)
+        lines = [self.name, meta]
+        if self.start and self.end:
+            lines.append(f"开放时间：{fmt_span(self.start, self.end)}")
+        if self.redeem_end:
+            lines.append(f"商店兑换截止：{fmt_ts(self.redeem_end)}")
+        prog = self.progress_pct(now)
+        if prog is not None:
+            lines.append(f"进度：{prog:.0f}%（{fmt_left(self.left_seconds(now))}）")
+        return "\n".join(lines)
+
     def to_dict(self, now: float) -> Dict[str, Any]:
         left = self.left_seconds(now)
         status = self.status(now)
@@ -159,6 +188,8 @@ class Activity:
             "page": self.page,
             "image": self.image,
             "permanent": self.permanent,
+            "progress": self.progress_pct(now),
+            "desc": self.describe(now),
         }
 
     def recent_ts(self) -> Optional[int]:
@@ -1234,6 +1265,36 @@ class Calendar:
             row["end_ts"] = banner.end
             out.append(row)
         out.sort(key=lambda row: row.get("end") or "")
+        return out
+
+    def starting_soon(self, now: Optional[float] = None, grace_hours: float = 12.0) -> List[Dict[str, Any]]:
+        """已经开始、且开始时间在 grace 窗口内的活动/卡池（供开播提醒用）。
+
+        窗口的存在让机器人开播时若刚好不在线，恢复后也能补一句「已开启」，
+        而不是整条提醒消失。常驻玩法不算「开始」。
+        """
+        now = time.time() if now is None else now
+        floor = now - grace_hours * 3600
+
+        def wanted(start: Optional[float]) -> bool:
+            return bool(start) and floor <= start <= now
+
+        out: List[Dict[str, Any]] = []
+        for item in self.activities(now):
+            if item.permanent or not wanted(item.start):
+                continue
+            row = item.to_dict(now)
+            row["type"] = "activity"
+            row["start_ts"] = item.start
+            out.append(row)
+        for banner in self.banners():
+            if not wanted(banner.start):
+                continue
+            row = banner.to_dict(now)
+            row["type"] = "banner"
+            row["start_ts"] = banner.start
+            out.append(row)
+        out.sort(key=lambda row: row.get("start_ts") or 0, reverse=True)
         return out
 
     def stats(self) -> Dict[str, Any]:

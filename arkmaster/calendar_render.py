@@ -219,6 +219,18 @@ def _draw_event_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
             sub = item.get("span") or ""
             d.text((cx, ry + 46), _clip(d, sub, f_span, name_max), font=f_span,
                    fill=T.TEXT_DIM if status != "ended" else T.TEXT_FAINT)
+            # 进行中活动：底部加一条进度条 + 百分比
+            prog = item.get("progress")
+            if status == "current" and isinstance(prog, (int, float)):
+                pct_text = f"{prog:.0f}%"
+                pw = d.textlength(pct_text, font=f_span)
+                bx, by = cx, ry + 64
+                bw = int(max(40, name_max - pw - 14))
+                bh = 6
+                d.rounded_rectangle((bx, by, bx + bw, by + bh), radius=3, fill=T.DIVIDER)
+                fillw = max(bh, int(bw * min(100.0, max(0.0, prog)) / 100))
+                d.rounded_rectangle((bx, by, bx + fillw, by + bh), radius=3, fill=T.ACCENT)
+                d.text((bx + bw + 12, by - 4), pct_text, font=f_span, fill=T.TEXT_DIM)
 
 
 def _banner_row_h(item: Dict[str, Any]) -> int:
@@ -268,28 +280,30 @@ def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
         # 只画 up 六星头像（金圈 46px）；五星不展示，避免画面拥挤
         ax = MARGIN + PAD
         ay = ry + 48
-        overflow = False
-        for names, size, ring in (
-            (item.get("six_list") or [], 46, GOLD),
-        ):
-            if overflow:
+        six_names = item.get("six_list") or []
+        shown = 0
+        for op_name in six_names[:6]:
+            pic = _avatar(assets, op_name, 46)
+            if pic is not None:
+                d.ellipse((ax - 2, ay - 2, ax + 47, ay + 47), outline=GOLD, width=2)
+                img.paste(pic, (ax, ay), pic)
+            else:
+                d.ellipse((ax, ay, ax + 46, ay + 46), fill=T.ACCENT_SOFT, outline=GOLD, width=2)
+            label = _clip(d, op_name, f_ava, 74)
+            d.text((ax + 53, ay + 13), label, font=f_ava, fill=(150, 106, 32))
+            ax += 46 + 7 + int(d.textlength(label, font=f_ava)) + 14
+            shown += 1
+            if ax > WIDTH - MARGIN - PAD - 120:
                 break
-            name_color = (150, 106, 32) if size == 46 else (118, 92, 168)
-            for op_name in names[:6]:
-                pic = _avatar(assets, op_name, size)
-                cy = ay + (46 - size) // 2
-                if pic is not None:
-                    d.ellipse((ax - 2, cy - 2, ax + size + 1, cy + size + 1), outline=ring, width=2)
-                    img.paste(pic, (ax, cy), pic)
-                else:
-                    d.ellipse((ax, cy, ax + size, cy + size), fill=T.ACCENT_SOFT, outline=ring, width=2)
-                label = _clip(d, op_name, f_ava, 74)
-                d.text((ax + size + 7, ay + 13), label, font=f_ava, fill=name_color)
-                step = size + 7 + int(d.textlength(label, font=f_ava)) + 14
-                ax += step
-                if ax > WIDTH - MARGIN - PAD - 120:
-                    overflow = True
-                    break
+
+        # 放不下的干员用 +N 提示，别让人以为池里只有这几个
+        rest = len(six_names) - shown
+        if rest > 0:
+            badge = f"+{rest}"
+            bw = int(d.textlength(badge, font=f_ava)) + 22
+            bx = min(ax, WIDTH - MARGIN - PAD - bw)
+            d.rounded_rectangle((bx, ay + 9, bx + bw, ay + 37), radius=14, fill=T.ACCENT_SOFT)
+            d.text((bx + 11, ay + 13), badge, font=f_ava, fill=(150, 106, 32))
 
 
 def _draw_phase_rows(d: Any, top: int, items: List[Dict[str, Any]],
