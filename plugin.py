@@ -40,7 +40,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.1"
+CONFIG_VERSION = "2.6.2"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -1837,9 +1837,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     async def _try_keyword_reply(
         self, message: Dict[str, Any], text: str, stream_id: str, user_id: str,
-        is_group: bool, message_id: str,
+        is_group: bool, message_id: str, *, chat_id: str = "",
     ) -> bool:
-        """命中关键词则延迟后固定回复并返回 True（调用方据此 abort）。"""
+        """命中关键词则先走统一黑白名单校验，通过后延迟固定回复并返回 True（调用方据此 abort）。"""
         cfg = cast(ArknightsConfig, self.config).keyword
         if not cfg.enabled or not cfg.keywords or not str(cfg.reply_text or "").strip():
             return False
@@ -1854,6 +1854,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return False
         hit = self._kw_match(text, cfg.keywords, cfg.case_sensitive)
         if not hit:
+            return False
+        # 统一黑白名单校验（与前缀/自然语言/公招识图保持一致，禁止绕过 [access]）
+        blocked = self._blocked_reply(
+            stream_id, user_id, is_group=is_group, chat_id=chat_id
+        )
+        if blocked is not None:
+            if blocked and stream_id:
+                await self._send_text_delayed(blocked, stream_id)
+                return True
             return False
         # 同一条消息只回一次（hook 重复派发兜底）
         if message_id and self._keyword_last_msg.get(stream_id) == message_id:
@@ -1931,7 +1940,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                  or (message.get("message_info") or {}).get("message_id") or "")
             )
             if await self._try_keyword_reply(
-                message, text, stream_id, user_id, is_group, message_id
+                message, text, stream_id, user_id, is_group, message_id, chat_id=chat_id
             ):
                 return _ABORT
 

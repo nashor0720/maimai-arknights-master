@@ -295,6 +295,33 @@ async def test_keyword_reply(p) -> None:
     cfg.delay.send_delay_seconds = 0.0
     print("  ✓ 回复延迟路径已接入")
 
+    # 6) 关键词回复受 [access] 黑白名单约束（不可绕过访问限制）
+    cfg.access.mode = "whitelist"
+    cfg.access.group_whitelist = ["888888"]
+    cfg.access.refused_hint = ""
+    cfg.permission.admin_users = ["10000"]
+    _reset_send(p)
+    res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
+    assert res is None and not p.ctx.send.texts, f"非白名单群不应触发关键词回复: {res} {p.ctx.send.texts}"
+    # 管理员豁免仍可触发
+    _reset_send(p)
+    res = await call_hook(p, "325是什么意思", user_id="10000", group_id="726536549")
+    assert isinstance(res, dict) and res.get("action") == "abort" and p.ctx.send.texts, "管理员豁免应触发"
+    # 黑名单用户 + 统一拦截提示
+    cfg.access.mode = "off"
+    cfg.access.user_blacklist = ["20001"]
+    cfg.access.refused_hint = "暂未开放"
+    _reset_send(p)
+    res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
+    assert isinstance(res, dict) and res.get("action") == "abort", res
+    assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "暂未开放", p.ctx.send.texts
+    # 还原
+    cfg.access.user_blacklist = []
+    cfg.access.group_whitelist = []
+    cfg.access.refused_hint = ""
+    cfg.permission.admin_users = []
+    print("  ✓ 关键词回复受黑白名单约束（含静默/统一提示/管理员豁免）")
+
 
 async def test_fuzzy_item(p) -> None:
     # 材料名打错字也要接住（半自动溶剂 vs 半自然溶剂），否则整句会漏进大模型，多出一句点评

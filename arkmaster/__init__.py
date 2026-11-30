@@ -6,5 +6,5 @@
 - 企鹅物流（https://penguin-stats.cn/）—— 关卡掉率
 """
 
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 __all__ = ["wikitext", "model", "net", "prts", "drops", "yituliu", "recruit", "render", "textutil", "assets", "data"]
