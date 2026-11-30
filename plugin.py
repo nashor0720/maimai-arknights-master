@@ -5,10 +5,10 @@
 * **干员卡片**：名称/绰号识别 → PRTS 数值渲染成干员数据卡图片
 * **材料卡片**：某材料在哪一关刷最好 → 企鹅物流掉率 × 一图流材料估值，综合效率推荐图
 * **公招截图识图**：收到「公开招募」界面截图 → 自动认出已选标签 → 4~6★ 组合可能性图
-* **版本日历**：``#ark 日历`` → 刚结束/进行中/即将开启的活动与卡池；含 WebUI 控制台页面，
+* **版本日历**：``/ark 日历`` → 刚结束/进行中/即将开启的活动与卡池；含 WebUI 控制台页面，
   以及「活动结束前一天 16:00 后」向播报白名单群主动提醒
 
-另有基础设施：后台定时更新数据、群聊/私聊分离的黑白名单、``#ark 帮助`` 与 ``#ark 状态``。
+另有基础设施：后台定时更新数据、群聊/私聊分离的黑白名单、``/ark 帮助`` 与 ``/ark 状态``。
 协议层只做收发，所有业务逻辑在 ``arkmaster`` 包里。
 """
 
@@ -40,7 +40,15 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.5.1"
+CONFIG_VERSION = "2.5.2"
+
+# 325 彩蛋默认回复文案
+_DEFAULT_325_REPLY = (
+    "真拿你没办法，坐好喽，所以325是什么意思🤔，难道是出自明日方舟up主魔法ZC目录2024年3月11日的直播，"
+    "彼时由龙哥哥今天又鸽了主办的明日方舟集成战略民间赛事仙术杯第五届正在如火如荼地展开中，"
+    "本届仙术杯采取团队赛的形式，ZC代表冠军厨小队的第二位出战，使用科学分队焰影苇草开"
+    "但由于临场过于紧张运气Maybe和肉鸽基础不够扎实等原因在第三层关底利刃所指暴毙，局内结算325分吗？"
+)
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -138,7 +146,7 @@ def _ui(label: str, hint: str = "", **extra: Any) -> Dict[str, Any]:
 
 
 class PluginSectionConfig(PluginConfigBase):
-    """``[plugin]`` 是 MaiBot 的保留节：必须存在且带 config_version，否则配置校验不通过。"""
+    """插件基础信息与总开关。"""
 
     __ui_label__ = "插件信息"
     __ui_icon__ = "info"
@@ -146,15 +154,15 @@ class PluginSectionConfig(PluginConfigBase):
 
     enabled: bool = Field(
         default=True,
-        description="关掉后插件不再响应任何指令与工具调用，但会保留缓存文件",
-        json_schema_extra=_ui("启用插件", "总开关。关闭后不会响应消息，也不向大模型暴露工具"),
+        description="关闭后插件停止响应消息与工具调用，本地缓存保留",
+        json_schema_extra=_ui("启用插件", "总开关。关掉后不再响应指令，也不向模型提供工具"),
     )
     config_version: str = Field(
         default=CONFIG_VERSION,
-        description="配置结构版本号，MaiBot 用它判断是否需要迁移配置，请勿随意修改",
+        description="配置版本号，升级时用于自动迁移，请勿手动改小",
         json_schema_extra=_ui(
             "配置版本",
-            "由插件维护，升级插件时会自动迁移；手动改小会导致旧字段被重新补默认值",
+            "自动维护，一般不用改",
             rows=1,
         ),
     )
@@ -168,51 +176,49 @@ class BasicConfig(PluginConfigBase):
     __ui_order__ = 0
 
     command_prefixes: List[str] = Field(
-        default=["#ark", "/ark", "ark"],
-        description="强制指令前缀列表，命中任意一个就开始查询；留空则只走自然语言工具调用",
+        default=["/ark"],
+        description="指令前缀列表，命中任意一个即可触发；留空则只走自然语言",
         json_schema_extra=_ui(
             "指令前缀",
-            "每行一个。默认 #ark 与 /ark 都认，群聊里直接打 /ark 逻各斯 就能出图",
-            placeholder="#ark",
+            "每行一个，默认 /ark，比如发「/ark 逻各斯」就能出图",
+            placeholder="/ark",
             min_items=0,
         ),
     )
     group_auto_reply: bool = Field(
         default=True,
-        description="不带前缀时，识别到明确的明日方舟话题是否自动回答（群聊与私聊都生效）",
+        description="不带前缀时，识别到明确的方舟查询需求是否直接回复（群聊/私聊均生效）",
         json_schema_extra=_ui(
-            "自然语言自动回答",
-            "开启后说「公招 减速 狙击」「刷固源岩去哪」「帮我看看逻各斯的数值」这类话会直接作答，"
-            "效果与带前缀一致（发完即结束，不会被大模型再点评）；关闭后只能靠前缀或大模型主动调用工具",
+            "自动识别自然语言",
+            "开启后说「固源岩在哪刷」「看看逻各斯的面板」之类会直接出图；关掉就只认指令前缀",
         ),
     )
     log_queries: bool = Field(
         default=False,
-        description="是否在日志里记录每次查询内容（排查问题时打开）",
-        json_schema_extra=_ui("记录查询日志", "排查用：把每次解析出的查询类型与参数写进日志"),
+        description="是否在日志中记录每次查询内容（排查问题时再开）",
+        json_schema_extra=_ui("记录查询日志", "调试用，会把每次解析出的查询类型和参数打到日志里"),
     )
     scan_recruit_image: bool = Field(
         default=True,
-        description="有人发公开招募界面截图时，自动识别标签并生成组合可能性图",
+        description="检测到公开招募截图时，自动识别标签并回复组合图",
         json_schema_extra=_ui(
             "识别公招截图",
-            "开启后把「公开招募」界面截图发到群里，插件自动认出已选标签并回一张组合可能性图；"
-            "认不出标签的普通图片不会被理会",
+            "发「公开招募」界面截图后自动出标签组合图，普通图片和表情包不会理会",
         ),
     )
     cache_dir: str = Field(
         default="",
-        description="数据缓存目录（留空则使用插件目录下的 data/cache）",
+        description="数据缓存目录（留空则放在插件目录下的 data/cache）",
         json_schema_extra=_ui(
             "缓存目录",
-            "留空最省事；要放别的盘就写绝对路径，例如 D:/maibot_cache/arknights",
+            "留空就行；想换到其他盘可以填绝对路径，比如 D:/maibot_cache/arknights",
             placeholder="（留空 = 插件目录/data/cache）",
         ),
     )
 
 
 class RenderConfig(PluginConfigBase):
-    """干员数据卡的渲染与发送。"""
+    """卡片渲染与发送设置。"""
 
     __ui_label__ = "干员卡片渲染"
     __ui_icon__ = "image"
@@ -220,28 +226,28 @@ class RenderConfig(PluginConfigBase):
 
     send_image: bool = Field(
         default=True,
-        description="是否发送渲染好的干员数据卡图片",
-        json_schema_extra=_ui("发送图片", "关闭后只回纯文本数值摘要"),
+        description="是否以图片形式发送卡片",
+        json_schema_extra=_ui("发送图片", "关掉后只发纯文字摘要"),
     )
     max_width: int = Field(
         default=1080,
-        description="卡片画布宽度（像素），建议 900~1400",
-        json_schema_extra=_ui("卡片宽度", "像素。移动端 1080 最清晰，太宽会被聊天软件压缩", min=600, max=2000, step=20),
+        description="图片最大宽度（像素），建议 900~1400",
+        json_schema_extra=_ui("卡片宽度", "手机上看 1080 最清楚，太宽容易被聊天软件压糊", min=600, max=2000, step=20),
     )
     timeout_sec: float = Field(
         default=45.0,
-        description="单次渲染 + 取图的总超时（秒），超时则降级为纯文本",
-        json_schema_extra=_ui("渲染超时", "秒。首次查询要下载立绘与图标，超时可以调大", min=5, max=180, step=5),
+        description="拉图和渲染的总超时（秒），超时后会回退成文字",
+        json_schema_extra=_ui("渲染超时", "首次查某个干员要下立绘和图标，网络慢可以适当调大", min=5, max=180, step=5),
     )
     text_fallback: bool = Field(
         default=True,
-        description="发图失败时是否降级为纯文本数值摘要",
-        json_schema_extra=_ui("失败降级文本", "图片发不出去时改为发送文字版数值"),
+        description="发图失败或超时时，是否改发纯文字摘要",
+        json_schema_extra=_ui("失败改发文字", "图片发不出去时至少把文字数值发出来"),
     )
 
 
 class DataConfig(PluginConfigBase):
-    """PRTS / 企鹅物流 / 一图流 三个数据源的缓存与取样参数。"""
+    """PRTS / 企鹅物流 / 一图流 缓存与取样参数。"""
 
     __ui_label__ = "数据源"
     __ui_icon__ = "database"
@@ -249,41 +255,41 @@ class DataConfig(PluginConfigBase):
 
     prts_ttl_hours: float = Field(
         default=168.0,
-        description="PRTS wiki 缓存有效期（小时，默认 7 天）",
-        json_schema_extra=_ui("PRTS 缓存时间", "小时。干员数据变动不频繁，168 小时足够", min=1, max=720, step=1),
+        description="PRTS Wiki 缓存时长（小时，默认 7 天）",
+        json_schema_extra=_ui("PRTS 缓存时间", "干员数据变动少，默认 168 小时够用", min=1, max=720, step=1),
     )
     drops_ttl_hours: float = Field(
         default=6.0,
-        description="企鹅物流掉率缓存有效期（小时）",
-        json_schema_extra=_ui("掉率缓存时间", "小时。掉率每天在变，建议 4~12", min=0.5, max=72, step=0.5),
+        description="企鹅物流掉率缓存时长（小时）",
+        json_schema_extra=_ui("掉率缓存时间", "建议 4~12 小时", min=0.5, max=72, step=0.5),
     )
     yituliu_ttl_hours: float = Field(
         default=12.0,
-        description="一图流材料估值缓存有效期（小时）",
-        json_schema_extra=_ui("估值缓存时间", "小时。材料理智价值变化慢，12 小时足够", min=0.5, max=168, step=0.5),
+        description="一图流材料估值缓存时长（小时）",
+        json_schema_extra=_ui("估值缓存时间", "材料理智价值变动慢，12 小时足够", min=0.5, max=168, step=0.5),
     )
     sample_size: int = Field(
         default=300,
-        description="一图流材料估值取样量（接口要求不小于 50）",
-        json_schema_extra=_ui("估值取样量", "越大越稳但越慢，接口最小值 50", min=50, max=2000, step=10),
+        description="一图流材料估值取样量（最小 50）",
+        json_schema_extra=_ui("估值取样量", "数值越大越稳但拉取越慢，默认 300 即可", min=50, max=2000, step=10),
     )
     min_samples: int = Field(
         default=30,
-        description="企鹅物流掉率统计的最小样本量，低于该次数的关卡会被过滤",
-        json_schema_extra=_ui("最小样本量", "样本太少时掉率不可信，30 是保守值", min=1, max=10000, step=1),
+        description="企鹅物流掉率的最小样本量，低于该次数的关卡不参与排序",
+        json_schema_extra=_ui("最小样本量", "过滤掉样本太少、掉率失真的关卡", min=1, max=10000, step=1),
     )
     include_event_stages: bool = Field(
         default=True,
-        description="刷材料推荐里是否包含当期活动关卡",
+        description="刷材料推荐是否包含当期活动关",
         json_schema_extra=_ui(
             "包含当期活动关卡",
-            "默认开启：材料在活动关更划算时能一起推荐出来；活动结束后这些关卡会自动消失",
+            "开启后会把正在开的刷材料活动关也算进去，活动结束自动去掉",
         ),
     )
 
 
 class BroadcastConfig(PluginConfigBase):
-    """活动到期提醒：在活动结束前一天的设定时刻之后，向播报白名单群推一张日历图。"""
+    """活动与卡池播报提醒。"""
 
     __ui_label__ = "活动提醒播报"
     __ui_icon__ = "megaphone"
@@ -291,18 +297,18 @@ class BroadcastConfig(PluginConfigBase):
 
     enabled: bool = Field(
         default=True,
-        description="是否开启活动即将结束的主动播报",
+        description="是否开启活动/卡池主动提醒",
         json_schema_extra=_ui(
             "开启活动提醒",
-            "开启后，活动/卡池结束前一天的设定时刻之后，插件会向「播报白名单群」发一张日历图提醒",
+            "开启后，活动或卡池临近结束时会自动往播报白名单群里发提醒",
         ),
     )
     group_ids: List[str] = Field(
         default=[],
-        description="播报白名单群：只往这些群里主动推提醒",
+        description="接收主动提醒的群号列表",
         json_schema_extra=_ui(
             "播报白名单群",
-            "每行一个群号；群号可在那群里发「#ark 状态」查。留空则不播报任何群",
+            "每行一个群号，不知道群号可以在群里发「/ark 状态」查看；留空则不推送",
             placeholder="700000001",
         ),
     )
@@ -310,10 +316,10 @@ class BroadcastConfig(PluginConfigBase):
         default=16,
         ge=0,
         le=23,
-        description="活动结束前一天的几点之后才开始播报",
+        description="结束前一天几点后开始播报（0~23）",
         json_schema_extra=_ui(
             "当天几点后播报",
-            "默认 16（下午四点）：16:00 以后才会推提醒，凌晨不会打扰",
+            "默认 16（下午 4 点），避免半夜打扰群友",
             min=0,
             max=23,
             step=1,
@@ -323,10 +329,10 @@ class BroadcastConfig(PluginConfigBase):
         default=24,
         ge=1,
         le=168,
-        description="离结束只剩多少小时以内才提醒",
+        description="距离结束多少小时以内触发提醒",
         json_schema_extra=_ui(
             "提前小时数",
-            "默认 24：结束前一天提醒。改大会更早提醒（最多 168 小时＝一周）",
+            "默认 24 小时（结束前一天），最大 168 小时",
             min=1,
             max=168,
             step=1,
@@ -334,38 +340,38 @@ class BroadcastConfig(PluginConfigBase):
     )
     include_banners: bool = Field(
         default=True,
-        description="卡池结束前是否也提醒",
-        json_schema_extra=_ui("卡池也提醒", "开启后寻访卡池到期也会一起播报"),
+        description="卡池到期时是否一起提醒",
+        json_schema_extra=_ui("卡池也提醒", "寻访卡池快结束时一并播报"),
     )
     notify_start: bool = Field(
         default=True,
-        description="活动/卡池开始时是否也播报",
-        json_schema_extra=_ui("开播也提醒", "开启后活动或卡池刚开启时也会推一条播报"),
+        description="新活动或新卡池开启时是否播报",
+        json_schema_extra=_ui("开播也提醒", "新活动或卡池刚上线时也发一条提醒"),
     )
     platform: str = Field(
         default="qq",
-        description="播报用的平台名，用于推算群会话号（一般不用改）",
-        json_schema_extra=_ui("平台", "默认 qq；换了适配器才需要改", placeholder="qq"),
+        description="播报平台标识（默认 qq，一般不用改）",
+        json_schema_extra=_ui("平台", "换了非 QQ 适配器才需要改", placeholder="qq"),
     )
     persona: bool = Field(
         default=True,
-        description="用人设语气补一段文字播报",
+        description="用机器人的自身人设口吻写提醒文案",
         json_schema_extra=_ui(
             "人设语气文字",
-            "开启后由 MaiBot 自己的回复人设写一两句口语化提醒；关闭则发固定格式的清单文案",
+            "开启后会结合当前人设口语化播报，关掉就发简洁的清单文案",
         ),
     )
     timeout_sec: float = Field(
         default=30.0,
         ge=5,
         le=180,
-        description="人设文案生成的超时秒数",
-        json_schema_extra=_ui("文案超时", "人设文案生成最多等多久；超时就用固定文案", min=5, max=180, step=5),
+        description="生成人设文案的超时时间（秒）",
+        json_schema_extra=_ui("文案超时", "超时后自动改发固定清单文案", min=5, max=180, step=5),
     )
 
 
 class PermissionConfig(PluginConfigBase):
-    """谁能触发高开销操作。"""
+    """管理员配置。"""
 
     __ui_label__ = "权限"
     __ui_icon__ = "key"
@@ -373,13 +379,13 @@ class PermissionConfig(PluginConfigBase):
 
     admin_users: List[str] = Field(
         default=[],
-        description="管理员 QQ 号，可无视黑白名单使用插件",
-        json_schema_extra=_ui("管理员 QQ", "每行一个 QQ 号；留空表示没人有特权", placeholder="123456789"),
+        description="管理员 QQ 号列表，可不受黑白名单限制",
+        json_schema_extra=_ui("管理员 QQ", "每行一个 QQ 号；留空则不设管理员", placeholder="123456789"),
     )
 
 
 class AccessConfig(PluginConfigBase):
-    """黑白名单：群聊与私聊分开配置，谁的名单管谁。"""
+    """群聊与私聊的黑白名单。"""
 
     __ui_label__ = "黑白名单"
     __ui_icon__ = "shield"
@@ -390,59 +396,59 @@ class AccessConfig(PluginConfigBase):
         description="名单模式：off 不限制 / whitelist 仅白名单可用 / blacklist 黑名单不可用",
         json_schema_extra=_ui(
             "名单模式",
-            "白名单模式：群聊只认「群聊白名单」、私聊只认「私聊白名单」；黑名单模式：名单内的被禁止。黑名单优先于白名单",
+            "群聊和私聊分开生效，黑名单优先级高于白名单",
         ),
     )
     group_whitelist: List[str] = Field(
         default=[],
-        description="群聊白名单（群号），仅白名单模式下生效",
-        json_schema_extra=_ui("群聊白名单", "每行一个群号；群号可发「#ark 状态」查", placeholder="700000001"),
+        description="群聊白名单（仅白名单模式生效）",
+        json_schema_extra=_ui("群聊白名单", "每行一个群号，可发「/ark 状态」查看群号", placeholder="700000001"),
     )
     group_blacklist: List[str] = Field(
         default=[],
-        description="群聊黑名单（群号），任何模式下都会生效",
-        json_schema_extra=_ui("群聊黑名单", "每行一个群号，进黑名单的群一律不响应", placeholder="123456789"),
+        description="群聊黑名单（任何模式均生效）",
+        json_schema_extra=_ui("群聊黑名单", "每行一个群号，名单里的群不会响应", placeholder="123456789"),
     )
     private_whitelist: List[str] = Field(
         default=[],
-        description="私聊白名单（QQ 号），仅白名单模式下生效，只管私聊",
+        description="私聊白名单（仅白名单模式生效）",
         json_schema_extra=_ui(
             "私聊白名单",
-            "每行一个 QQ 号；只有名单内的人私聊能用。群聊不受这里影响",
+            "每行一个 QQ 号，只管私聊，不影响群聊",
             placeholder="10001",
         ),
     )
     private_blacklist: List[str] = Field(
         default=[],
-        description="私聊黑名单（QQ 号），任何模式下都会生效，只管私聊",
-        json_schema_extra=_ui("私聊黑名单", "每行一个 QQ 号；这些人私聊不响应", placeholder="10002"),
+        description="私聊黑名单（任何模式均生效）",
+        json_schema_extra=_ui("私聊黑名单", "每行一个 QQ 号，名单里的人私聊不响应", placeholder="10002"),
     )
     user_blacklist: List[str] = Field(
         default=[],
-        description="全局用户黑名单（QQ 号），任何会话都不响应，优先级最高",
-        json_schema_extra=_ui("全局用户黑名单", "每行一个 QQ 号；群里、私聊都屏蔽", placeholder="10001"),
+        description="全局用户黑名单（群聊和私聊均屏蔽）",
+        json_schema_extra=_ui("全局用户黑名单", "每行一个 QQ 号，任何地方都不响应", placeholder="10001"),
     )
     allow_private: bool = Field(
         default=True,
-        description="是否允许私聊使用（关闭后只有群聊能调用）",
-        json_schema_extra=_ui("允许私聊", "关掉后私聊发指令不会响应"),
+        description="是否允许私聊触发",
+        json_schema_extra=_ui("允许私聊", "关掉后私聊发指令不响应"),
     )
     allow_group: bool = Field(
         default=True,
-        description="是否允许群聊使用（关闭后只有私聊能调用）",
-        json_schema_extra=_ui("允许群聊", "关掉后群里发指令不会响应"),
+        description="是否允许群聊触发",
+        json_schema_extra=_ui("允许群聊", "关掉后群聊发指令不响应"),
     )
     admin_bypass: bool = Field(
         default=True,
-        description="管理员是否无视黑白名单",
-        json_schema_extra=_ui("管理员豁免", "开启后「权限 → 管理员 QQ」里的人永远可用"),
+        description="管理员是否跳过黑白名单检查",
+        json_schema_extra=_ui("管理员豁免", "开启后管理员在任何群/私聊都能用"),
     )
     refused_hint: str = Field(
         default="",
-        description="被名单拦下时回复的话（留空则完全不回复，静默忽略）",
+        description="被名单拦截时的回复内容（留空则直接忽略）",
         json_schema_extra=_ui(
             "拦截提示语",
-            "留空最省事：被拦下时插件一声不吭，不会暴露自己存在",
+            "建议留空，被拦截时安静忽略",
             placeholder="这个功能在本群没有开通呢",
             rows=2,
         ),
@@ -450,7 +456,7 @@ class AccessConfig(PluginConfigBase):
 
 
 class SyncConfig(PluginConfigBase):
-    """数据自动更新：按设定间隔在后台刷新 PRTS / 企鹅物流 / 一图流 的本地缓存。"""
+    """后台定时刷新缓存。"""
 
     __ui_label__ = "自动更新"
     __ui_icon__ = "refresh"
@@ -461,17 +467,17 @@ class SyncConfig(PluginConfigBase):
         description="是否开启后台定时更新数据",
         json_schema_extra=_ui(
             "开启自动更新",
-            "开启后插件会在后台按间隔重新抓取三个站点的数据，聊天里查询就不用等",
+            "按设定间隔在后台刷新 PRTS、企鹅物流和一图流数据，平时查图更快",
         ),
     )
     interval_hours: int = Field(
         default=24,
         ge=1,
         le=720,
-        description="每隔多少小时更新一次数据",
+        description="自动更新间隔（小时）",
         json_schema_extra=_ui(
             "更新间隔（小时）",
-            "1~720 小时。常用：6（跟活动节奏）、12、24（每天一次）、168（每周一次）",
+            "范围 1~720，一般设 12 或 24 小时就够了",
             min=1,
             max=720,
             step=1,
@@ -479,16 +485,16 @@ class SyncConfig(PluginConfigBase):
     )
     run_on_start: bool = Field(
         default=True,
-        description="插件启动时，若距上次更新已超过间隔则立即更新一次",
+        description="启动时如果距离上次更新已超过间隔，是否立刻补更一次",
         json_schema_extra=_ui(
             "启动时补更",
-            "开启：重启 MaiBot 时如果该更新了就顺手更新；关闭：重启后从头开始计时",
+            "关掉则重启后重新开始计时",
         ),
     )
 
 
 class KeywordConfig(PluginConfigBase):
-    """关键词固定回复（从 325 关键词插件合并而来）。"""
+    """325 彩蛋与自定义关键词固定回复。"""
 
     __ui_label__ = "!?325?!"
     __ui_icon__ = "message"
@@ -496,49 +502,49 @@ class KeywordConfig(PluginConfigBase):
 
     enabled: bool = Field(
         default=True,
-        description="是否开启关键词固定回复",
-        json_schema_extra=_ui("启用关键词回复", "命中关键词后单条固定回复并中止后续链路"),
+        description="是否开启关键词彩蛋回复",
+        json_schema_extra=_ui("启用关键词回复", "消息命中关键词后直接回复设定文案"),
     )
     keywords: List[str] = Field(
         default=["325是什么意思"],
-        description="任一关键词出现在消息文本中即触发（逐条判定）",
-        json_schema_extra=_ui("关键词", "消息文本包含其中任一条即触发；留空则关闭此功能"),
+        description="触发词列表，消息包含任意一条即触发",
+        json_schema_extra=_ui("触发关键词", "每行一个，留空则不触发"),
     )
     reply_text: str = Field(
-        default="",
-        description="命中后原样发出的完整文案（单条消息）",
-        json_schema_extra=_ui("回复文案", "命中关键词后原样发送，留空则不回复"),
+        default=_DEFAULT_325_REPLY,
+        description="命中关键词后发送的固定文案",
+        json_schema_extra=_ui("回复文案", "命中后原样发出，可按需修改", rows=4),
     )
     case_sensitive: bool = Field(
         default=False,
-        description="是否区分大小写",
+        description="匹配关键词时是否区分大小写",
         json_schema_extra=_ui("区分大小写", "默认不区分"),
     )
     reply_in_group: bool = Field(
         default=True,
         description="群聊中是否触发",
-        json_schema_extra=_ui("群聊触发", "群聊里命中关键词是否回复"),
+        json_schema_extra=_ui("群聊触发", "允许在群聊里触发"),
     )
     reply_in_private: bool = Field(
         default=True,
         description="私聊中是否触发",
-        json_schema_extra=_ui("私聊触发", "私聊里命中关键词是否回复"),
+        json_schema_extra=_ui("私聊触发", "允许在私聊里触发"),
     )
     cooldown_seconds: int = Field(
         default=3,
         ge=0,
-        description="同一会话两次固定回复的最小间隔（秒），0 表示不限制",
-        json_schema_extra=_ui("冷却秒数", "冷却期内的命中按普通消息放行"),
+        description="同一会话两次触发的冷却时间（秒），0 表示不限",
+        json_schema_extra=_ui("冷却秒数", "避免短时间内被刷屏触发"),
     )
     echo_guard_phrases: List[str] = Field(
         default=["真拿你没办法，坐好喽"],
-        description="消息含这些片段时视为机器人自身回显，直接忽略（防自问自答）",
-        json_schema_extra=_ui("回显过滤片段", "回复文案本身含关键词时务必保留"),
+        description="包含这些片段的消息视为机器人自身回显，直接跳过",
+        json_schema_extra=_ui("防自触发片段", "如果回复文案本身包含关键词，记得保留这里的特征句"),
     )
 
 
 class DelayConfig(PluginConfigBase):
-    """回复延迟：避免机器人秒回。"""
+    """发送回复前的等待时间。"""
 
     __ui_label__ = "回复延迟"
     __ui_icon__ = "clock"
@@ -548,10 +554,10 @@ class DelayConfig(PluginConfigBase):
         default=1.5,
         ge=0.0,
         le=30.0,
-        description="插件发出回复前的等待秒数，0 表示立即发送",
+        description="插件发送消息前的等待秒数，0 表示立即发送",
         json_schema_extra=_ui(
             "发送延迟（秒）",
-            "0~30 秒。命中关键词或查询后先等一会儿再发，避免秒回；只影响本插件发的消息",
+            "0~30 秒，稍微等一下再发显得更自然，只影响本插件",
             min=0,
             max=30,
             step=0.5,
@@ -1105,7 +1111,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     sent_any = True
             except Exception as exc:
                 self.ctx.logger.warning(
-                    "活动提醒播报失败（%s）：%s —— 若目标群没发过指令，先在那个群发一次「#ark 状态」让插件记住会话号",
+                    "活动提醒播报失败（%s）：%s —— 若目标群没发过指令，先在那个群发一次「/ark 状态」让插件记住会话号",
                     gid,
                     exc,
                 )
@@ -1167,7 +1173,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 lines.append("还没到提醒时间，最近会结束的是：\n" + self._reminder_lines(upcoming[:3]))
             else:
                 lines.append("最近没有会结束的内容。")
-        lines.append("发「#ark 播报 测试」可以立刻在当前会话试发一次。")
+        lines.append("发「/ark 播报 测试」可以立刻在当前会话试发一次。")
         return "\n".join(lines)
 
     async def _broadcast_loop(self) -> None:
@@ -1503,7 +1509,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 stream = str(req_ctx.get("stream_id") or self._last_stream_id or "")
                 rows = await self._broadcast_once(force=True, stream_id=stream)
                 if not rows:
-                    return "当前没有能预告的内容，或播报已关闭；发「#ark 播报」看状态。", None
+                    return "当前没有能预告的内容，或播报已关闭；发「/ark 播报」看状态。", None
                 return "", None
             # 状态自查里有网络读取（最近会结束什么），放线程池里跑
             chat_id = req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id
@@ -1512,7 +1518,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             req_ctx = params.get("_ctx") or {}
             prefixes = cast(ArknightsConfig, self.config).basic.command_prefixes
             chat_id = req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id
-            return self._help_text(prefixes[0] if prefixes else "#ark", chat_id=chat_id), None
+            return self._help_text(prefixes[0] if prefixes else "/ark", chat_id=chat_id), None
         if kind == "debug":
             req_ctx = params.get("_ctx") or {}
             stream_id = str(req_ctx.get("stream_id") if "stream_id" in req_ctx else self._last_stream_id)
@@ -1640,7 +1646,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         name="arknights_master_handler",
         description=(
             "识别干员数值、材料刷取推荐与公开招募截图等明日方舟查询；"
-            "支持 #ark、/ark、ark 前缀指令，群聊与私聊中话题明确时也会自动作答"
+            "默认支持 /ark 前缀指令，群聊与私聊中话题明确时也会自动作答"
         ),
         mode=HookMode.BLOCKING,
     )
@@ -1677,7 +1683,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
             self._remember_session(chat_id, stream_id)
 
-        # -1) 关键词固定回复（从 325 插件合并）：优先级最高，命中即延迟回复并中止
+        # -1) 关键词固定回复：优先级最高，命中即延迟回复并中止
         if text:
             message_id = str(
                 (message.get("message_id") or message.get("msg_id")

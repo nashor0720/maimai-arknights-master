@@ -13,8 +13,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# ---- 本机配置：含管理员 QQ 与群号，绝不入库 ----
-/config.toml
+# ---- 本机临时配置（含个人 QQ/群号的配置不要入库；默认 config.toml 保持空白名单） ----
 /config_back/
 *.local.toml
 

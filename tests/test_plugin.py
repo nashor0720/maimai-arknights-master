@@ -73,26 +73,26 @@ async def call_hook(p, text: str, **kwargs):
 
 
 async def test_usage_help(p) -> None:
-    result = await call_hook(p, "#ark")
+    result = await call_hook(p, "/ark")
     stream, text = p.ctx.send.texts[-1]
     assert stream == "sess-1", stream
     assert "指令" in text, text
-    assert "#ark 刷" in text, text
+    assert "/ark 刷" in text, text
     # 现在只保留三个功能：干员卡、材料卡、公招截图
     for gone in ("公招 减速", "性价比", "估值", "同步", "攒抽", "结局"):
         assert gone not in text, f"帮助里不该再出现「{gone}」：{text}"
     assert isinstance(result, dict) and result.get("action") == "abort", result
-    print("  ✓ #ark 帮助文案，并 abort 掉后续链路")
+    print("  ✓ /ark 帮助文案，并 abort 掉后续链路")
 
     before = len(p.ctx.send.texts)
-    result = await call_hook(p, "#ark 帮助")
+    result = await call_hook(p, "/ark 帮助")
     assert len(p.ctx.send.texts) == before + 1, "帮助子命令没有回复"
     assert "指令" in p.ctx.send.texts[-1][1]
-    print("  ✓ #ark 帮助 子命令")
+    print("  ✓ /ark 帮助 子命令")
 
     # 已彻底移除的功能不再有关键词回复（落到干员查询的「没找到」提示）
     before = len(p.ctx.send.texts)
-    result = await call_hook(p, "#ark 攒抽 18000")
+    result = await call_hook(p, "/ark 攒抽 18000")
     assert len(p.ctx.send.texts) == before + 1, "前缀指令应当有回复"
     said = p.ctx.send.texts[-1][1]
     assert "没找到" in said, said
@@ -105,7 +105,7 @@ async def test_usage_help(p) -> None:
 
 
 async def test_operator(p) -> None:
-    await call_hook(p, "#ark 逻各斯")
+    await call_hook(p, "/ark 逻各斯")
     assert p.ctx.send.texts or p.ctx.send.images, "没有任何输出"
     if p.ctx.send.images:
         stream, b64 = p.ctx.send.images[-1]
@@ -120,7 +120,7 @@ async def test_operator(p) -> None:
 
 async def test_no_double_send(p) -> None:
     _reset_send(p)
-    result = await call_hook(p, "#ark 逻各斯")
+    result = await call_hook(p, "/ark 逻各斯")
     assert isinstance(result, dict) and result.get("action") == "abort", result
     images_after_hook = len(p.ctx.send.images)
     assert images_after_hook >= 1, "钩子没有发图"
@@ -141,7 +141,7 @@ async def test_no_double_send(p) -> None:
 async def test_drop(p) -> None:
     before_img = len(p.ctx.send.images)
     before_txt = len(p.ctx.send.texts)
-    await call_hook(p, "#ark 刷 固源岩")
+    await call_hook(p, "/ark 刷 固源岩")
     if len(p.ctx.send.images) > before_img:
         _, b64 = p.ctx.send.images[-1]
         raw = base64.b64decode(b64)
@@ -187,7 +187,7 @@ async def test_drop_rules(p) -> None:
 
 async def test_removed_features(p) -> None:
     """性价比/估值/公招文本查询/手动同步都已移除：前缀会落到干员查询。"""
-    for cmd in ("#ark 性价比", "#ark 估值 固源岩", "#ark 公招 减速 狙击", "#ark 公招 必出", "#ark 同步"):
+    for cmd in ("/ark 性价比", "/ark 估值 固源岩", "/ark 公招 减速 狙击", "/ark 公招 必出", "/ark 同步"):
         before = len(p.ctx.send.texts)
         await call_hook(p, cmd)
         assert len(p.ctx.send.texts) == before + 1, f"{cmd} 应当有回复"
@@ -222,13 +222,13 @@ async def test_config(p) -> None:
     assert p.config.render.send_image is True
     assert p.config.permission.admin_users == []
     assert p.config.access.mode == "off"
-    assert "#ark" in p.config.basic.command_prefixes
-    assert "/ark" in p.config.basic.command_prefixes
+    assert p.config.basic.command_prefixes == ["/ark"]
     assert p.config.sync.enabled is True
     assert 1 <= p.config.sync.interval_hours <= 720
     assert p.config.data.include_event_stages is True, "当期活动关卡应默认参与推荐"
     assert p.config.keyword.enabled is True
     assert "325是什么意思" in p.config.keyword.keywords
+    assert "真拿你没办法，坐好喽" in p.config.keyword.reply_text, "325 默认回复文案不能为空"
     assert 0.0 <= p.config.delay.send_delay_seconds <= 30.0
     print(f"  ✓ 配置模型可实例化（含嵌套段，config_version={p.config.plugin.config_version}）")
 
@@ -360,30 +360,30 @@ async def test_access(p) -> None:
     cfg.access.mode = "whitelist"
     cfg.access.group_whitelist = [gid]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=gsess, group_id=gid)
+    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
     assert p.ctx.send.texts, "群聊白名单命中却被拦（MD5 会话号判定失败）"
     print("  ✓ 群聊白名单命中（MD5 会话号 + group_info）")
 
     # 群聊白名单未命中 → 静默（即便发送者在私聊白名单里也不该放行群聊）
     cfg.access.private_whitelist = [other]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=real_session(group_id="999999"), group_id="999999")
+    await call_hook(p, "/ark", user_id=other, session=real_session(group_id="999999"), group_id="999999")
     assert not p.ctx.send.texts, "白名单外的群仍被响应"
     print("  ✓ 群聊白名单未命中 → 静默（私聊白名单不参与群聊判定）")
 
     # 私聊白名单命中 → 有响应；未命中 → 静默
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=psess)
+    await call_hook(p, "/ark", user_id=other, session=psess)
     assert p.ctx.send.texts, "私聊白名单命中却没响应"
     _reset_send(p)
-    await call_hook(p, "#ark", user_id="30003", session=real_session(user_id="30003"))
+    await call_hook(p, "/ark", user_id="30003", session=real_session(user_id="30003"))
     assert not p.ctx.send.texts, "私聊白名单外仍被响应"
     print("  ✓ 私聊白名单只作用于私聊")
 
     # 群聊黑名单优先于群聊白名单
     cfg.access.group_blacklist = [gid]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=gsess, group_id=gid)
+    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
     assert not p.ctx.send.texts, "群聊黑名单没有优先于白名单"
     print("  ✓ 群聊黑名单优先")
     cfg.access.group_blacklist = []
@@ -392,7 +392,7 @@ async def test_access(p) -> None:
     cfg.access.mode = "off"
     cfg.access.private_blacklist = [other]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=psess)
+    await call_hook(p, "/ark", user_id=other, session=psess)
     assert not p.ctx.send.texts, "私聊黑名单没有生效"
     print("  ✓ 私聊黑名单生效")
     cfg.access.private_blacklist = []
@@ -400,7 +400,7 @@ async def test_access(p) -> None:
     # 全局用户黑名单：群里也挡
     cfg.access.user_blacklist = [other]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=gsess, group_id=gid)
+    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
     assert not p.ctx.send.texts, "全局用户黑名单没有生效"
     print("  ✓ 全局用户黑名单")
     cfg.access.user_blacklist = []
@@ -409,7 +409,7 @@ async def test_access(p) -> None:
     cfg.access.mode = "whitelist"
     cfg.permission.admin_users = [uid]
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=uid, session=real_session(group_id="777777"), group_id="777777")
+    await call_hook(p, "/ark", user_id=uid, session=real_session(group_id="777777"), group_id="777777")
     assert p.ctx.send.texts, "管理员没有被豁免"
     print("  ✓ 管理员豁免")
 
@@ -417,7 +417,7 @@ async def test_access(p) -> None:
     cfg.access.mode = "off"
     cfg.access.allow_group = False
     _reset_send(p)
-    await call_hook(p, "#ark", user_id=other, session=gsess, group_id=gid)
+    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
     assert not p.ctx.send.texts, "allow_group=false 仍然响应"
     print("  ✓ allow_group 开关生效")
 
@@ -443,7 +443,7 @@ async def test_access(p) -> None:
 
     # 状态查询：应认得出群聊与群号
     _reset_send(p)
-    await call_hook(p, "#ark 状态", user_id=uid, session=gsess, group_id=gid)
+    await call_hook(p, "/ark 状态", user_id=uid, session=gsess, group_id=gid)
     _, text = p.ctx.send.texts[-1]
     assert "会话号" in text and "名单模式" in text, text
     assert "群聊" in text and gid in text, text
@@ -608,7 +608,7 @@ async def test_natural_language(p) -> None:
 
     # 找不到干员时给中文提示，绝不出英文 MediaWiki 报错
     _reset_send(p)
-    result = await call_hook(p, "#ark 这个干员好强", session=sess)
+    result = await call_hook(p, "/ark 这个干员好强", session=sess)
     assert p.ctx.send.texts, "未给出未命中的提示"
     _, text = p.ctx.send.texts[-1]
     assert "没找到" in text and "doesn't exist" not in text, text
@@ -705,7 +705,7 @@ async def test_riic_removed(p) -> None:
 
     sess = real_session(user_id="10001")
     _reset_send(p)
-    await call_hook(p, "#ark 基建 制造站生产力怎么算", session=sess)
+    await call_hook(p, "/ark 基建 制造站生产力怎么算", session=sess)
     _, body = p.ctx.send.texts[-1]
     assert "没找到" in body, body[:200]
     print("  ✓ 基建已彻底移除（只剩普通干员查询）")
@@ -766,15 +766,15 @@ async def test_calendar(p) -> None:
     assert p._parse_natural("现在有什么活动") is None, "日历不该走自然语言"
     print("  ✓ 日历只能指令触发")
 
-    # 2. `#ark 日历` 真的发图并 abort
+    # 2. `/ark 日历` 真的发图并 abort
     sess = real_session(group_id="828684887")
     _reset_send(p)
-    result = await call_hook(p, "#ark 日历", session=sess, group_id="828684887")
+    result = await call_hook(p, "/ark 日历", session=sess, group_id="828684887")
     assert isinstance(result, dict) and result.get("action") == "abort", result
     assert p.ctx.send.images, "没有发出日历图"
     _, b64 = p.ctx.send.images[-1]
     assert base64.b64decode(b64)[:4] == b"\x89PNG", "不是 PNG"
-    print(f"  ✓ #ark 日历 发图（base64 {len(b64) // 1024} KB）")
+    print(f"  ✓ /ark 日历 发图（base64 {len(b64) // 1024} KB）")
 
     # 3. WebUI 静态 API 的返回结构
     api = await p.api_calendar()
@@ -961,7 +961,7 @@ async def test_broadcast(p) -> None:
     assert p.ctx.send.images and p.ctx.send.images[-1][0] == "learned-session"
     assert p.ctx.send.texts, "测试播报没有文字"
     p._last_stream_id = ""
-    print("  ✓ #ark 播报 测试 在当前会话立刻试发")
+    print("  ✓ /ark 播报 测试 在当前会话立刻试发")
 
     # 5. 开播播报：刚开启的活动即时提醒
     saved_rows = fake.rows

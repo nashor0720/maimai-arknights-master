@@ -1,0 +1,119 @@
+# 憧憬成为明日方舟糕手 —— 默认配置
+# 在 MaiBot 插件面板里改完会自动保存；注意保留 [plugin] 里的 config_version。
+
+[plugin]
+# 总开关
+enabled = true
+# 配置版本号，请勿手动改小
+config_version = "2.5.2"
+
+[basic]
+# 指令前缀（可配多个，大小写不敏感；留空则只走自然语言）
+command_prefixes = ["/ark"]
+# 不带前缀时，识别到明确的方舟查询是否自动回复
+group_auto_reply = true
+# 数据缓存目录，留空 = 插件目录/data/cache
+cache_dir = ""
+# 日志里记录每次查询（排查问题时再开）
+log_queries = false
+# 收到「公开招募」截图时自动识别标签并出组合图
+scan_recruit_image = true
+
+[render]
+# 是否发送图片卡片（关掉只发文字）
+send_image = true
+# 卡片最大宽度（像素，600 ~ 2000）
+max_width = 1080
+# 拉图 + 渲染超时（秒），超时回退为纯文字
+timeout_sec = 45.0
+# 发图失败时改发纯文字摘要
+text_fallback = true
+
+[data]
+# PRTS Wiki 缓存时长（小时）
+prts_ttl_hours = 168.0
+# 企鹅物流掉率缓存时长（小时）
+drops_ttl_hours = 6.0
+# 一图流材料估值缓存时长（小时）
+yituliu_ttl_hours = 12.0
+# 一图流估值取样量（最小 50）
+sample_size = 300
+# 企鹅物流最小样本量，过滤样本过少的关卡
+min_samples = 30
+# 刷材料推荐是否包含当期活动关
+include_event_stages = true
+
+[sync]
+# 后台定时刷新缓存
+enabled = true
+# 更新间隔（小时，1~720）
+interval_hours = 24
+# 启动时若已过期则立刻补更一次
+run_on_start = true
+
+[broadcast]
+# 开启活动/卡池主动提醒
+enabled = true
+# 接收提醒的群号列表（在群里发「/ark 状态」可看群号）
+group_ids = []
+# 结束前一天几点后开始播报（0~23，默认 16 = 下午 4 点）
+at_hour = 16
+# 距离结束多少小时以内触发提醒（1~168）
+hours_before = 24
+# 卡池到期时是否一并提醒
+include_banners = true
+# 新活动/新卡池上线时是否提醒
+notify_start = true
+# 平台标识（一般不用改）
+platform = "qq"
+# 用机器人自身人设口吻写提醒（关掉则发固定清单）
+persona = true
+# 生成人设文案超时（秒）
+timeout_sec = 30.0
+
+[permission]
+# 管理员 QQ 号，不受黑白名单限制
+admin_users = []
+
+[access]
+# 名单模式：off 不限制 / whitelist 仅白名单可用 / blacklist 黑名单不可用
+mode = "off"
+# 允许私聊触发
+allow_private = true
+# 允许群聊触发
+allow_group = true
+# 管理员跳过黑白名单
+admin_bypass = true
+# 群聊白名单（仅 whitelist 模式生效）
+group_whitelist = []
+# 群聊黑名单（任何模式均生效）
+group_blacklist = []
+# 私聊白名单（仅 whitelist 模式生效）
+private_whitelist = []
+# 私聊黑名单（任何模式均生效）
+private_blacklist = []
+# 全局用户黑名单（群聊私聊均屏蔽）
+user_blacklist = []
+# 被拦截时的提示语（留空则安静忽略）
+refused_hint = ""
+
+[delay]
+# 发送回复前的等待秒数（0~30），避免秒回；0 = 立即发送
+send_delay_seconds = 1.5
+
+[keyword]
+# 启用关键词彩蛋回复
+enabled = true
+# 触发词列表，命中任意一条即回复
+keywords = ["325是什么意思"]
+# 命中后原样发送的文案
+reply_text = "真拿你没办法，坐好喽，所以325是什么意思🤔，难道是出自明日方舟up主魔法ZC目录2024年3月11日的直播，彼时由龙哥哥今天又鸽了主办的明日方舟集成战略民间赛事仙术杯第五届正在如火如荼地展开中，本届仙术杯采取团队赛的形式，ZC代表冠军厨小队的第二位出战，使用科学分队焰影苇草开但由于临场过于紧张运气Maybe和肉鸽基础不够扎实等原因在第三层关底利刃所指暴毙，局内结算325分吗？"
+# 是否区分大小写
+case_sensitive = false
+# 群聊 / 私聊是否触发
+reply_in_group = true
+reply_in_private = true
+# 同一会话冷却时间（秒），0 = 不限
+cooldown_seconds = 3
+# 防自触发片段（文案里带关键词时别删）
+echo_guard_phrases = ["真拿你没办法，坐好喽"]
