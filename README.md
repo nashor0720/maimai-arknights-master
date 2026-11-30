@@ -34,7 +34,7 @@
    ```bash
    python -m pip install pillow
    ```
-3. 重启 MaiBot 并在插件面板中启用插件。仓库与发布包已内置默认 `config.toml`，启用后按需在配置面板调整白名单、播报群等参数即可（修改后热生效）。
+3. 重启 MaiBot 并在插件面板中启用插件。首次加载时会自动生成默认 `config.toml`（仓库内提供 `config.example.toml` 作为参考模板），启用后按需在配置面板调整白名单、播报群等参数即可（修改后热生效）。
 
 ---
 

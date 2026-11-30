@@ -13,7 +13,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# ---- 本机临时配置（含个人 QQ/群号的配置不要入库；默认 config.toml 保持空白名单） ----
+# ---- 本机配置（MaiBot 插件市场要求仓库根目录不得包含 config.toml，仅保留 config.example.toml） ----
+/config.toml
 /config_back/
 *.local.toml
 

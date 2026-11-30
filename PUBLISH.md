@@ -10,7 +10,7 @@
 | `arkmaster/` | PRTS / 企鹅物流 / 一图流抓取、解析与卡片渲染模块 |
 | `webui/` | 定制交互式版本日历页面 |
 | `assets/icon.png` | 插件图标 |
-| `config.toml`、`config.example.toml` | 默认配置与模板（**严禁**写入个人 QQ、群号等隐私信息） |
+| `config.example.toml` | 配置模板（MaiBot 插件市场要求根目录不得包含 `config.toml`，该文件已写入 `.gitignore`） |
 | `README.md`、`LICENSE`、`PUBLISH.md`、`.gitignore` | 文档与开源协议 |
 | `tests/`、`tools/` | 自动化测试、替身 SDK、打包与校验脚本 |
 

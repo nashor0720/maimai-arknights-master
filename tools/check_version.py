@@ -29,8 +29,9 @@ def main() -> int:
         "_manifest.json version": manifest_version,
         "arkmaster/__init__.py": grab("arkmaster/__init__.py", r'__version__\s*=\s*"([^"]+)"'),
         "config.example.toml": grab("config.example.toml", r'config_version\s*=\s*"([^"]+)"'),
-        "config.toml": grab("config.toml", r'config_version\s*=\s*"([^"]+)"'),
     }
+    if (ROOT / "config.toml").exists():
+        values["config.toml (local)"] = grab("config.toml", r'config_version\s*=\s*"([^"]+)"')
     width = max(len(k) for k in values)
     for key, val in values.items():
         print(f"  {key.ljust(width)} = {val}")

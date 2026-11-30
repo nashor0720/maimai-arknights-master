@@ -38,7 +38,6 @@ INSTALLED = _detect_installed_dir()
 INCLUDE_FILES = [
     "_manifest.json",
     "plugin.py",
-    "config.toml",
     "config.example.toml",
     "README.md",
     "LICENSE",
