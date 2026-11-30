@@ -193,13 +193,13 @@ class ArkService:
         if include_event is None:
             include_event = self.config.include_event_stages
         try:
-            found, rows, value_ap = self.drop_table(
+            found, rows, value_ap, used_min_times = self._drop_table_with_min_times(
                 item, limit=limit, include_event=include_event
             )
         except Exception as exc:
             return f"暂时拿不到掉率数据（{exc}），请稍后再试。"
         if not rows:
-            return f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{self._drop_min_times}）。"
+            return f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
         name = (found or {}).get("name") or item
         lines = [f"「{name}」综合效率推荐（企鹅物流掉率 × 一图流材料估值）："]
         for i, row in enumerate(rows, 1):
@@ -217,13 +217,14 @@ class ArkService:
             )
         return "\n".join(lines)
 
-    def drop_table(
+    def _drop_table_with_min_times(
         self, item: str, limit: int = 8, include_event: Optional[bool] = None
-    ) -> Tuple[Dict[str, Any], List[DropRow], float]:
-        """返回 ``(材料信息, 综合效率行, 该材料的理智价值)``。"""
+    ) -> Tuple[Optional[Dict[str, Any]], List[DropRow], float, int]:
+        """返回 ``(材料信息, 综合效率行, 材料理智价值, 实际使用的最小样本量)``。"""
         if include_event is None:
             include_event = self.config.include_event_stages
         min_times = self.config.min_samples
+        used_min_times = min_times
         found, raw = self.penguin.best_stages(
             item,
             limit=max(limit * 3, 12),
@@ -238,21 +239,29 @@ class ArkService:
                 min_times=5,
                 include_event=include_event,
             )
-            self._drop_min_times = 5
-        else:
-            self._drop_min_times = min_times
+            used_min_times = 5
+        self._drop_min_times = used_min_times
         zone = self._zone_map()
         for row in raw:
             row["zone_name"] = zone.get(row.get("zone_id", ""), "")
         # found 可能是 None（材料名不存在），这里不能直接 .get
         value_ap = self.item_sanity_value((found or {}).get("name") or item)
         rows = build_rows(raw, self._stages_cached(), value_ap, limit=limit)
+        return found, rows, value_ap, used_min_times
+
+    def drop_table(
+        self, item: str, limit: int = 8, include_event: Optional[bool] = None
+    ) -> Tuple[Optional[Dict[str, Any]], List[DropRow], float]:
+        """返回 ``(材料信息, 综合效率行, 该材料的理智价值)``。"""
+        found, rows, value_ap, _used = self._drop_table_with_min_times(
+            item, limit=limit, include_event=include_event
+        )
         return found, rows, value_ap
 
     def item_sanity_value(self, name: str) -> float:
         """材料按理智折算的价值（一图流 itemValueAp），找不到返回 0。"""
         try:
-            values = self.yitilium_values()
+            values = self.yituliu_values()
         except Exception:
             return 0.0
         info = values.get(name)
@@ -276,12 +285,13 @@ class ArkService:
         """材料刷取综合效率推荐图 + 一句话摘要。"""
         if include_event is None:
             include_event = self.config.include_event_stages
-        found, rows, value_ap = self.drop_table(item, limit=limit,
-                                               include_event=include_event)
+        found, rows, value_ap, used_min_times = self._drop_table_with_min_times(
+            item, limit=limit, include_event=include_event
+        )
         name = (found or {}).get("name") or item
         if not rows:
-            return None, f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{self._drop_min_times}）。"
-        values = self.yitilium_values() if value_ap else {}
+            return None, f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
+        values = self.yituliu_values() if value_ap else {}
         info = values.get(name) or {}
         img = render_drop(
             name,
@@ -289,7 +299,7 @@ class ArkService:
             rarity=int(info.get("rarity") or 0),
             value_ap=value_ap,
             item_value=float(info.get("itemValue") or 0.0),
-            min_times=self._drop_min_times,
+            min_times=used_min_times,
             include_event=include_event,
             assets=self.store,
         )
@@ -309,9 +319,14 @@ class ArkService:
 
     def _stages_cached(self) -> List[Dict[str, Any]]:
         """关卡综合效率表（算一次就缓存，``sync()`` 会清掉）。"""
-        if self._stage_cache is None:
-            self._stage_cache = self.stage_values()
-        return self._stage_cache
+        with self._lock:
+            cached = self._stage_cache
+        if cached is not None:
+            return cached
+        computed = self.stage_values()
+        with self._lock:
+            self._stage_cache = computed
+            return self._stage_cache
 
     # ------------------------------------------------------------ 性价比
     def stage_values(self) -> List[Dict[str, Any]]:
@@ -339,7 +354,9 @@ class ArkService:
             (sid, int(usable[sid].get("apCost") or 0), drops)
             for sid, drops in agg.items()
         ]
-        ranked = self.yituliu.efficiency_rank(payload, limit=10 ** 6)
+        ranked = self.yituliu.efficiency_rank(
+            payload, limit=10 ** 6, sample_size=self.config.sample_size
+        )
         zone = self._zone_map()
         for row in ranked:
             stage = usable.get(row["stage_id"], {})
@@ -347,8 +364,12 @@ class ArkService:
             row["zone"] = zone.get(stage.get("zoneId") or "", "")
         return ranked
 
-    def yitilium_values(self) -> Dict[str, Dict[str, Any]]:
+    def yituliu_values(self) -> Dict[str, Dict[str, Any]]:
         return self.yituliu.item_values(self.config.sample_size)
+
+    def yitilium_values(self) -> Dict[str, Dict[str, Any]]:
+        """历史拼写兼容别名，建议使用 :meth:`yituliu_values`。"""
+        return self.yituliu_values()
 
     # ------------------------------------------------------------ 公招
     # ------------------------------------------------------------ 公招识图
@@ -482,14 +503,14 @@ class ArkService:
             for row in (snap.get("banners") or {}).get(bucket) or []:
                 ops.extend(row.get("six_list") or [])
                 ops.extend(row.get("five_list") or [])
-        pool = getattr(self, "_executor", None) or ThreadPoolExecutor(max_workers=8)
-        futures = [pool.submit(self.store.thumb, name, 320) for name in dict.fromkeys(names)]
-        futures.extend(pool.submit(self.store.avatar, name) for name in dict.fromkeys(ops))
-        for future in futures:
-            try:
-                future.result(timeout=30)
-            except Exception:
-                continue
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="ark-cal") as pool:
+            futures = [pool.submit(self.store.thumb, name, 320) for name in dict.fromkeys(names)]
+            futures.extend(pool.submit(self.store.avatar, name) for name in dict.fromkeys(ops))
+            for future in futures:
+                try:
+                    future.result(timeout=30)
+                except Exception:
+                    continue
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False) -> Tuple[Optional[bytes], str]:
         """版本日历图 → (png 字节, 文本摘要)。"""
@@ -513,7 +534,7 @@ class ArkService:
                 steps.append(f"✗ {label}：{exc}")
 
         run("PRTS 干员索引", lambda: self.prts.all_chars(refresh=True))
-        run("PRTS 材料索引", self.prts.item_index)
+        run("PRTS 材料索引", lambda: self.prts.item_index(refresh=True))
         run("一图流 关卡表", lambda: self.yituliu.stages(refresh=True))
         run(
             "一图流 材料估值",
@@ -522,9 +543,10 @@ class ArkService:
         run("企鹅物流 关卡表", lambda: self.penguin.stages(refresh=True))
         run("企鹅物流 掉落矩阵", lambda: self.penguin.matrix(refresh=True))
         run("企鹅物流 物品表", lambda: self.penguin.items(refresh=True))
-        run("公开招募 数据表", lambda: self.recruit.pool())
+        run("公开招募 数据表", lambda: self.recruit.pool(refresh=True))
         run("版本日历", lambda: self.calendar.snapshot(refresh=True))
-        self._stage_cache = None
+        with self._lock:
+            self._stage_cache = None
         if verbose:
             return "数据同步完成：\n" + "\n".join(steps)
         return "\n".join(steps)

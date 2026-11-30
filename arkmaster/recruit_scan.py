@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import threading
 from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -68,6 +69,7 @@ _MIN_MARGIN = 0.10    # 与次优的最小差距（区分标签主要靠这个�
 _WIDTH_TOL = 0.24     # 已废弃：改为按字数拉伸比对
 
 _LIB = FontLibrary()
+_SCAN_LOCK = threading.Lock()
 _TEMPLATES: Dict[str, np.ndarray] = {}
 # 同一条消息会连着问两次「这是公招图吗」「读出了哪些标签」，缓存一下省一半时间
 _CACHE: "OrderedDict[str, List[str]]" = OrderedDict()
@@ -99,12 +101,14 @@ def _mask_from_text(text: str) -> np.ndarray:
 
 def template(text: str) -> np.ndarray:
     """取（并缓存）某个标签的归一化模板。"""
-    hit = _TEMPLATES.get(text)
-    if hit is not None:
-        return hit
+    with _SCAN_LOCK:
+        hit = _TEMPLATES.get(text)
+        if hit is not None:
+            return hit
     mask = _mask_from_text(text)
     norm = _normalize(mask)
-    _TEMPLATES[text] = norm
+    with _SCAN_LOCK:
+        _TEMPLATES[text] = norm
     return norm
 
 
@@ -358,15 +362,18 @@ def _cache_key(source: bytes | str | Image.Image) -> Optional[str]:
 def read_tags(source: bytes | str | Image.Image, debug: bool = False) -> List[str]:
     """从公招界面截图里读出已选标签（规范化后的 TAGS 名称）。"""
     key = _cache_key(source)
-    if key is not None and key in _CACHE:
-        _CACHE.move_to_end(key)
-        return list(_CACHE[key])
+    if key is not None:
+        with _SCAN_LOCK:
+            if key in _CACHE:
+                _CACHE.move_to_end(key)
+                return list(_CACHE[key])
     tags = _read_tags_uncached(source, debug)
     if key is not None and not debug:
-        _CACHE[key] = list(tags)
-        _CACHE.move_to_end(key)
-        while len(_CACHE) > _CACHE_MAX:
-            _CACHE.popitem(last=False)
+        with _SCAN_LOCK:
+            _CACHE[key] = list(tags)
+            _CACHE.move_to_end(key)
+            while len(_CACHE) > _CACHE_MAX:
+                _CACHE.popitem(last=False)
     return tags
 
 

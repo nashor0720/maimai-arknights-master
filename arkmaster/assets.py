@@ -14,7 +14,9 @@ import hashlib
 import io
 import os
 import threading
+import time
 import urllib.parse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, Optional, Tuple
 
@@ -56,19 +58,27 @@ def _crop_alpha(img: Image.Image) -> Image.Image:
 
 
 class AssetStore(Assets):
-    """带磁盘缓存 + 内存缓存的资源库。
+    """带磁盘缓存 + 内存 LRU 缓存的资源库。
 
     ``cache_dir`` 建议指向插件的数据目录；取不到的图片会返回 ``None``，
     渲染器会自动画占位图形，不会因为某张图 404 就整张卡失败。
     """
 
-    def __init__(self, cache_dir: str | os.PathLike | None = None, workers: int = 8) -> None:
+    _MISSING_TTL = 600.0  # 失败负缓存 10 分钟后重试，避免一次网络抖动永久失效
+
+    def __init__(
+        self,
+        cache_dir: str | os.PathLike | None = None,
+        workers: int = 8,
+        max_mem: int = 128,
+    ) -> None:
         self.cache_dir = os.fspath(cache_dir) if cache_dir else None
         if self.cache_dir:
             os.makedirs(self.cache_dir, exist_ok=True)
-        self._mem: Dict[str, Optional[Image.Image]] = {}
+        self._max_mem = max(16, int(max_mem))
+        self._mem: "OrderedDict[str, Image.Image]" = OrderedDict()
         self._lock = threading.Lock()
-        self._missing: set[str] = set()
+        self._missing: Dict[str, float] = {}
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ark-assets")
 
     # ------------------------------------------------------------ 磁盘缓存
@@ -95,18 +105,30 @@ class AssetStore(Assets):
         path = self._cache_file(key)
         if not path:
             return
+        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            img.save(path, format="PNG")
+            img.save(tmp, format="PNG")
+            os.replace(tmp, path)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
     def _get(self, key: str, urls: Iterable[str], width: Optional[int]) -> Optional[Image.Image]:
+        now = time.time()
         with self._lock:
-            if key in self._mem:
-                return self._mem[key]
-            if key in self._missing:
-                return None
+            hit = self._mem.get(key)
+            if hit is not None:
+                self._mem.move_to_end(key)
+                return hit
+            miss_ts = self._missing.get(key)
+            if miss_ts is not None:
+                if now - miss_ts < self._MISSING_TTL:
+                    return None
+                self._missing.pop(key, None)
         img = self._load_disk(key)
         if img is None:
             for url in urls:
@@ -121,10 +143,13 @@ class AssetStore(Assets):
                     img = None
             if img is None:
                 with self._lock:
-                    self._missing.add(key)
+                    self._missing[key] = time.time()
                 return None
         with self._lock:
             self._mem[key] = img
+            self._mem.move_to_end(key)
+            while len(self._mem) > self._max_mem:
+                self._mem.popitem(last=False)
         return img
 
     # ------------------------------------------------------------ 公共接口
@@ -149,8 +174,11 @@ class AssetStore(Assets):
         if not name:
             return None
         key = f"{kind}:{name}"
-        if kind == "item":            urls = [media_path(ITEM_TEMPLATE.format(name=name), 110),
-                    media_path(ITEM_RAW_TEMPLATE.format(name=name), 110)]
+        if kind == "item":
+            urls = [
+                media_path(ITEM_TEMPLATE.format(name=name), 110),
+                media_path(ITEM_RAW_TEMPLATE.format(name=name), 110),
+            ]
         elif kind == "skill":
             urls = [media_path(SKILL_TEMPLATE.format(name=name), 110)]
         elif kind == "build_skill":
@@ -236,12 +264,14 @@ class AssetStore(Assets):
 
 
 _ASSET_CACHE: Dict[str, AssetStore] = {}
+_STORE_LOCK = threading.Lock()
 
 
 def get_store(cache_dir: str | None = None) -> AssetStore:
     key = os.path.abspath(cache_dir) if cache_dir else "__default__"
-    store = _ASSET_CACHE.get(key)
-    if store is None:
-        store = AssetStore(cache_dir)
-        _ASSET_CACHE[key] = store
-    return store
+    with _STORE_LOCK:
+        store = _ASSET_CACHE.get(key)
+        if store is None:
+            store = AssetStore(cache_dir)
+            _ASSET_CACHE[key] = store
+        return store

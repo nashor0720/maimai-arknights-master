@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Dict, Tuple
 
 from PIL import ImageFont
@@ -73,6 +74,7 @@ class FontLibrary:
 
     def __init__(self, extra_dirs: Tuple[str, ...] = ()):
         self._cache: Dict[Tuple[int, int], ImageFont.FreeTypeFont] = {}
+        self._lock = threading.Lock()
         self._vf = None
         for d in extra_dirs:
             self._REGULAR_CANDIDATES = (os.path.join(d, "NotoSansSC-Regular.otf"),) + self._REGULAR_CANDIDATES
@@ -121,31 +123,32 @@ class FontLibrary:
 
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:
         key = (size, weight)
-        hit = self._cache.get(key)
-        if hit is not None:
-            return hit
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                return hit
 
-        font = None
-        if self._vf:
-            try:
-                font = ImageFont.truetype(self._vf, size)
-                font.set_variation_by_axes([weight])
-            except Exception:
-                font = None
+            font = None
+            if self._vf:
+                try:
+                    font = ImageFont.truetype(self._vf, size)
+                    font.set_variation_by_axes([weight])
+                except Exception:
+                    font = None
 
-        if font is None:
-            bold = weight >= 600
-            path = self._first_existing(self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES)
-            if path is None:
-                path = self._fallback_cjk()
-            if path is None:
-                # 实在找不到任何 CJK 字体：宁可抛明确异常让上层降级为纯文本，
-                # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
-                raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
-            font = ImageFont.truetype(path, size)
+            if font is None:
+                bold = weight >= 600
+                path = self._first_existing(self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES)
+                if path is None:
+                    path = self._fallback_cjk()
+                if path is None:
+                    # 实在找不到任何 CJK 字体：宁可抛明确异常让上层降级为纯文本，
+                    # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
+                    raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
+                font = ImageFont.truetype(path, size)
 
-        self._cache[key] = font
-        return font
+            self._cache[key] = font
+            return font
 
     # 便捷别名 ------------------------------------------------------
     def title(self, size: int = 27) -> ImageFont.FreeTypeFont:
@@ -162,13 +165,18 @@ class FontLibrary:
 
 
 _LIB: FontLibrary | None = None
+_LIB_LOCK = threading.Lock()
 
 
 def fonts() -> FontLibrary:
     global _LIB
     if _LIB is None:
-        # 若插件目录自带字体（assets/fonts/），优先使用，避免依赖系统字体。
-        bundled = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                               "assets", "fonts")
-        _LIB = FontLibrary(extra_dirs=(bundled,) if os.path.isdir(bundled) else ())
+        with _LIB_LOCK:
+            if _LIB is None:
+                # 若插件目录自带字体（assets/fonts/），优先使用，避免依赖系统字体。
+                bundled = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "assets", "fonts",
+                )
+                _LIB = FontLibrary(extra_dirs=(bundled,) if os.path.isdir(bundled) else ())
     return _LIB

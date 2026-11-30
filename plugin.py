@@ -26,7 +26,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, cast
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, cast
 
 from maibot_sdk import API, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
@@ -35,11 +35,12 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:  # 保证 arkmaster 包可导入
     sys.path.insert(0, str(_HERE))
 
+from arkmaster.net import atomic_write_text as _atomic_write_text  # noqa: E402
 from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.5.0"
+CONFIG_VERSION = "2.5.1"
 
 # 会话号形如 qq_group_700000001 / qq_private_10001
 _SESSION_RE = re.compile(
@@ -114,6 +115,8 @@ _CN_TZ = timezone(timedelta(hours=8))
 _BROADCAST_TICK = 60.0
 # 错过提醒窗口（机器人那段时间不在线）后，还愿意补一句「已经结束」的宽限时长
 _MISS_GRACE = 12 * 3600.0
+# 已播报记录保留时长（秒）：超过 30 天的旧条目自动清理，避免 broadcast_state.json 无限增长
+_ANNOUNCED_TTL = 30 * 86400.0
 
 
 # =========================================================================
@@ -489,7 +492,7 @@ class KeywordConfig(PluginConfigBase):
 
     __ui_label__ = "!?325?!"
     __ui_icon__ = "message"
-    __ui_order__ = 5
+    __ui_order__ = 8
 
     enabled: bool = Field(
         default=True,
@@ -539,7 +542,7 @@ class DelayConfig(PluginConfigBase):
 
     __ui_label__ = "回复延迟"
     __ui_icon__ = "clock"
-    __ui_order__ = 6
+    __ui_order__ = 9
 
     send_delay_seconds: float = Field(
         default=1.5,
@@ -587,14 +590,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _sync_task: Optional["asyncio.Task[None]"] = None
     _broadcast_task: Optional["asyncio.Task[None]"] = None
     _warmup_task: Optional["asyncio.Task[None]"] = None
-    _known_sessions: Dict[str, str] = {}
-    _announced: Dict[str, float] = {}
-    _op_names: set = set()
-    _item_names: set = set()
-    _served: Dict[str, float] = {}
-    _keyword_last_at: Dict[str, float] = {}
-    _keyword_last_msg: Dict[str, str] = {}
-    _self_ids: set = set()
+    _known_sessions: Dict[str, str]
+    _announced: Dict[str, float]
+    _op_names: set
+    _item_names: set
+    _served: Dict[str, float]
+    _keyword_last_at: Dict[str, float]
+    _keyword_last_msg: Dict[str, str]
+    _self_ids: set
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
         super().__init__(*args, **kwargs)
@@ -822,17 +825,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     @staticmethod
     def _atomic_write_text(path: Path, text: str) -> None:
         """写临时文件后 os.replace，避免进程崩溃时留下半截 JSON。"""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{time.time_ns()}")
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+        _atomic_write_text(path, text)
 
     def _read_json_state(self, name: str) -> Dict[str, Any]:
         try:
@@ -1056,16 +1049,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             ]
         if not targets:
             return []
-        rows = self._pending_reminders(now)
-        start_rows = self._pending_start_reminders(now)
+        rows = await self._run(self._pending_reminders, now)
+        start_rows = await self._run(self._pending_start_reminders, now)
         if force and not rows and not start_rows:
             # 测试播报：挑离现在最近的未结束内容，哪怕还没到窗口
             try:
                 # 测试播报用不带 end 的 key，刻意与正常播报的 key 区分：
                 # 试发不应被正式播报的去重抑制，也不应占用正式条目的去重名额。
+                ending = await self._run(self.svc.calendar.ending_soon, now, 24 * 7)
                 rows = [
                     {**row, "key": f"test:{row.get('type')}:{row.get('name')}", "missed": False}
-                    for row in self.svc.calendar.ending_soon(now, hours=24 * 7)[:2]
+                    for row in ending[:2]
                 ]
             except Exception as exc:
                 self.ctx.logger.warning("测试播报取数失败：%s", exc)
@@ -1081,6 +1075,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         start_rows = [r for r in start_rows if unannounced(r)]
         if not rows and not start_rows:
             return []
+        if dry_run:
+            return start_rows + rows
         stamp = time.time() if now is None else float(now)
         names = "、".join(str(r.get("name") or "") for r in (start_rows + rows)[:4])
         try:
@@ -1091,8 +1087,6 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         except Exception as exc:
             self.ctx.logger.warning("活动提醒图渲染失败：%s", exc)
             image = None
-        if dry_run:
-            return start_rows + rows
         delivered = 0
         for gid, stream in targets:
             pending = [r for r in rows if f"{r['key']}@{stream}" not in self._announced]
@@ -1123,10 +1117,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 self._announced[f"{row['key']}@{stream}"] = stamp
             self.ctx.logger.info("活动提醒已播报到 %s（%s）", gid, names)
         if delivered:
+            # 顺手清理超过 30 天的旧去重记录，防止 broadcast_state.json 无限增长
+            cutoff = stamp - _ANNOUNCED_TTL
+            self._announced = {k: v for k, v in self._announced.items() if v >= cutoff}
             self._write_json_state("broadcast_state.json", {"announced": dict(self._announced)})
         return (start_rows + rows) if delivered else []
 
-    def _broadcast_status_text(self) -> str:
+    def _broadcast_status_text(self, chat_id: Optional[str] = None) -> str:
         cfg = cast(ArknightsConfig, self.config)
         targets = self._broadcast_targets()
         lines = ["【活动提醒播报】"]
@@ -1138,7 +1135,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             lines.append(f"状态：已开启，白名单共 {len(targets)} 个群")
         # 只提示「本群是否在白名单」，不暴露任何具体群号
         if cfg.broadcast.enabled and targets:
-            here = str(self._last_chat_id or "").strip()
+            here = str((self._last_chat_id if chat_id is None else chat_id) or "").strip()
             in_list = bool(here and here in targets)
             lines.append(f"本群：{'在播报白名单内' if in_list else '不在播报白名单内'}")
         lines.append(
@@ -1501,36 +1498,43 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 return "版本日历暂时读不出来，稍后再试。", None
             return summary, None
         if kind == "broadcast":
+            req_ctx = params.get("_ctx") or {}
             if params.get("action") == "test":
-                stream = self._last_stream_id or ""
+                stream = str(req_ctx.get("stream_id") or self._last_stream_id or "")
                 rows = await self._broadcast_once(force=True, stream_id=stream)
                 if not rows:
                     return "当前没有能预告的内容，或播报已关闭；发「#ark 播报」看状态。", None
                 return "", None
             # 状态自查里有网络读取（最近会结束什么），放线程池里跑
-            return await self._run(self._broadcast_status_text), None
+            chat_id = req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id
+            return await self._run(self._broadcast_status_text, chat_id), None
         if kind == "help":
+            req_ctx = params.get("_ctx") or {}
             prefixes = cast(ArknightsConfig, self.config).basic.command_prefixes
-            return self._help_text(prefixes[0] if prefixes else "#ark"), None
+            chat_id = req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id
+            return self._help_text(prefixes[0] if prefixes else "#ark", chat_id=chat_id), None
         if kind == "debug":
-            is_group = self._last_is_group
-            chat_id = self._last_chat_id
-            platform = self._last_platform
+            req_ctx = params.get("_ctx") or {}
+            stream_id = str(req_ctx.get("stream_id") if "stream_id" in req_ctx else self._last_stream_id)
+            user_id = str(req_ctx.get("user_id") if "user_id" in req_ctx else self._last_user_id)
+            is_group = bool(req_ctx.get("is_group") if "is_group" in req_ctx else self._last_is_group)
+            chat_id = str(req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id)
+            platform = str(req_ctx.get("platform") if "platform" in req_ctx else self._last_platform)
             if not chat_id:
-                platform, is_group, chat_id = self._session_info(self._last_stream_id)
+                platform, is_group, chat_id = self._session_info(stream_id)
             block = self._access_block(
-                self._last_stream_id, self._last_user_id, is_group=is_group, chat_id=chat_id
+                stream_id, user_id, is_group=is_group, chat_id=chat_id
             )
             lines = [
                 "【插件状态】",
-                f"会话号：{self._last_stream_id or '（未知）'}",
+                f"会话号：{stream_id or '（未知）'}",
                 f"会话类型：{'群聊' if is_group else '私聊'}"
                 + (f"（{platform}）" if platform else ""),
                 f"会话 ID：{chat_id or '（未解析出）'}",
-                f"你的 QQ：{self._last_user_id or '（未知）'}",
+                f"你的 QQ：{user_id or '（未知）'}",
                 f"名单模式：{cfg.access.mode}",
                 f"当前是否放行：{'禁止（' + block + '）' if block else '放行'}"
-                + ("（管理员豁免）" if cfg.access.admin_bypass and self._is_admin(self._last_user_id) else ""),
+                + ("（管理员豁免）" if cfg.access.admin_bypass and self._is_admin(user_id) else ""),
                 "自动更新："
                 + (
                     f"每 {int(cfg.sync.interval_hours)} 小时一次"
@@ -1550,7 +1554,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 await self.ctx.send.text(text, stream_id)
             return
         if text and stream_id:
-            await self.ctx.send.text(text, stream_id)
+            await self._send_text_delayed(text, stream_id)
 
     async def _send_text_delayed(self, text: str, stream_id: str) -> None:
         """按配置延迟后发送文本，避免秒回。"""
@@ -1621,6 +1625,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._keyword_last_at[stream_id] = now
         if message_id:
             self._keyword_last_msg[stream_id] = message_id
+        if len(self._keyword_last_at) > 256:
+            cutoff = now - max(cooldown, 60) * 4
+            self._keyword_last_at = {k: v for k, v in self._keyword_last_at.items() if v >= cutoff}
+            self._keyword_last_msg = {
+                k: v for k, v in self._keyword_last_msg.items() if k in self._keyword_last_at
+            }
         self.ctx.logger.info("关键词「%s」命中（stream=%s user=%s），已固定回复", hit, stream_id, user_id)
         return True
 
@@ -1649,12 +1659,20 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if stream_id:
             self._last_stream_id = stream_id
         user_info = message.get("message_info", {}).get("user_info", {}) or {}
-        self._last_user_id = str(user_info.get("user_id") or "")
+        user_id = str(user_info.get("user_id") or "")
+        self._last_user_id = user_id
         # 会话号是 MD5，看不出群号；平台与群号要直接从消息体取
         platform, is_group, chat_id = self._chat_context(message)
         self._last_is_group = is_group
         self._last_platform = platform
         self._last_chat_id = chat_id
+        req_ctx: Dict[str, Any] = {
+            "stream_id": stream_id,
+            "user_id": user_id,
+            "is_group": is_group,
+            "platform": platform,
+            "chat_id": chat_id,
+        }
         if is_group and chat_id and stream_id:
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
             self._remember_session(chat_id, stream_id)
@@ -1666,23 +1684,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                  or (message.get("message_info") or {}).get("message_id") or "")
             )
             if await self._try_keyword_reply(
-                message, text, stream_id, self._last_user_id, is_group, message_id
+                message, text, stream_id, user_id, is_group, message_id
             ):
                 return _ABORT
 
-        # 0) 图片：公开招募界面截图 → 识别标签并出组合可能性图
+        # 0) 图片：公开招募界面截图 → 先识别是否公招图，确认后再判名单，
+        #    避免非白名单群里的普通图片被错误拦截并 abort 吞掉消息。
         if cfg.basic.scan_recruit_image:
             images = self._extract_images(message)
-            if images:
-                blocked = self._blocked_reply(
-                    stream_id, self._last_user_id, is_group=is_group, chat_id=chat_id
-                )
-                if blocked is not None:
-                    if blocked:
-                        await self.ctx.send.text(blocked, stream_id)
-                    return _ABORT
-                if await self._try_recruit_scan(kwargs, images, stream_id):
-                    return _ABORT
+            if images and await self._try_recruit_scan(
+                kwargs, images, stream_id,
+                user_id=user_id, is_group=is_group, chat_id=chat_id,
+            ):
+                return _ABORT
 
         if not text:
             return None
@@ -1692,16 +1706,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if matched:
             prefix, body = matched
             blocked = self._blocked_reply(
-                stream_id, self._last_user_id, is_group=is_group, chat_id=chat_id
+                stream_id, user_id, is_group=is_group, chat_id=chat_id
             )
             if blocked is not None:
                 if blocked:
-                    await self.ctx.send.text(blocked, stream_id)
+                    await self._send_text_delayed(blocked, stream_id)
                 return _ABORT
             if not body:
-                await self.ctx.send.text(self._help_text(prefix), stream_id)
+                await self._send_text_delayed(self._help_text(prefix, chat_id=chat_id), stream_id)
                 return _ABORT
             kind, params = self._parse_command(body)
+            params["_ctx"] = req_ctx
             await self._dispatch(kwargs, kind, params, stream_id)
             return _ABORT
 
@@ -1715,13 +1730,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if parsed is None:
             return None
         blocked = self._blocked_reply(
-            stream_id, self._last_user_id, is_group=is_group, chat_id=chat_id
+            stream_id, user_id, is_group=is_group, chat_id=chat_id
         )
         if blocked is not None:
             if blocked:
-                await self.ctx.send.text(blocked, stream_id)
+                await self._send_text_delayed(blocked, stream_id)
             return _ABORT
         kind, params = parsed
+        params["_ctx"] = req_ctx
         if cfg.basic.log_queries:
             self.ctx.logger.info("自然语言命中 kind=%s params=%s", kind, params)
         answered = await self._dispatch(kwargs, kind, params, stream_id)
@@ -1751,7 +1767,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return out
 
     async def _try_recruit_scan(
-        self, kwargs: Dict[str, Any], images: List[bytes], stream_id: str
+        self,
+        kwargs: Dict[str, Any],
+        images: List[bytes],
+        stream_id: str,
+        *,
+        user_id: Optional[str] = None,
+        is_group: Optional[bool] = None,
+        chat_id: Optional[str] = None,
     ) -> bool:
         """识别公招截图；认出来就回图并返回 True，普通图片返回 False 放行。"""
         from arkmaster import recruit_scan
@@ -1768,15 +1791,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if hit is None:
             return False
 
-        # 权限校验已在 handle_command 用真实 is_group/chat_id 做过一次；这里若被
-        # 别处直接调用，也要带全参数，否则群聊会被当成私聊判名单（见 _session_info）。
+        # 确认是公招截图后再校验黑白名单，避免误拦普通图片。
         blocked = self._blocked_reply(
-            stream_id, self._last_user_id,
-            is_group=self._last_is_group, chat_id=self._last_chat_id,
+            stream_id,
+            self._last_user_id if user_id is None else user_id,
+            is_group=self._last_is_group if is_group is None else is_group,
+            chat_id=self._last_chat_id if chat_id is None else chat_id,
         )
         if blocked is not None:
             if blocked:
-                await self.ctx.send.text(blocked, stream_id)
+                await self._send_text_delayed(blocked, stream_id)
             return True
 
         try:
@@ -1785,7 +1809,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             )
         except Exception as exc:
             self.ctx.logger.error("公招识图失败：%s", exc)
-            await self.ctx.send.text("这张公招截图没算出来，稍后再试一次。", stream_id)
+            await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
             return True
 
         sent = False
@@ -1796,10 +1820,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._mark_served("recruit_scan", {"n": len(hit)}, stream_id)
         return True
 
-    def _help_text(self, prefix: str) -> str:
+    def _help_text(self, prefix: str, chat_id: Optional[str] = None) -> str:
         cfg = cast(ArknightsConfig, self.config)
         targets = self._broadcast_targets()
-        here = str(self._last_chat_id or "").strip()
+        here = str((self._last_chat_id if chat_id is None else chat_id) or "").strip()
         lines = [
             "【方舟糕手 · 指令】",
             f"{prefix} 干员名　干员数值卡（属性/技能/模组/材料）",
@@ -1819,7 +1843,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     ) -> bool:
         """执行一次查询并回复；真的发出了内容返回 True，被静默掉的返回 False。"""
         cfg = cast(ArknightsConfig, self.config)
-        params.setdefault("user_id", self._last_user_id)
+        req_ctx = params.get("_ctx") or {}
+        params.setdefault("user_id", req_ctx.get("user_id", self._last_user_id))
         if cfg.basic.log_queries:
             self.ctx.logger.info("指令查询 kind=%s params=%s", kind, params)
         try:
@@ -1827,7 +1852,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         except Exception as exc:
             self.ctx.logger.error("查询失败 kind=%s: %s", kind, exc)
             if not params.get("quiet"):
-                await self.ctx.send.text(f"查询失败了：{exc}", stream_id)
+                await self._send_text_delayed(f"查询失败了：{exc}", stream_id)
             return False
         if not answer and not image:
             return False

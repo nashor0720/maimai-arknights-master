@@ -151,13 +151,22 @@ class Prts:
         key = f"wikitext:{page}"
         if not refresh:
             hit = self._cache_read(key)
-            if hit is not None:
+            if isinstance(hit, str) and hit:
                 return hit
-        data = self.api(
-            {"action": "parse", "page": page, "prop": "wikitext", "formatversion": 2},
-            cache_key=key,
-            refresh=refresh,
-        )
+        params = {
+            "action": "parse",
+            "page": page,
+            "prop": "wikitext",
+            "formatversion": 2,
+            "format": "json",
+        }
+        try:
+            data = net.fetch_json(API, params=params)
+        except Exception as exc:
+            stale = self._cache_read(key, allow_stale=True)
+            if isinstance(stale, str) and stale:
+                return stale
+            raise PrtsError(f"PRTS 请求失败：{exc}") from exc
         if "error" in data:
             raise PrtsError(f"PRTS 页面解析失败：{data['error'].get('info')}")
         text = (data.get("parse") or {}).get("wikitext") or ""
@@ -168,7 +177,7 @@ class Prts:
 
     # ------------------------------------------------------------ Cargo
     def cargo(self, tables: str, fields: str, where: str = "", limit: int = 50,
-              order_by: str = "", group_by: str = "") -> List[Dict[str, Any]]:
+              order_by: str = "", group_by: str = "", refresh: bool = False) -> List[Dict[str, Any]]:
         params = {
             "action": "cargoquery",
             "tables": tables,
@@ -181,7 +190,7 @@ class Prts:
             params["order_by"] = order_by
         if group_by:
             params["group_by"] = group_by
-        data = self.api(params)
+        data = self.api(params, refresh=refresh)
         if "error" in data:
             raise PrtsError(f"PRTS Cargo 查询失败：{data['error'].get('info')}")
         return [row.get("title", {}) for row in data.get("cargoquery", []) or []]
@@ -189,19 +198,23 @@ class Prts:
     # ------------------------------------------------------------ 干员
     def all_chars(self, refresh: bool = False) -> List[Dict[str, Any]]:
         """全部干员索引（Cargo chara 表），用于绰号/模糊匹配。"""
-        if self._chars is not None and not refresh:
-            return self._chars
+        if not refresh:
+            with self._lock:
+                if self._chars is not None:
+                    return self._chars
         try:
             rows = self.cargo(
                 "chara",
                 "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org",
                 limit=1000,
+                refresh=refresh,
             )
         except Exception:
             rows = []
-        if rows:
-            self._chars = rows
-        return self._chars or []
+        with self._lock:
+            if rows:
+                self._chars = rows
+            return self._chars or []
 
     def find_char(self, query: str, threshold: float = 0.62) -> Optional[str]:
         """在全部干员里做名字模糊匹配（含中/日/英文名），返回干员中文名。"""
@@ -291,9 +304,9 @@ class Prts:
         return [name for _score, name in scored[:limit]]
 
     # ------------------------------------------------------------ 材料索引
-    def item_index(self) -> List[Dict[str, Any]]:
+    def item_index(self, refresh: bool = False) -> List[Dict[str, Any]]:
         try:
-            return self.cargo("item", "itemId,name,rarity,iconId,itemType", limit=2000)
+            return self.cargo("item", "itemId,name,rarity,iconId,itemType", limit=2000, refresh=refresh)
         except Exception:
             return []
 

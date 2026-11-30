@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -119,6 +120,7 @@ class Recruit:
     def __init__(self, prts: Prts) -> None:
         self.prts = prts
         self._pool: Optional[Dict[str, RecruitOp]] = None
+        self._lock = threading.Lock()
 
     # ---------- 解析 ----------
     @staticmethod
@@ -165,10 +167,12 @@ class Recruit:
                 )
         return matrix, page_names
 
-    def pool(self) -> Dict[str, RecruitOp]:
-        if self._pool is not None:
-            return self._pool
-        text = self.prts.wikitext("公开招募")
+    def pool(self, refresh: bool = False) -> Dict[str, RecruitOp]:
+        if not refresh:
+            with self._lock:
+                if self._pool is not None:
+                    return self._pool
+        text = self.prts.wikitext("公开招募", refresh=refresh)
         matrix, page_names = self._parse_page(text)
 
         pool: Dict[str, RecruitOp] = {}
@@ -210,7 +214,8 @@ class Recruit:
         for name, op in matrix.items():
             pool.setdefault(name, op)
 
-        self._pool = pool
+        with self._lock:
+            self._pool = pool
         return pool
 
     def known_tags(self, query: str) -> List[str]:
@@ -234,12 +239,10 @@ class Recruit:
 
     @staticmethod
     def _max_rarity(tags: Sequence[str]) -> int:
-        """没有稀有度标签时，公开招募最多只能出 4★。"""
+        """没有「高级资深干员」标签时，公开招募最高可出 5★（6★ 必须带高资）。"""
         if TOP_SENIOR in tags:
             return 6
-        if SENIOR in tags:
-            return 5
-        return 4
+        return 5
 
     def match(self, tags: Sequence[str]) -> List[RecruitOp]:
         sel = [t for t in tags if t in TAGS]

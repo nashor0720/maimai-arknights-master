@@ -284,7 +284,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
 
     y = table_bottom + 14
     tail = note or (
-        "本图由插件自动生成　数据：企鹅物流 px.penguin-stats.cn 掉率 × 一图流材料估值"
+        "本图由插件自动生成　数据：企鹅物流 penguin-stats.cn 掉率 × 一图流材料估值"
         f"　样本阈值 ≥{min_times}" + ("　仅含当期活动关卡" if include_event else "　不含活动关卡")
     )
     d.text((MARGIN + 2, y), tail, font=f_note, fill=T.TEXT_FAINT)

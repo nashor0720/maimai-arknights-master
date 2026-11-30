@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +27,7 @@ class Yituliu:
     def __init__(self, cache_dir: Optional[str] = None, ttl: float = 86400) -> None:
         self.cache_dir = cache_dir
         self.ttl = ttl
+        self._lock = threading.Lock()
         self._stages: Optional[List[Dict[str, Any]]] = None
         self._values: Optional[Dict[str, Dict[str, Any]]] = None
         self._values_sample: Optional[int] = None  # _values 对应的 sample_size
@@ -38,13 +40,13 @@ class Yituliu:
             return None
         return os.path.join(self.cache_dir, f"yituliu_{name}.json")
 
-    def _read(self, name: str) -> Optional[Any]:
+    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
         path = self._path(name)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if time.time() - blob.get("ts", 0) <= self.ttl:
+                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
                     data = blob.get("data")
                     # 兼容早期版本把整个响应体缓存下来的情况
                     if isinstance(data, dict) and "data" in data:
@@ -65,18 +67,27 @@ class Yituliu:
 
     # ------------------------------------------------------------ 关卡
     def stages(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        if self._stages is not None and not refresh:
-            return self._stages
+        if not refresh:
+            with self._lock:
+                if self._stages is not None:
+                    return self._stages
         data = None if refresh else self._read("stages")
         if data is None:
-            payload = net.fetch_json(f"{BASE}/stage/info", timeout=60)
-            if isinstance(payload, dict):
-                data = payload.get("data") or []
-            else:
-                data = payload
-            self._write("stages", data)
-        self._stages = data if isinstance(data, list) else []
-        return self._stages
+            try:
+                payload = net.fetch_json(f"{BASE}/stage/info", timeout=60)
+                if isinstance(payload, dict):
+                    data = payload.get("data") or []
+                else:
+                    data = payload
+                self._write("stages", data)
+            except Exception:
+                stale = self._read("stages", allow_stale=True)
+                if stale is None:
+                    raise
+                data = stale
+        with self._lock:
+            self._stages = data if isinstance(data, list) else []
+            return self._stages
 
     def zone_names(self) -> Dict[str, str]:
         """``zoneId -> zoneName``（企鹅的关卡表里没有章节名，用一图流补）。"""
@@ -96,19 +107,27 @@ class Yituliu:
         都用默认值）能直接复用；只有请求了不同的取样量才重拉，避免两套数据互相覆盖。
         """
         sample_size = max(50, int(sample_size))
-        if self._values is not None and not refresh and self._values_sample == sample_size:
-            return self._values
+        if not refresh:
+            with self._lock:
+                if self._values is not None and self._values_sample == sample_size:
+                    return self._values
         name = f"values_{sample_size}"
         data = None if refresh else self._read(name)
         if data is None:
-            payload = net.fetch_json(
-                f"{BASE}/item/v7/value", data={"sampleSize": max(50, int(sample_size))}, timeout=60
-            )
-            if isinstance(payload, dict) and payload.get("code") == 200:
-                data = payload.get("data") or []
-            else:
-                raise RuntimeError(f"一图流材料价值接口返回异常：{str(payload)[:200]}")
-            self._write(name, data)
+            try:
+                payload = net.fetch_json(
+                    f"{BASE}/item/v7/value", data={"sampleSize": sample_size}, timeout=60
+                )
+                if isinstance(payload, dict) and payload.get("code") == 200:
+                    data = payload.get("data") or []
+                else:
+                    raise RuntimeError(f"一图流材料价值接口返回异常：{str(payload)[:200]}")
+                self._write(name, data)
+            except Exception:
+                stale = self._read(name, allow_stale=True)
+                if stale is None:
+                    raise
+                data = stale
         idx: Dict[str, Dict[str, Any]] = {}
         for row in data or []:
             item_name = row.get("itemName") or ""
@@ -120,12 +139,13 @@ class Yituliu:
                 "rarity": row.get("rarity"),
                 "itemId": row.get("itemId"),
             }
-        self._values = idx
-        self._values_sample = sample_size
+        with self._lock:
+            self._values = idx
+            self._values_sample = sample_size
         return idx
 
-    def item_value(self, item_name: str) -> Optional[Dict[str, Any]]:
-        vals = self.item_values()
+    def item_value(self, item_name: str, sample_size: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
         if item_name in vals:
             return vals[item_name]
         if not item_name:
@@ -143,13 +163,14 @@ class Yituliu:
         self,
         drops: Sequence[Tuple[str, Optional[int], float]],
         ap_cost: int,
+        sample_size: Optional[int] = None,
     ) -> float:
         """``Σ(单次掉率 × 材料理智价值) / 理智``（龙门币未计入）。
 
         :param drops: ``[(材料名, 企鹅 itemId, 单次掉率)]``；itemId 为预留字段，
             当前按材料名查估值（名称来自企鹅物品表，可靠）。
         """
-        vals = self.item_values()
+        vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
         total = 0.0
         for name, _iid, rate in drops:
             v = vals.get(name)
@@ -164,12 +185,13 @@ class Yituliu:
         self,
         stage_drops: Sequence[Tuple[str, int, Sequence[Tuple[str, float]]]],
         limit: int = 10,
+        sample_size: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """批量算关卡性价比。
 
         :param stage_drops: ``[(stageId, apCost, [(材料名, 掉率)])]``
         """
-        vals = self.item_values()
+        vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
         out: List[Dict[str, Any]] = []
         for stage_id, ap, drops in stage_drops:
             total = 0.0

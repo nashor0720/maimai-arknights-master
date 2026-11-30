@@ -49,13 +49,13 @@ class Penguin:
             return None
         return os.path.join(self.cache_dir, f"penguin_{name}.json")
 
-    def _read(self, name: str) -> Optional[Any]:
+    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
         path = self._path(name)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if time.time() - blob.get("ts", 0) <= self.ttl:
+                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
                     return blob.get("data")
             except Exception:
                 pass
@@ -75,38 +75,57 @@ class Penguin:
             hit = self._read(name)
             if hit is not None:
                 return hit
-        data = net.fetch_json(url, timeout=90)
+        try:
+            data = net.fetch_json(url, timeout=90)
+        except Exception:
+            stale = self._read(name, allow_stale=True)
+            if stale is not None:
+                return stale
+            raise
         self._write(name, data)
         return data
 
     # ------------------------------------------------------------ 数据
     def stages(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
-        if self._stages is None or refresh:
-            self._stages = self._get(
-                f"stages_{server}", f"{BASE}/stages?server={server}", refresh
-            )
-        return self._stages or []
+        if not refresh:
+            with self._lock:
+                if self._stages is not None:
+                    return self._stages
+        data = self._get(
+            f"stages_{server}", f"{BASE}/stages?server={server}", refresh
+        )
+        with self._lock:
+            self._stages = data if isinstance(data, list) else []
+            return self._stages
 
     def matrix(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
-        if self._matrix is None or refresh:
-            data = self._get(
-                f"matrix_{server}",
-                f"{BASE}/result/matrix?server={server}&show_closed_zones=false",
-                refresh,
-            )
-            # 服务端把矩阵包在 {"matrix": [...]} 里
-            if isinstance(data, dict):
-                data = data.get("matrix") or data.get("data") or []
+        if not refresh:
+            with self._lock:
+                if self._matrix is not None:
+                    return self._matrix
+        data = self._get(
+            f"matrix_{server}",
+            f"{BASE}/result/matrix?server={server}&show_closed_zones=false",
+            refresh,
+        )
+        # 服务端把矩阵包在 {"matrix": [...]} 里
+        if isinstance(data, dict):
+            data = data.get("matrix") or data.get("data") or []
+        with self._lock:
             self._matrix = data if isinstance(data, list) else []
             # 倒排索引依赖 _matrix，重拉后必须失效，否则推荐停留在旧快照
-            with self._lock:
-                self._by_key = {}
-        return self._matrix or []
+            self._by_key = {}
+            return self._matrix
 
     def items(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        if self._items is None or refresh:
-            self._items = self._get("items", f"{BASE}/items", refresh)
-        return self._items or []
+        if not refresh:
+            with self._lock:
+                if self._items is not None:
+                    return self._items
+        data = self._get("items", f"{BASE}/items", refresh)
+        with self._lock:
+            self._items = data if isinstance(data, list) else []
+            return self._items
 
     # ------------------------------------------------------------ 索引
     def stage_map(self, server: str = "CN") -> Dict[str, Dict[str, Any]]:

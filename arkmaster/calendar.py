@@ -920,7 +920,7 @@ class Calendar:
             os.makedirs(root, exist_ok=True)
 
     # ---------------------------------------------------------- 原始抓取
-    def _ask_query(self, now: float) -> Dict[str, Any]:
+    def _ask_query(self, now: float, refresh: bool = False) -> Dict[str, Any]:
         since = datetime.fromtimestamp(now - self.lookback_days * 86400, CN_TZ).strftime("%Y-%m-%d")
         query = (
             "[[分类:有活动信息的页面]]"
@@ -933,6 +933,7 @@ class Calendar:
         return self.prts.api(
             {"action": "ask", "query": query},
             cache_key=f"calendar:ask:v4:{since}",
+            refresh=refresh,
         )
 
     def activities(self, now: Optional[float] = None, refresh: bool = False) -> List[Activity]:
@@ -942,8 +943,8 @@ class Calendar:
             if cached is not None:
                 return [Activity(**item) for item in cached]
         try:
-            data = self._ask_query(now)
-        except (PrtsError, HttpError) as exc:
+            data = self._ask_query(now, refresh=refresh)
+        except (PrtsError, HttpError):
             stale = self._read_disk("activities", None)
             if stale is not None:
                 return [Activity(**item) for item in stale]
@@ -971,7 +972,7 @@ class Calendar:
         fetched: Dict[str, int] = {}
         for page in missing:
             try:
-                fetched.update(self.revisions([page]))
+                fetched.update(self.revisions([page], refresh=refresh))
             except (PrtsError, HttpError):
                 continue
         if fetched:
@@ -980,7 +981,7 @@ class Calendar:
         for item in items:
             item.revision = stamps.get(item.page)
 
-    def revisions(self, pages: Sequence[str]) -> Dict[str, int]:
+    def revisions(self, pages: Sequence[str], refresh: bool = False) -> Dict[str, int]:
         """取页面最后编辑时间（每个标题一次请求，``rvlimit`` 不能配多标题）。"""
         out: Dict[str, int] = {}
         for page in list(pages)[:8]:
@@ -994,6 +995,7 @@ class Calendar:
                         "titles": page,
                     },
                     cache_key=f"calendar:revision:{page}",
+                    refresh=refresh,
                 )
             except (PrtsError, HttpError):
                 continue
