@@ -102,6 +102,8 @@ python tools\package.py --install     # 打包并覆盖安装至本机 MaiBot（
 
 ---
 
-## License
+## 开源协议与版权声明
 
-MIT
+- **开源协议**：本项目源代码基于 [MIT License](LICENSE) 开源。
+- **素材与版权**：《明日方舟》相关干员名称、立绘、图标、文本设定等游戏素材版权归 **上海鹰角网络科技有限公司（Hypergryph）** 所有。本插件为非营利性同人辅助工具，请勿用于任何商业用途。
+- **数据致谢**：游戏资料与图片资源来自 [PRTS Wiki](https://prts.wiki/)（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans)），关卡掉率与材料估值来自 [企鹅物流数据统计](https://penguin-stats.cn/) 与 [明日方舟一图流](https://ark.yituliu.cn/)。

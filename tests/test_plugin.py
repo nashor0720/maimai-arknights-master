@@ -583,7 +583,7 @@ async def test_natural_language(p) -> None:
         assert result is None, result
     print("  ✓ 非查询句保持安静")
 
-    # 只是「提到」干员名（没有查数据的意图）也不许发图
+    # 只是「提到」干员名或意图不够明确（没有明确查数值/面板/卡片词）也不许发图
     for mention in (
         "塔露拉",
         "我抽到塔露拉了",
@@ -591,15 +591,16 @@ async def test_natural_language(p) -> None:
         "塔露拉这个角色我好喜欢",
         "刚打完塔露拉",
         "逻各斯",
+        "帮我查一下逻各斯",
     ):
         _reset_send(p)
         result = await call_hook(p, mention, session=sess)
         assert not p.ctx.send.texts and not p.ctx.send.images, f"{mention!r} 被误触发成查数值"
         assert result is None, f"{mention!r} 不该 abort 消息链：{result}"
-    print("  ✓ 只提到干员名不触发（无查询意图）")
+    print("  ✓ 只提到干员名或意图不明确时不触发")
 
-    # 带明确意图才算，且前缀/自然语言都能命中
-    for asked in ("逻各斯的数值", "看看逻各斯的面板", "逻各斯技能数据", "帮我查一下逻各斯"):
+    # 带明确数值/面板/卡片/技能意图才算，且前缀/自然语言都能命中
+    for asked in ("逻各斯的数值", "看看逻各斯的面板", "逻各斯技能数据", "逻各斯干员卡"):
         _reset_send(p)
         result = await call_hook(p, asked, session=sess)
         assert p.ctx.send.images, f"{asked!r} 应该发数值卡"

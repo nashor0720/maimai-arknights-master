@@ -20,14 +20,30 @@ DIST = ROOT / "dist"
 NAME = "arkmaster_arknights_master"
 TARGET = DIST / NAME
 ZIP = DIST / f"{NAME}.zip"
-INSTALLED = Path(
-    os.path.expandvars(
-        r"%APPDATA%\MaiBotOneKeyDesktop\3bdafaa1ab58"
-        r"\modules\MaiBot\plugins\github_arkmaster_arknights-master"
-    )
-)
+def _detect_installed_dir() -> Path:
+    """自动定位本机 MaiBot 插件安装目录（支持通过 MAIBOT_PLUGINS_DIR 覆盖）。"""
+    env_dir = os.environ.get("MAIBOT_PLUGINS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / "github_arkmaster_arknights-master"
+    base = Path(os.path.expandvars(r"%APPDATA%\MaiBotOneKeyDesktop"))
+    if base.exists():
+        for cand in sorted(base.glob(r"*\modules\MaiBot\plugins")):
+            if cand.is_dir():
+                return cand / "github_arkmaster_arknights-master"
+    return base / "modules" / "MaiBot" / "plugins" / "github_arkmaster_arknights-master"
 
-INCLUDE_FILES = ["_manifest.json", "plugin.py", "config.toml", "config.example.toml", "README.md", "webui.json"]
+
+INSTALLED = _detect_installed_dir()
+
+INCLUDE_FILES = [
+    "_manifest.json",
+    "plugin.py",
+    "config.toml",
+    "config.example.toml",
+    "README.md",
+    "LICENSE",
+    "webui.json",
+]
 INCLUDE_DIRS = ["arkmaster", "assets", "webui"]
 SKIP_NAMES = {"__pycache__", "data", ".pytest_cache"}
 SKIP_SUFFIX = {".pyc", ".pyo"}
