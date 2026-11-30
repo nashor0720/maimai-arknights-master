@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.2"
+CONFIG_VERSION = "2.6.3"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -70,12 +71,17 @@ _INTENT_DATA_WORDS = (
 _INTENT_ENEMY_MECHANIC_WORDS = (
     "机制", "技能机制", "打法机制", "阶段", "抗性", "免疫什么", "怕什么",
 )
-# 当名字同时是干员和敌人（如泥岩、W）时，出现以下词优先走敌人卡
+# 当名字同时是干员和敌人（如泥岩、塔露拉、W）时，出现以下词优先走敌人卡
 _INTENT_ENEMY_HINTS = ("敌人", "敌方", "boss", "BOSS", "Boss", "首领", "领袖")
-# 技能 / 模组定位正则
+_ENEMY_SUFFIX_RE = re.compile(r"[（(](?:敌方|敌人)[)）]$")
+# 与日常高频普通名词重合的二字敌人名：自然语言需带明确「机制/抗性/敌人/方舟」语境才触发，避免误伤「文档属性」等日常对话
+_COMMON_NOUN_ENEMIES = frozenset({
+    "文档", "士兵", "信标", "幽灵", "妖怪", "墓碑", "中点", "余音", "唤醒", "圆仔", "太公", "威龙", "圣徒", "坚冰", "喷口",
+})
+# 技能 / 模组定位正则（模组单字「模」排除 模式/模型/模拟/模板 等常见词）
 _SKILL_SLOT_RE = re.compile(r"(?:第?\s*([123一二三])\s*技能|技能\s*([123一二三])|(?<![A-Za-z0-9])[sS]([123])(?![A-Za-z0-9]))")
 _MODULE_SEL_RE = re.compile(
-    r"(?:([123一二三])\s*模组?|(特限|alpha|delta|Δ|δ|α|[xXyYdDaA])\s*模组?|(模组))"
+    r"(?:([123一二三])\s*模(?:组|(?![式型拟板样糊仿块具]))|(?<![A-Za-z0-9])(特限|alpha|delta|Δ|δ|α|[xXyYdDaA])\s*模(?:组|(?![式型拟板样糊仿块具]))|(模组))"
 )
 # 明确的技能/模组查询词（用于直接问技能名/模组名，例如「爆裂黎明是什么」「爆裂黎明数值」）
 _SPECIFIC_QUERY_WORDS = (
@@ -104,6 +110,17 @@ def _has_data_intent(text: str) -> bool:
     """是否明确表达了「查干员数值/面板/卡片」意图（严格模式：宁可少发，不要多发）。"""
     raw = str(text or "")
     return any(word in raw for word in _INTENT_DATA_WORDS)
+
+
+def _contains_name(raw: str, name: str) -> bool:
+    """判断句子里是否包含指定代号；纯 ASCII 代号要求单词边界，防止命中 clash/linux 等英文词。"""
+    if not name:
+        return False
+    if not name.isascii():
+        return name in raw
+    if name.lower() not in raw.lower():
+        return False
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", raw, re.IGNORECASE) is not None
 
 
 # 钩子返回值：abort 会终止该条消息的后续链路（不会再进 MaiSaka / 大模型），
@@ -694,6 +711,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _item_names: set
     _skill_names: Dict[str, str]
     _module_names: Dict[str, str]
+    _names_lock: threading.Lock
+    _names_tried_at: float
     _served: Dict[str, float]
     _keyword_last_at: Dict[str, float]
     _keyword_last_msg: Dict[str, str]
@@ -706,6 +725,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._item_names = set()
         self._skill_names = {}
         self._module_names = {}
+        self._names_lock = threading.Lock()
+        self._names_tried_at = 0.0
         self._last_platform = ""
         self._last_chat_id = ""
         self._served = {}
@@ -1345,54 +1366,93 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return self.svc
 
     def _cache_names(self) -> None:
-        """把干员名与材料名缓存成集合，供自然语言识别使用（避免每条消息都查网络）。"""
-        try:
-            chars = self.svc.prts.all_chars()
-        except Exception:
-            chars = []
-        names = set()
-        for row in chars or []:
-            for key in ("cn", "jp", "en"):
-                value = str((row or {}).get(key) or "").strip()
+        """把干员名、敌人名与材料名缓存成内存索引，供自然语言识别使用（避免每条消息都查网络）。"""
+        with self._names_lock:
+            self._names_tried_at = time.time()
+            try:
+                chars = self.svc.prts.all_chars()
+            except Exception:
+                chars = []
+            names = set()
+            for row in chars or []:
+                # 自然语言只收录国服官方代号 cn（含 12F / Mon3tr / THRM-EX 等本身就是英文的代号），
+                # 避免把外服英文名（如 Doc / Ash / Spot / Lin / May）混入中文聊天造成误触；
+                # 前缀指令（/ark Ash）仍可通过 prts.find_char 正常查到外文名。
+                value = str((row or {}).get("cn") or "").strip()
                 if len(value) >= 2:
                     names.add(value)
-                    names.add(value.lower())
-        self._op_names = names
-        try:
-            enemies = self.svc.prts.all_enemies()
-        except Exception:
-            enemies = []
-        enemy_map: Dict[str, str] = {}
-        for title in enemies or []:
-            t = str(title or "").strip()
-            if not t:
-                continue
-            if len(t) >= 2:
-                enemy_map[t] = t
-            cleaned = t.strip("“”\"'")
-            if len(cleaned) >= 2:
-                enemy_map.setdefault(cleaned, t)
-        self._enemy_names = enemy_map
-        try:
-            items = self.svc.penguin.item_map()
-        except Exception:
+                    if value.isascii():
+                        names.add(value.lower())
+            if names:
+                self._op_names = names
+
+            try:
+                enemies = self.svc.prts.all_enemies()
+            except Exception:
+                enemies = []
+            enemy_map: Dict[str, str] = {}
+            for title in enemies or []:
+                t = str(title or "").strip()
+                if not t:
+                    continue
+                if len(t) >= 2:
+                    enemy_map[t] = t
+                cleaned = t.strip("“”\"'")
+                if len(cleaned) >= 2:
+                    enemy_map.setdefault(cleaned, t)
+                # 兼容 PRTS 同名首领后缀（如「泥岩(敌方)」「塔露拉(敌方)」「弑君者(敌方)」）
+                base = _ENEMY_SUFFIX_RE.sub("", cleaned).strip()
+                if base and base != cleaned and (len(base) >= 2 or base.upper() == "W"):
+                    enemy_map.setdefault(base, t)
+            if enemy_map:
+                self._enemy_names = enemy_map
+
+            try:
+                items = self.svc.penguin.item_map()
+            except Exception:
+                items = None
+            if items:
+                item_names = set()
+                for entry in (items or {}).values():
+                    name = str((entry or {}).get("name") or "").strip()
+                    if len(name) >= 2:
+                        item_names.add(name)
+                    for alias in ((entry or {}).get("alias") or {}).get("zh") or []:
+                        alias_text = str(alias or "").strip()
+                        if len(alias_text) >= 2:
+                            item_names.add(alias_text)
+                if item_names:
+                    self._item_names = item_names
+
+            try:
+                sk_map, mod_map = self.svc.cached_skill_module_index()
+                self._skill_names.update(sk_map)
+                self._module_names.update(mod_map)
+            except Exception:
+                pass
+
+    def _maybe_cache_names_sync(self) -> None:
+        """仅在非异步事件循环环境（如离线单元测试直接调用解析函数）下同步补建名表。"""
+        if self._op_names and self._enemy_names:
             return
-        item_names = set()
-        for entry in (items or {}).values():
-            name = str((entry or {}).get("name") or "").strip()
-            if len(name) >= 2:
-                item_names.add(name)
-            for alias in ((entry or {}).get("alias") or {}).get("zh") or []:
-                alias_text = str(alias or "").strip()
-                if len(alias_text) >= 2:
-                    item_names.add(alias_text)
-        self._item_names = item_names
+        if time.time() - self._names_tried_at < 60.0:
+            return
         try:
-            sk_map, mod_map = self.svc.cached_skill_module_index()
-            self._skill_names.update(sk_map)
-            self._module_names.update(mod_map)
-        except Exception:
-            pass
+            asyncio.get_running_loop()
+            return  # 事件循环内绝不同步阻塞拉网，统一由 _ensure_names 走线程池
+        except RuntimeError:
+            self._cache_names()
+
+    async def _ensure_names(self) -> None:
+        """异步预备名表索引（冷启动或断网冷却过后丢入线程池加载，绝不阻塞事件循环）。"""
+        if self._op_names and self._enemy_names and self._item_names:
+            return
+        if time.time() - self._names_tried_at < 60.0:
+            return
+        try:
+            await self._run(self._cache_names)
+        except Exception as exc:
+            self.ctx.logger.debug("后台加载名称索引失败：%s", exc)
 
     @staticmethod
     def _session_info(session_id: str) -> Tuple[str, bool, str]:
@@ -1722,8 +1782,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 if image:
                     return summary or "", image
                 if not cfg.render.text_fallback:
-                    return "材料刷取图渲染失败，请稍后再试。", None
+                    return ("" if params.get("quiet") else "材料刷取图渲染失败，请稍后再试。"), None
             text = await self._run(svc.drop, item, limit, include_event)
+            if params.get("quiet") and (not text or "没找到材料" in text or "未找到" in text):
+                return "", None
             return text, None
         if kind == "calendar":
             refresh = bool(params.get("refresh"))
@@ -1956,6 +2018,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
         if not text:
             return None
+
+        await self._ensure_names()
 
         # 1) 前缀指令：确定性路径，群聊私聊同样可靠
         matched = self._match_prefix(text)
@@ -2228,12 +2292,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not raw:
             return "", False
         if not self._op_names:
-            self._cache_names()
+            self._maybe_cache_names_sync()
         if raw in self._op_names or raw in _SHORT_NAMES:
             return raw, True
         best = ""
         for name in self._op_names:
-            if len(name) >= 2 and name in raw and len(name) > len(best):
+            if len(name) >= 2 and len(name) > len(best) and _contains_name(raw, name):
                 best = name
         for alias in _SHORT_NAMES:
             if alias in raw and len(alias) > len(best):
@@ -2251,7 +2315,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _parse_skill_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
         """识别技能查询：如「逻各斯2技能是什么」「银灰s3」「爆裂黎明」「爆裂黎明是什么」。"""
         if not self._op_names:
-            self._cache_names()
+            self._maybe_cache_names_sync()
         # 1) 已知干员名 + 技能序号（1/2/3技能、s1/s2/s3）
         name, known = self._extract_operator_name(raw)
         slot_m = _SKILL_SLOT_RE.search(raw)
@@ -2294,7 +2358,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _parse_module_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
         """识别模组查询：如「逻各斯y模」「逻各斯2模是什么」「小羊1模」「某某特限模」「语义范式百科」。"""
         if not self._op_names:
-            self._cache_names()
+            self._maybe_cache_names_sync()
         # 1) 已知干员名 + 模组定位（1模/2模/x模/y模/Δ模/特限模/模组）
         name, known = self._extract_operator_name(raw)
         mod_m = _MODULE_SEL_RE.search(raw)
@@ -2323,12 +2387,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not raw:
             return "", False
         if not self._enemy_names:
-            self._cache_names()
+            self._maybe_cache_names_sync()
         if raw in self._enemy_names:
             return self._enemy_names[raw], True
         best_key = ""
         for key in self._enemy_names:
-            if len(key) >= 2 and key in raw and len(key) > len(best_key):
+            if (len(key) >= 2 or key.upper() == "W") and len(key) > len(best_key) and _contains_name(raw, key):
                 best_key = key
         if best_key:
             return self._enemy_names[best_key], True
@@ -2343,10 +2407,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         has_data = _has_data_intent(raw)
         if not (has_mech or has_data):
             return None
-        # 同名干员/敌人消歧（例如 泥岩 / W）：
+        enemy_base = _ENEMY_SUFFIX_RE.sub("", enemy_name).strip("“”\"'").strip()
+        # 与日常高频普通名词重合的二字敌人名（如「文档」），仅在带机制/抗性或明确方舟/敌人语境时触发
+        if enemy_base in _COMMON_NOUN_ENEMIES:
+            if not (has_mech or any(w in raw for w in _INTENT_ENEMY_HINTS) or "方舟" in raw or "敌人卡" in raw):
+                return None
+        # 同名干员/敌人消歧（例如 泥岩 / 塔露拉 / W）：
         # 明确问「机制」或带「敌人/boss/领袖」词时优先敌人卡；否则交给干员卡。
         op_name, op_known = self._extract_operator_name(raw)
-        if op_known and (op_name in enemy_name or enemy_name.strip("“”\"'") in op_name):
+        if op_known and (op_name.lower() == enemy_base.lower() or op_name in enemy_base or enemy_base in op_name):
             if not (has_mech or any(w in raw for w in _INTENT_ENEMY_HINTS)):
                 return None
         return {"name": enemy_name, "quiet": True}
@@ -2358,6 +2427,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         - 干员大卡：必须同时命中已知干员名 + 明确数值/面板/卡片词；
         - 技能卡 / 模组卡：明确指向某技能或某模组时触发；
         - 敌人卡：必须同时命中已知敌人名 + 明确数值/面板/卡片词或「机制」触发词；
+        - 材料刷取：必须命中已知材料名（或近似纠错），绝不把「今天掉率感人」当成材料报错；
         - 光提干员名/敌人名或泛泛闲聊（「爱国者好帅」「逻各斯怎么样」）一律静默。
         """
         raw = str(text or "").strip()
@@ -2365,14 +2435,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return None
         # 1) 刷材料意图
         if self._has_drop_intent(raw):
-            item = self._find_item_name(raw)
-            if not item:
-                item = self._fuzzy_item_name(raw)
+            item = self._find_item_name(raw) or self._fuzzy_item_name(raw)
             if item:
                 return "drop", {"item": item}
-        if any(k in raw for k in ("掉率", "在哪刷", "哪里刷", "哪关", "刷什么")):
-            item = self._extract_item_name(raw)
-            return ("drop", {"item": item}) if item else None
+            if not self._item_names and any(k in raw for k in ("掉率", "在哪刷", "哪里刷", "哪关", "刷什么")):
+                # 冷缓存尚未拉到物品表时兜底提取，但标记 quiet=True，查不到材料时保持静默
+                item = self._extract_item_name(raw)
+                if item:
+                    return "drop", {"item": item, "quiet": True}
         # 2) 敌人卡片（含「机制」专用触发词；同名实体未提机制/敌人词时让位给干员卡）
         enemy_params = self._parse_enemy_natural(raw)
         if enemy_params is not None:
@@ -2443,16 +2513,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return cleaned if 2 <= len(cleaned) <= 10 else ""
 
     # ------------------------------------------------------------ 工具注册
-    def _tool_block(self, name: str) -> Optional[Dict[str, Any]]:
+    def _tool_block(self, name: str, kwargs: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """工具入口的名单校验；被拦时返回给大模型的说明，放行时返回 None。"""
         cfg = cast(ArknightsConfig, self.config)
         if not cfg.plugin.enabled:
             return {"name": name, "content": "明日方舟插件已被管理员停用。"}
+        kw = kwargs or {}
+        message = kw.get("message") if isinstance(kw.get("message"), dict) else None
+        if message:
+            stream_id = str(kw.get("stream_id") or message.get("session_id") or self._last_stream_id or "")
+            uinfo = (message.get("message_info") or {}).get("user_info") or {}
+            user_id = str(uinfo.get("user_id") or self._last_user_id or "")
+            _plat, is_group, chat_id = self._chat_context(message)
+        else:
+            stream_id = str(kw.get("stream_id") or self._last_stream_id or "")
+            user_id = self._last_user_id
+            is_group = self._last_is_group
+            chat_id = self._last_chat_id
         block = self._access_block(
-            self._last_stream_id,
-            self._last_user_id,
-            is_group=self._last_is_group,
-            chat_id=self._last_chat_id,
+            stream_id,
+            user_id,
+            is_group=is_group,
+            chat_id=chat_id,
         )
         if block is None:
             return None
@@ -2485,7 +2567,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         ],
     )
     async def tool_operator(self, name: str = "", **kwargs: Any) -> Dict[str, Any]:
-        blocked = self._tool_block("arknights_operator_values")
+        blocked = self._tool_block("arknights_operator_values", kwargs)
         if blocked:
             return blocked
         stream_id = self._resolve_stream(kwargs)
@@ -2545,7 +2627,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         ],
     )
     async def tool_drop(self, item: str = "", limit: int = 8, **kwargs: Any) -> Dict[str, Any]:
-        blocked = self._tool_block("arknights_material_drop")
+        blocked = self._tool_block("arknights_material_drop", kwargs)
         if blocked:
             return blocked
         stream_id = self._resolve_stream(kwargs)

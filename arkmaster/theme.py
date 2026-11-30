@@ -110,15 +110,15 @@ class FontLibrary:
             if not directory or not os.path.isdir(directory):
                 continue
             try:
-                names = os.listdir(directory)
+                for root, _dirs, files in os.walk(directory):
+                    for fn in files:
+                        low = fn.lower()
+                        if not low.endswith((".ttf", ".ttc", ".otf")):
+                            continue
+                        if any(hint in low for hint in cls._CJK_HINTS):
+                            return os.path.join(root, fn)
             except OSError:
                 continue
-            for fn in names:
-                low = fn.lower()
-                if not low.endswith((".ttf", ".ttc", ".otf")):
-                    continue
-                if any(hint in low for hint in cls._CJK_HINTS):
-                    return os.path.join(directory, fn)
         return None
 
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:

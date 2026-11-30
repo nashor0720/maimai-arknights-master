@@ -320,6 +320,7 @@ class Prts:
                 return hit
         titles: List[str] = []
         cmcontinue = ""
+        complete = False
         try:
             for _ in range(12):  # 至多 6000 条
                 params: Dict[str, Any] = {
@@ -339,6 +340,7 @@ class Prts:
                         titles.append(t)
                 cmcontinue = str((data.get("continue") or {}).get("cmcontinue") or "")
                 if not cmcontinue:
+                    complete = True
                     break
         except Exception:
             stale = self._cache_read(key, allow_stale=True)
@@ -346,10 +348,13 @@ class Prts:
                 with self._lock:
                     self._enemies = stale
                 return stale
-        if titles:
+        if complete and titles:
             self._cache_write(key, titles)
             with self._lock:
                 self._enemies = titles
+            return titles
+        if titles:
+            # 半截分页结果只做当次内存兜底，绝不写入 7 天磁盘缓存
             return titles
         return self._enemies or []
 
@@ -358,12 +363,17 @@ class Prts:
         q = (query or "").strip()
         if not q:
             return None
-        q_clean = q.strip("“”\"'")
+        q_clean = re.sub(r"[（(](?:敌方|敌人)[)）]$", "", q.strip("“”\"'")).strip()
         names = self.all_enemies()
         if not names:
             return None
         for n in names:
             if n == q or n.strip("“”\"'") == q_clean:
+                return n
+        # 优先匹配带「(敌方)/(敌人)」后缀的同名首领（如「泥岩」→「泥岩(敌方)」，而非「泥岩巨像」）
+        for n in names:
+            base = re.sub(r"[（(](?:敌方|敌人)[)）]$", "", n.strip("“”\"'")).strip()
+            if base.lower() == q_clean.lower():
                 return n
         best: Tuple[float, Optional[str]] = (0.0, None)
         ql = q_clean.lower()

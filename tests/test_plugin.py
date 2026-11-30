@@ -643,13 +643,22 @@ async def test_natural_language(p) -> None:
     assert isinstance(result, dict) and result.get("action") == "abort"
     print("  ✓ 未命中给中文提示（前缀）")
 
-    # 自然语言查不到干员：静默，既不发文字也不 abort（把消息还给宿主）
-    for unknown in ("这个干员的数值是多少", "帮我看看这个面板", "查一下那个尾巴干员的数据"):
+    # 自然语言查不到干员/材料或日常同形词：静默，既不发文字也不 abort（把消息还给宿主）
+    for unknown in (
+        "这个干员的数值是多少",
+        "帮我看看这个面板",
+        "查一下那个尾巴干员的数据",
+        "今天掉率感人",
+        "去哪里刷存在感",
+        "doc 文档属性怎么看",
+        "逻各斯打这关开x模式",
+        "第1模拟考多少分",
+    ):
         _reset_send(p)
         result = await call_hook(p, unknown, session=sess)
         assert not p.ctx.send.texts and not p.ctx.send.images, f"{unknown!r} 不该有回复"
         assert result is None, f"{unknown!r} 不该 abort 消息链：{result}"
-    print("  ✓ 自然语言查不到时静默")
+    print("  ✓ 自然语言查不到或日常易混语境时静默")
 
 
 class _FakeSvc:
@@ -810,6 +819,7 @@ async def test_calendar(p) -> None:
         "updated",
         "activities",
         "banners",
+        "permanent",
         "stats",
         "phases",
         "highlights",
