@@ -1,39 +1,56 @@
-"""版本日历图片渲染。
+"""版本日历图片渲染（罗德岛战术档案风）。
 
-版式与 PRTS 首页的活动总览同构：一张图从上到下依次是「进行中 / 即将开启 /
-刚结束 / 常驻玩法 / 卡池」，活动行带官方活动图缩略图，卡池行带干员头像。
+一张图从上到下依次展示「进行中 / 活动内容更新 / 即将开启 / 刚结束 / 常驻玩法 / 卡池」，
+活动行带官方缩略图与进度条，卡池行带六星干员头像。
 """
 
 from __future__ import annotations
 
+import io
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from . import theme as T
 from .calendar import CN_TZ, RECENT_END_DAYS
 
 WIDTH = 1080
 MARGIN = 22
-PAD = 26
+INNER_W = WIDTH - MARGIN * 2  # 1036
+CARD_PAD = 22
+CARD_GAP = 14
 RADIUS = 14
 
-EVENT_ROW_H = 86
+EVENT_ROW_H = 88
 PERM_ROW_H = 86
-BANNER_ROW_H = 100
+BANNER_ROW_H = 102
 PHASE_ROW_H = 60
 
-THUMB_W = 124
-THUMB_H = 70
+THUMB_W = 128
+THUMB_H = 72
 THUMB_R = 10
 
-GOOD = (46, 160, 120)
-WARN = (222, 122, 62)
-WEAK = (150, 150, 160)
-UPCOMING = (58, 130, 210)
-GOLD = (222, 176, 86)
-PURPLE = (150, 128, 214)
+Color = Tuple[int, int, int]
+
+PAGE_BG: Color = (238, 241, 246)
+HERO_BG: Color = (22, 26, 34)
+HERO_PANEL: Color = (32, 38, 49)
+HERO_BORDER: Color = (52, 60, 74)
+HERO_TEXT: Color = (244, 246, 250)
+HERO_SUB: Color = (168, 178, 194)
+HERO_DIM: Color = (118, 128, 145)
+
+CARD_BG: Color = (255, 255, 255)
+CARD_BORDER: Color = (224, 229, 238)
+SUB_BG: Color = (246, 248, 252)
+
+GOOD: Color = (34, 154, 114)
+WARN: Color = (232, 122, 46)
+WEAK: Color = (146, 154, 168)
+UPCOMING: Color = (58, 122, 214)
+GOLD: Color = (235, 166, 52)
+PURPLE: Color = (138, 104, 216)
 
 _STATUS_COLOR = {
     "current": GOOD,
@@ -41,7 +58,7 @@ _STATUS_COLOR = {
     "ended": WEAK,
 }
 
-# 活动分类的简称，太长会把行挤爆
+# 活动分类的简称，避免把行挤爆
 _KIND_SHORT = {
     "支线故事": "支线",
     "故事集": "故事集",
@@ -67,27 +84,47 @@ def _kind_text(kind: str) -> str:
     return _KIND_SHORT.get(kind, kind or "活动")
 
 
-def _pill(d: ImageDraw.ImageDraw, x: int, y: int, text: str, font, *,
-          fill: Tuple[int, int, int], fg: Tuple[int, int, int],
-          height: int = 24, pad: int = 10) -> int:
-    """画一个圆角标签，返回宽度。"""
+def _round_mask(size: Tuple[int, int], radius: int) -> Image.Image:
+    m = Image.new("L", size, 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, size[0] - 1, size[1] - 1), radius=radius, fill=255)
+    return m
+
+
+def _roundify(img: Image.Image, radius: int) -> Image.Image:
+    out = img.convert("RGBA")
+    out.putalpha(ImageChops.multiply(out.split()[3], _round_mask(out.size, radius)))
+    return out
+
+
+def _pill(
+    d: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font,
+    *,
+    fill: Color,
+    fg: Color,
+    height: int = 22,
+    pad: int = 9,
+) -> int:
     width = int(d.textlength(text, font=font)) + pad * 2
     d.rounded_rectangle((x, y, x + width, y + height), radius=height // 2, fill=fill)
-    d.text((x + pad, y + (height - font.size) // 2 - 1), text, font=font, fill=fg)
+    d.text((x + width / 2, y + height / 2), text, font=font, fill=fg, anchor="mm")
     return width
 
 
-def _section(d: ImageDraw.ImageDraw, y: int, title: str, note: str,
-             f_head, f_note, width: int, height: int) -> int:
-    d.text((MARGIN, y), title, font=f_head, fill=T.TEXT_STRONG)
-    if note:
-        nw = d.textlength(note, font=f_note)
-        d.text((width - MARGIN - nw, y + 5), note, font=f_note, fill=T.TEXT_FAINT)
-    return y + height
+def _card_header(d: ImageDraw.ImageDraw, x: int, y: int, title: str, accent: Color, sub: str = "") -> int:
+    ft = T.fonts().title(20)
+    d.rounded_rectangle((x, y + 3, x + 5, y + 22), radius=2, fill=accent)
+    d.text((x + 13, y), title, font=ft, fill=T.TITLE, anchor="la")
+    if sub:
+        fs = T.fonts().regular(12)
+        d.text((x + 13 + ft.getlength(title) + 10, y + 7), sub, font=fs, fill=T.TEXT_FAINT, anchor="la")
+    return 36
 
 
 def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
-    """等比缩放后居中裁切，铺满目标框。"""
     src = img.convert("RGBA")
     scale = max(w / max(1, src.width), h / max(1, src.height))
     size = (max(1, int(round(src.width * scale))), max(1, int(round(src.height * scale))))
@@ -97,16 +134,7 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
     return resized.crop((left, top, left + w, top + h))
 
 
-def _rounded(img: Image.Image, radius: int) -> Image.Image:
-    mask = Image.new("L", img.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius=radius, fill=255)
-    out = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    out.paste(img, (0, 0), mask)
-    return out
-
-
 def _thumb(assets, name: str) -> Optional[Image.Image]:
-    """活动缩略图：拿不到就返回 None，调用方画占位方块。"""
     if not assets or not name:
         return None
     try:
@@ -115,16 +143,15 @@ def _thumb(assets, name: str) -> Optional[Image.Image]:
         return None
     if raw is None:
         return None
-    return _rounded(_cover(raw, THUMB_W, THUMB_H), THUMB_R)
+    return _roundify(_cover(raw, THUMB_W, THUMB_H), THUMB_R)
 
 
 def _circle(img: Image.Image, size: int) -> Image.Image:
     src = _cover(img, size, size)
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(src, (0, 0), mask)
-    return out
+    src.putalpha(ImageChops.multiply(src.split()[3], mask))
+    return src
 
 
 def _avatar(assets, name: str, size: int) -> Optional[Image.Image]:
@@ -139,10 +166,6 @@ def _avatar(assets, name: str, size: int) -> Optional[Image.Image]:
     return _circle(raw, size)
 
 
-def _placeholder_thumb(d: ImageDraw.ImageDraw, x: int, y: int) -> None:
-    d.rounded_rectangle((x, y, x + THUMB_W, y + THUMB_H), radius=THUMB_R, fill=T.ACCENT_SOFT)
-
-
 def _clip(d: ImageDraw.ImageDraw, text: str, font, max_w: float) -> str:
     if max_w <= 0:
         return ""
@@ -153,9 +176,72 @@ def _clip(d: ImageDraw.ImageDraw, text: str, font, max_w: float) -> str:
     return text + "…"
 
 
-def _draw_event_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
-                     items: Sequence[Dict[str, Any]], assets, fonts: Dict[str, Any],
-                     *, with_thumb: bool = True, perm: bool = False) -> None:
+def _is_urgent(left_text: str) -> bool:
+    return ("小时" in left_text or "分钟" in left_text) and left_text.startswith("剩")
+
+
+# --------------------------------------------------------------------- Hero
+
+
+def _render_hero(updated: str, n_cur: int, n_ban: int, n_perm: int) -> Image.Image:
+    h = 132
+    accent = UPCOMING
+    hero = Image.new("RGBA", (INNER_W, h), HERO_BG + (255,))
+    d = ImageDraw.Draw(hero)
+    d.rectangle((0, 0, INNER_W, 4), fill=accent + (255,))
+
+    deco = Image.new("RGBA", (INNER_W, h), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(deco)
+    for offset in range(-h, INNER_W, 28):
+        dd.line((offset, h, offset + h, 0), fill=(255, 255, 255, 9), width=1)
+    dd.text((28, h - 10), "OPERATION CALENDAR", font=T.fonts().title(58), fill=(255, 255, 255, 13), anchor="ld")
+    hero.alpha_composite(deco, (0, 0))
+
+    d.text((28, 24), "版本日历", font=T.fonts().title(34), fill=HERO_TEXT, anchor="la")
+    d.text(
+        (28, 72),
+        f"更新于 {updated[5:] if len(updated) > 5 else updated}   ·   PRTS Wiki 活动与卡池总览",
+        font=T.fonts().regular(14),
+        fill=HERO_SUB,
+        anchor="la",
+    )
+
+    # 右侧 3 枚战术统计方块
+    stats = [
+        ("进行中活动", str(n_cur), GOOD),
+        ("当前卡池", str(n_ban), GOLD),
+        ("常驻更新", str(n_perm), PURPLE),
+    ]
+    box_w = 108
+    box_h = 68
+    gap = 10
+    start_x = INNER_W - 24 - (box_w * len(stats) + gap * (len(stats) - 1))
+    by = (h - box_h) // 2 + 2
+    f_num = T.fonts().title(26)
+    f_lab = T.fonts().regular(11)
+    for i, (lab, val, col) in enumerate(stats):
+        bx = start_x + i * (box_w + gap)
+        d.rounded_rectangle((bx, by, bx + box_w, by + box_h), radius=10, fill=HERO_PANEL, outline=HERO_BORDER, width=1)
+        d.text((bx + box_w / 2, by + 24), val, font=f_num, fill=col, anchor="mm")
+        d.text((bx + box_w / 2, by + 51), lab, font=f_lab, fill=HERO_DIM, anchor="mm")
+
+    return _roundify(hero, RADIUS)
+
+
+# --------------------------------------------------------------------- 各区行绘制
+
+
+def _draw_event_rows(
+    img: Image.Image,
+    d: ImageDraw.ImageDraw,
+    top: int,
+    items: Sequence[Dict[str, Any]],
+    assets,
+    fonts: Dict[str, Any],
+    *,
+    with_thumb: bool = True,
+    perm: bool = False,
+) -> None:
     f_name = fonts["name"]
     f_span = fonts["span"]
     f_left = fonts["left"]
@@ -166,83 +252,93 @@ def _draw_event_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
     for index, item in enumerate(items):
         status = item.get("status") or "current"
         color = _STATUS_COLOR.get(status, WEAK)
-        dim = T.TEXT_FAINT if status == "ended" else T.TEXT
-        ry = top + 4 + index * row_h
+        dim = T.TEXT_FAINT if status == "ended" else T.TEXT_STRONG
+        ry = top + index * row_h
         if index:
-            d.line((MARGIN + PAD, ry, WIDTH - MARGIN - PAD, ry), fill=T.DIVIDER, width=1)
+            d.line((MARGIN + CARD_PAD, ry, WIDTH - MARGIN - CARD_PAD, ry), fill=T.DIVIDER, width=1)
 
-        x = MARGIN + PAD
+        x = MARGIN + CARD_PAD
         if with_thumb:
             ty = ry + (row_h - THUMB_H) // 2
             thumb = _thumb(assets, item.get("image") or "")
             if thumb is not None:
-                img.paste(thumb, (x, ty), thumb)
+                img.alpha_composite(thumb, (x, ty))
+                d.rounded_rectangle((x, ty, x + THUMB_W - 1, ty + THUMB_H - 1), radius=THUMB_R, outline=T.DIVIDER, width=1)
             else:
-                _placeholder_thumb(d, x, ty)
+                d.rounded_rectangle((x, ty, x + THUMB_W, ty + THUMB_H), radius=THUMB_R, fill=SUB_BG, outline=T.DIVIDER, width=1)
             x += THUMB_W + 16
 
         left = item.get("left") or ""
         if perm:
             days = item.get("days_ago")
             left = "今天更新" if days == 0 else (f"{days} 天前更新" if isinstance(days, int) else left)
-        lw = d.textlength(left, font=f_left)
-        d.text((WIDTH - MARGIN - PAD - lw, ry + 16), left, font=f_left,
-               fill=color if status != "ended" or perm else WEAK)
+        urgent = (not perm) and _is_urgent(left)
+        left_fg = WARN if urgent else (color if status != "ended" or perm else WEAK)
+        left_bg = (254, 240, 232) if urgent else ((234, 248, 242) if status == "current" and not perm else SUB_BG)
+        lw = int(d.textlength(left, font=f_left)) + 20 if left else 0
+        if left:
+            rx = WIDTH - MARGIN - CARD_PAD - lw
+            d.rounded_rectangle((rx, ry + 14, WIDTH - MARGIN - CARD_PAD, ry + 42), radius=8, fill=left_bg)
+            d.text((rx + lw / 2, ry + 28), left, font=f_left, fill=left_fg, anchor="mm")
 
-        # 第一行：分类标签 + 名称
         cx = x
         kind = item.get("kind") or item.get("series") or ""
         if kind:
-            kw = _pill(d, cx, ry + 14, _kind_text(kind), f_pill,
-                       fill=T.ACCENT_SOFT, fg=T.ACCENT, height=22, pad=9)
+            kw = _pill(d, cx, ry + 16, _kind_text(kind), f_pill, fill=(236, 242, 253), fg=UPCOMING, height=22, pad=9)
             cx += kw + 10
-        name_max = WIDTH - MARGIN - PAD - lw - 22 - cx
-        d.text((cx, ry + 14), _clip(d, item.get("name") or "—", f_name, name_max),
-               font=f_name, fill=dim)
+        name_max = WIDTH - MARGIN - CARD_PAD - lw - 18 - cx
+        d.text((cx, ry + 15), _clip(d, item.get("name") or "—", f_name, name_max), font=f_name, fill=dim, anchor="la")
 
-        # 第二行：时间区间 / 更新时间
         if perm:
             stamp = item.get("updated") or ""
             span = f"更新于 {stamp[5:]}" if stamp else (item.get("span") or "")
             if item.get("new_season"):
                 btext = "新开放"
-                bw = d.textlength(btext, font=f_badge) + 16
+                bw = int(d.textlength(btext, font=f_badge)) + 16
                 if d.textlength(span, font=f_span) + bw + 10 > name_max:
                     span = _clip(d, span, f_span, name_max - bw - 10)
-                d.text((cx, ry + 48), span, font=f_span, fill=T.TEXT_DIM)
-                bx = cx + d.textlength(span, font=f_span) + 10
-                d.rounded_rectangle((bx, ry + 46, bx + bw, ry + 68), radius=11, fill=(240, 246, 238))
-                d.text((bx + 8, ry + 49), btext, font=f_badge, fill=GOOD)
+                d.text((x, ry + 50), span, font=f_span, fill=T.TEXT_DIM, anchor="la")
+                bx = int(x + d.textlength(span, font=f_span) + 10)
+                d.rounded_rectangle((bx, ry + 48, bx + bw, ry + 68), radius=10, fill=(234, 248, 242))
+                d.text((bx + bw / 2, ry + 58), btext, font=f_badge, fill=GOOD, anchor="mm")
             else:
-                d.text((cx, ry + 48), _clip(d, span, f_span, name_max), font=f_span, fill=T.TEXT_DIM)
+                d.text((x, ry + 50), _clip(d, span, f_span, name_max), font=f_span, fill=T.TEXT_DIM, anchor="la")
         else:
             sub = item.get("span") or ""
-            d.text((cx, ry + 46), _clip(d, sub, f_span, name_max), font=f_span,
-                   fill=T.TEXT_DIM if status != "ended" else T.TEXT_FAINT)
-            # 进行中活动：底部加一条进度条 + 百分比
+            d.text(
+                (x, ry + 46),
+                _clip(d, sub, f_span, WIDTH - MARGIN - CARD_PAD - lw - 18 - x),
+                font=f_span,
+                fill=T.TEXT_DIM if status != "ended" else T.TEXT_FAINT,
+                anchor="la",
+            )
             prog = item.get("progress")
             if status == "current" and isinstance(prog, (int, float)):
                 pct_text = f"{prog:.0f}%"
                 pw = d.textlength(pct_text, font=f_span)
-                bx, by = cx, ry + 64
-                bw = int(max(40, name_max - pw - 14))
+                bx, by = x, ry + 68
+                bw = int(max(40, WIDTH - MARGIN - CARD_PAD - x - pw - 14))
                 bh = 6
-                d.rounded_rectangle((bx, by, bx + bw, by + bh), radius=3, fill=T.DIVIDER)
+                d.rounded_rectangle((bx, by, bx + bw, by + bh), radius=3, fill=(230, 234, 242))
                 fillw = max(bh, int(bw * min(100.0, max(0.0, prog)) / 100))
-                d.rounded_rectangle((bx, by, bx + fillw, by + bh), radius=3, fill=T.ACCENT)
-                d.text((bx + bw + 12, by - 4), pct_text, font=f_span, fill=T.TEXT_DIM)
+                d.rounded_rectangle((bx, by, bx + fillw, by + bh), radius=3, fill=WARN if urgent else GOOD)
+                d.text((bx + bw + 10, by + 3), pct_text, font=f_span, fill=T.TEXT_DIM, anchor="lm")
 
 
 def _banner_row_h(item: Dict[str, Any]) -> int:
-    """有 up 六星头像的池子留出头像行，只带说明的池子压缩高度。"""
     if item.get("six_list"):
         return BANNER_ROW_H
-    return 64 if (item.get("note") or "").strip() else 54
+    return 66 if (item.get("note") or "").strip() else 54
 
 
-def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
-                      items: Sequence[Dict[str, Any]], assets,
-                      fonts: Dict[str, Any]) -> None:
+def _draw_banner_rows(
+    img: Image.Image,
+    d: ImageDraw.ImageDraw,
+    top: int,
+    items: Sequence[Dict[str, Any]],
+    assets,
+    fonts: Dict[str, Any],
+) -> None:
     f_name = fonts["name"]
     f_left = fonts["left"]
     f_pill = fonts["pill"]
@@ -251,101 +347,127 @@ def _draw_banner_rows(img: Image.Image, d: ImageDraw.ImageDraw, top: int,
     for index, item in enumerate(items):
         status = item.get("status") or "current"
         color = _STATUS_COLOR.get(status, WEAK)
-        dim = T.TEXT_FAINT if status == "ended" else T.TEXT
-        ry = top + 4 + sum(_banner_row_h(prev) for prev in items[:index])
+        dim = T.TEXT_FAINT if status == "ended" else T.TEXT_STRONG
+        ry = top + sum(_banner_row_h(prev) for prev in items[:index])
         if index:
-            d.line((MARGIN + PAD, ry, WIDTH - MARGIN - PAD, ry), fill=T.DIVIDER, width=1)
+            d.line((MARGIN + CARD_PAD, ry, WIDTH - MARGIN - CARD_PAD, ry), fill=T.DIVIDER, width=1)
 
-        x = MARGIN + PAD
+        x = MARGIN + CARD_PAD
         left = item.get("left") or ""
-        lw = d.textlength(left, font=f_left)
-        d.text((WIDTH - MARGIN - PAD - lw, ry + 14), left, font=f_left, fill=color)
+        urgent = _is_urgent(left)
+        left_fg = WARN if urgent else color
+        left_bg = (254, 240, 232) if urgent else ((234, 248, 242) if status == "current" else SUB_BG)
+        lw = int(d.textlength(left, font=f_left)) + 20 if left else 0
+        if left:
+            rx = WIDTH - MARGIN - CARD_PAD - lw
+            d.rounded_rectangle((rx, ry + 12, WIDTH - MARGIN - CARD_PAD, ry + 40), radius=8, fill=left_bg)
+            d.text((rx + lw / 2, ry + 26), left, font=f_left, fill=left_fg, anchor="mm")
 
         series = item.get("series") or item.get("section") or ""
         if series:
-            kw = _pill(d, x, ry + 12, series, f_pill, fill=(248, 238, 226), fg=(178, 118, 44),
-                       height=22, pad=9)
+            kw = _pill(d, x, ry + 14, series, f_pill, fill=(253, 243, 224), fg=(178, 110, 20), height=22, pad=9)
             x += kw + 10
-        name_max = WIDTH - MARGIN - PAD - lw - 22 - x
-        d.text((x, ry + 12), _clip(d, item.get("calendar_name") or item.get("name") or "—",
-                                   f_name, name_max), font=f_name, fill=dim)
+        name_max = WIDTH - MARGIN - CARD_PAD - lw - 18 - x
+        d.text(
+            (x, ry + 13),
+            _clip(d, item.get("calendar_name") or item.get("name") or "—", f_name, name_max),
+            font=f_name,
+            fill=dim,
+            anchor="la",
+        )
 
-        # 没有 up 六星的池子（中坚甄选这类）用一行说明代替头像条
         note_text = (item.get("note") or "").strip()
         if note_text and not item.get("six_list"):
-            d.text((MARGIN + PAD, ry + 40),
-                   _clip(d, note_text, fonts["note"], WIDTH - MARGIN * 2 - PAD * 2),
-                   font=fonts["note"], fill=T.TEXT_FAINT)
+            d.text(
+                (MARGIN + CARD_PAD, ry + 42),
+                _clip(d, note_text, fonts["note"], INNER_W - CARD_PAD * 2),
+                font=fonts["note"],
+                fill=T.TEXT_FAINT,
+                anchor="la",
+            )
 
-        # 只画 up 六星头像（金圈 46px）；五星不展示，避免画面拥挤
-        ax = MARGIN + PAD
+        ax = MARGIN + CARD_PAD
         ay = ry + 48
         six_names = item.get("six_list") or []
         shown = 0
         for op_name in six_names[:6]:
-            pic = _avatar(assets, op_name, 46)
+            pic = _avatar(assets, op_name, 44)
             if pic is not None:
-                d.ellipse((ax - 2, ay - 2, ax + 47, ay + 47), outline=GOLD, width=2)
-                img.paste(pic, (ax, ay), pic)
+                img.alpha_composite(pic, (ax, ay))
+                d.ellipse((ax - 1, ay - 1, ax + 44, ay + 44), outline=GOLD, width=2)
             else:
-                d.ellipse((ax, ay, ax + 46, ay + 46), fill=T.ACCENT_SOFT, outline=GOLD, width=2)
-            label = _clip(d, op_name, f_ava, 74)
-            d.text((ax + 53, ay + 13), label, font=f_ava, fill=(150, 106, 32))
-            ax += 46 + 7 + int(d.textlength(label, font=f_ava)) + 14
+                d.ellipse((ax, ay, ax + 44, ay + 44), fill=SUB_BG, outline=GOLD, width=2)
+            label = _clip(d, op_name, f_ava, 78)
+            d.text((ax + 51, ay + 22), label, font=f_ava, fill=(154, 102, 24), anchor="lm")
+            ax += 44 + 7 + int(d.textlength(label, font=f_ava)) + 16
             shown += 1
-            if ax > WIDTH - MARGIN - PAD - 120:
+            if ax > WIDTH - MARGIN - CARD_PAD - 110:
                 break
 
-        # 放不下的干员用 +N 提示，别让人以为池里只有这几个
         rest = len(six_names) - shown
         if rest > 0:
             badge = f"+{rest}"
-            bw = int(d.textlength(badge, font=f_ava)) + 22
-            bx = min(ax, WIDTH - MARGIN - PAD - bw)
-            d.rounded_rectangle((bx, ay + 9, bx + bw, ay + 37), radius=14, fill=T.ACCENT_SOFT)
-            d.text((bx + 11, ay + 13), badge, font=f_ava, fill=(150, 106, 32))
+            bw = int(d.textlength(badge, font=f_ava)) + 20
+            bx = min(ax, WIDTH - MARGIN - CARD_PAD - bw)
+            d.rounded_rectangle((bx, ay + 10, bx + bw, ay + 34), radius=12, fill=(253, 243, 224))
+            d.text((bx + bw / 2, ay + 22), badge, font=f_ava, fill=(154, 102, 24), anchor="mm")
 
 
-def _draw_phase_rows(d: Any, top: int, items: List[Dict[str, Any]],
-                     fonts: Dict[str, Any]) -> None:
-    """活动内容更新：左 pill = 活动简称，中间 = 阶段名，右侧 = 已开放 / X 后开放。"""
-    y = top + 8
+def _draw_phase_rows(d: ImageDraw.ImageDraw, top: int, items: List[Dict[str, Any]], fonts: Dict[str, Any]) -> None:
+    y = top
     for index, item in enumerate(items):
         if index:
-            d.line((MARGIN + PAD, y - 4, WIDTH - MARGIN - PAD, y - 4),
-                   fill=T.DIVIDER, width=1)
-        pill_w = _pill(d, MARGIN + PAD, y + 4, item.get("activity") or "",
-                       fonts["pill"], fill=T.ACCENT_SOFT, fg=T.ACCENT, height=26)
+            d.line((MARGIN + CARD_PAD, y, WIDTH - MARGIN - CARD_PAD, y), fill=T.DIVIDER, width=1)
+        pill_w = _pill(
+            d,
+            MARGIN + CARD_PAD,
+            y + 10,
+            item.get("activity") or "",
+            fonts["pill"],
+            fill=(236, 242, 253),
+            fg=UPCOMING,
+            height=24,
+            pad=9,
+        )
         left = item.get("left") or ""
         status = item.get("status")
         color = {"current": GOOD, "upcoming": UPCOMING}.get(status, T.TEXT_DIM)
-        lw = d.textlength(left, font=fonts["left"])
-        d.text((WIDTH - MARGIN - PAD - lw, y + 6), left, font=fonts["left"], fill=color)
-        title_x = MARGIN + PAD + pill_w + 12
-        title = item.get("title") or ""
-        title = _clip(d, title, fonts["name"], WIDTH - MARGIN - PAD - lw - 16 - title_x)
-        d.text((title_x, y + 2), title, font=fonts["name"], fill=T.TEXT_STRONG)
+        bg = (234, 248, 242) if status == "current" else SUB_BG
+        lw = int(d.textlength(left, font=fonts["left"])) + 20 if left else 0
+        if left:
+            rx = WIDTH - MARGIN - CARD_PAD - lw
+            d.rounded_rectangle((rx, y + 10, WIDTH - MARGIN - CARD_PAD, y + 36), radius=8, fill=bg)
+            d.text((rx + lw / 2, y + 23), left, font=fonts["left"], fill=color, anchor="mm")
+
+        title_x = MARGIN + CARD_PAD + pill_w + 12
+        title = _clip(d, item.get("title") or "", fonts["name"], WIDTH - MARGIN - CARD_PAD - lw - 16 - title_x)
+        d.text((title_x, y + 10), title, font=fonts["name"], fill=T.TEXT_STRONG, anchor="la")
         span = item.get("span") or ""
-        d.text((title_x, y + 28), span, font=fonts["span"], fill=T.TEXT_DIM)
+        d.text((title_x, y + 36), span, font=fonts["span"], fill=T.TEXT_DIM, anchor="la")
         y += PHASE_ROW_H
 
 
-def render_calendar(snapshot: Dict[str, Any], *, note: str = "",
-                    max_events: int = 6, max_banners: int = 8,
-                    assets: Any = None) -> Image.Image:
-    """把 ``Calendar.snapshot()`` 的结果画成一张日历图。"""
+# --------------------------------------------------------------------- 主入口
+
+
+def render_calendar(
+    snapshot: Dict[str, Any],
+    *,
+    note: str = "",
+    max_events: int = 6,
+    max_banners: int = 8,
+    assets: Any = None,
+) -> Image.Image:
+    """把 ``Calendar.snapshot()`` 的结果画成一张日历图（统一罗德岛战术档案风）。"""
     lib = T.fonts()
     fonts: Dict[str, Any] = {
-        "title": lib.get(30, 700),
-        "sub": lib.get(17, 400),
-        "head": lib.get(20, 700),
-        "name": lib.get(20, 600),
-        "span": lib.get(14, 400),
-        "left": lib.get(17, 600),
-        "note": lib.get(14, 400),
-        "pill": lib.get(13, 700),
-        "badge": lib.get(13, 700),
-        "ava": lib.get(13, 500),
+        "name": lib.get(18, 600),
+        "span": lib.get(13, 400),
+        "left": lib.get(14, 600),
+        "note": lib.get(13, 400),
+        "pill": lib.get(12, 700),
+        "badge": lib.get(12, 700),
+        "ava": lib.get(13, 600),
     }
 
     acts = snapshot.get("activities") or {}
@@ -358,102 +480,80 @@ def render_calendar(snapshot: Dict[str, Any], *, note: str = "",
     cur_bans: List[Dict[str, Any]] = (bans.get("current") or [])[:max_banners]
     up_bans: List[Dict[str, Any]] = (bans.get("upcoming") or [])[:max_banners]
 
-    head_h = 104
-    # (标题, 备注, 行数据, 行高, 是否含缩略图, 是否常驻, 行渲染器)
-    blocks: List[Tuple[str, str, List[Dict[str, Any]], int, bool, bool, str]] = []
-    if cur_acts:
-        blocks.append(("进行中活动", f"{len(acts.get('current') or [])} 个", cur_acts,
-                       EVENT_ROW_H, True, False, "event"))
-    if phases:
-        blocks.append(("活动内容更新", "最近与未来一个月的节点", phases,
-                       PHASE_ROW_H, False, False, "phase"))
-    if up_acts:
-        blocks.append(("即将开启", f"{len(acts.get('upcoming') or [])} 个", up_acts,
-                       EVENT_ROW_H, True, False, "event"))
-    if end_acts:
-        blocks.append(("刚结束", f"最近 {RECENT_END_DAYS} 天内", end_acts,
-                       EVENT_ROW_H, True, False, "event"))
-    if perm_acts:
-        blocks.append(("常驻玩法更新", f"{len(perm_acts)} 个", perm_acts,
-                       PERM_ROW_H, True, True, "event"))
-    if cur_bans:
-        blocks.append(("当前卡池", f"{len(bans.get('current') or [])} 个", cur_bans,
-                       BANNER_ROW_H, False, False, "banner"))
-    if up_bans:
-        blocks.append(("即将开启的卡池", f"{len(bans.get('upcoming') or [])} 个", up_bans,
-                       BANNER_ROW_H, False, False, "banner"))
-
-    body_h = 0
-    for _, _, items, row_h, *rest in blocks:
-        kind = rest[-1]
-        if kind == "banner":
-            rows_h = sum(_banner_row_h(item) for item in items)
-        else:
-            rows_h = row_h * len(items)
-        body_h += 30 + 10 + rows_h + 8
-    if not blocks:
-        body_h = 120
-
-    total = MARGIN + head_h + 18 + body_h + 34 + MARGIN
-    img = Image.new("RGB", (WIDTH, total), T.PAGE_BG)
-    d = ImageDraw.Draw(img)
-
-    # ---------------------------------------------------------------- 横幅
-    y = MARGIN
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + head_h), radius=RADIUS, fill=T.BANNER_BG)
-    d.text((MARGIN + PAD, y + 20), "版本日历", font=fonts["title"], fill=T.BANNER_TX)
     updated = snapshot.get("updated") or datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M")
-    tag = f"更新于 {updated[5:]}"
-    tw = d.textlength(tag, font=fonts["sub"])
-    d.text((WIDTH - MARGIN - PAD - tw, y + 24), tag, font=fonts["sub"], fill=(176, 176, 190))
-    counts = (f"进行中 {len(acts.get('current') or [])} 个活动 · "
-              f"{len(bans.get('current') or [])} 个卡池")
+    hero = _render_hero(
+        updated,
+        len(acts.get("current") or []),
+        len(bans.get("current") or []),
+        len(perm_acts),
+    )
+
+    # (标题, 备注, 主题色, 行数据, 行高, 是否含缩略图, 是否常驻, 渲染器)
+    blocks: List[Tuple[str, str, Color, List[Dict[str, Any]], int, bool, bool, str]] = []
+    if cur_acts:
+        blocks.append(("进行中活动", f"{len(acts.get('current') or [])} 个", GOOD, cur_acts, EVENT_ROW_H, True, False, "event"))
+    if phases:
+        blocks.append(("活动内容更新", "近期与未来一个月节点", UPCOMING, phases, PHASE_ROW_H, False, False, "phase"))
+    if up_acts:
+        blocks.append(("即将开启", f"{len(acts.get('upcoming') or [])} 个", UPCOMING, up_acts, EVENT_ROW_H, True, False, "event"))
+    if end_acts:
+        blocks.append(("刚结束", f"最近 {RECENT_END_DAYS} 天内", WEAK, end_acts, EVENT_ROW_H, True, False, "event"))
     if perm_acts:
-        counts += f" · 常驻更新 {len(perm_acts)}"
-    d.text((MARGIN + PAD, y + 64), counts, font=fonts["sub"], fill=(176, 176, 190))
-    src = "PRTS Wiki"
-    sw = d.textlength(src, font=fonts["sub"])
-    d.text((WIDTH - MARGIN - PAD - sw, y + 66), src, font=fonts["sub"], fill=T.ACCENT)
-    y += head_h + 18
+        blocks.append(("常驻玩法更新", f"{len(perm_acts)} 个", PURPLE, perm_acts, PERM_ROW_H, True, True, "event"))
+    if cur_bans:
+        blocks.append(("当前卡池", f"{len(bans.get('current') or [])} 个", GOLD, cur_bans, BANNER_ROW_H, False, False, "banner"))
+    if up_bans:
+        blocks.append(("即将开启的卡池", f"{len(bans.get('upcoming') or [])} 个", GOLD, up_bans, BANNER_ROW_H, False, False, "banner"))
+
+    card_heights: List[int] = []
+    for _, _, _, items, row_h, _wt, _pm, kind in blocks:
+        rows_h = sum(_banner_row_h(item) for item in items) if kind == "banner" else row_h * len(items)
+        card_heights.append(CARD_PAD + 36 + rows_h + CARD_PAD - 6)
+
+    body_h = (sum(card_heights) + CARD_GAP * (len(card_heights) - 1)) if card_heights else 110
+    footer_h = 40
+    total = MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN
+
+    canvas = Image.new("RGBA", (WIDTH, total), PAGE_BG + (255,))
+    d = ImageDraw.Draw(canvas)
+
+    y = MARGIN
+    canvas.alpha_composite(hero, (MARGIN, y))
+    y += hero.height + CARD_GAP
 
     if not blocks:
-        d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + 96), radius=RADIUS,
-                            fill=T.CARD_BG, outline=T.CARD_BORDER)
-        d.text((MARGIN + PAD, y + 24), "暂时没有可展示的版本内容", font=fonts["name"], fill=T.TEXT_DIM)
-        d.text((MARGIN + PAD, y + 56), "稍后再试，或检查网络后重新刷新。",
-               font=fonts["note"], fill=T.TEXT_FAINT)
-        y += 96
+        d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + 110), radius=RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+        d.text((MARGIN + CARD_PAD, y + 28), "暂时没有可展示的版本内容", font=fonts["name"], fill=T.TEXT_DIM, anchor="la")
+        d.text((MARGIN + CARD_PAD, y + 62), "稍后再试，或使用 /ark 日历 刷新 重新拉取。", font=fonts["note"], fill=T.TEXT_FAINT, anchor="la")
+        y += 110 + CARD_GAP
     else:
-        for title, sub_note, items, row_h, with_thumb, perm, kind in blocks:
-            y = _section(d, y, title, sub_note, fonts["head"], fonts["note"], WIDTH, 30)
-            top = y
+        for (title, sub_note, accent, items, _row_h, with_thumb, perm, kind), ch in zip(blocks, card_heights):
+            d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + ch), radius=RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+            top = y + CARD_PAD
+            top += _card_header(d, MARGIN + CARD_PAD, top, title, accent, sub_note)
             if kind == "banner":
-                height = sum(_banner_row_h(item) for item in items) + 8
-            else:
-                height = row_h * len(items) + 8
-            d.rounded_rectangle((MARGIN, top, WIDTH - MARGIN, top + height), radius=RADIUS,
-                                fill=T.CARD_BG, outline=T.CARD_BORDER)
-            if kind == "banner":
-                _draw_banner_rows(img, d, top, items, assets, fonts)
+                _draw_banner_rows(canvas, d, top, items, assets, fonts)
             elif kind == "phase":
                 _draw_phase_rows(d, top, items, fonts)
             else:
-                _draw_event_rows(img, d, top, items, assets, fonts,
-                                 with_thumb=with_thumb, perm=perm)
-            y = top + height + 8
+                _draw_event_rows(canvas, d, top, items, assets, fonts, with_thumb=with_thumb, perm=perm)
+            y += ch + CARD_GAP
 
-    footer = note or "本图由插件自动生成　数据：PRTS Wiki 活动一览 / 卡池一览（含常驻标准与中坚）"
-    d.text((MARGIN, total - 26), footer, font=fonts["note"], fill=T.TEXT_FAINT)
-    return img
+    # ---- 统一页脚条
+    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    ff = lib.get(12, 400)
+    footer = note or "数据来源：PRTS Wiki 活动一览 / 卡池一览（含常驻标准与中坚）"
+    d.text((MARGIN + 16, y + footer_h / 2), footer, font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((WIDTH - MARGIN - 16, y + footer_h / 2), f"快照时间 {updated}", font=ff, fill=T.TEXT_DIM, anchor="rm")
+
+    return canvas.convert("RGB")
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
-    """输出 PNG，超过 ``max_width`` 时等比缩放。"""
-    import io
-
+    out = img
     if max_width and img.width > max_width:
-        ratio = max_width / img.width
-        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.LANCZOS)
+        h = int(img.height * max_width / img.width)
+        out = img.resize((max_width, h), Image.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    out.save(buf, format="PNG", optimize=True)
     return buf.getvalue()

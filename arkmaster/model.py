@@ -340,3 +340,169 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
                 op.profile[key] = wt.strip_markup(p[key])
         break
     return op
+
+
+# =========================================================================
+# 敌人数据模型与解析器
+# =========================================================================
+
+_ENEMY_IMMUNITY_FIELDS = (
+    ("眩晕抗性", "眩晕"),
+    ("沉默抗性", "沉默"),
+    ("沉睡抗性", "沉睡"),
+    ("冻结抗性", "冻结"),
+    ("浮空抗性", "浮空"),
+    ("战栗抗性", "战栗"),
+    ("恐惧抗性", "恐惧"),
+    ("麻痹抗性", "麻痹"),
+    ("诱导抗性", "诱导"),
+    ("传送抗性", "传送"),
+    ("缚地抗性", "缚地"),
+)
+
+_AVG_IMG_RE = re.compile(r"\[\[(?:文件|File):([^|\]]+\.(?:png|jpg|jpeg|webp))", re.I)
+
+
+@dataclass
+class EnemySkill:
+    name: str = ""
+    desc: str = ""
+    sp_init: str = ""
+    sp_cost: str = ""
+
+
+@dataclass
+class EnemyLevel:
+    index: int = 0
+    hp: str = ""
+    atk: str = ""
+    defense: str = ""
+    res: str = ""
+    move_speed: str = ""
+    atk_speed: str = ""
+    atk_interval: str = ""
+    hp_regen: str = ""
+    weight: str = ""
+    life_point: str = ""
+    range_radius: str = ""
+    elemental_res: str = ""
+    damage_res: str = ""
+    immunities: List[str] = field(default_factory=list)
+    vulnerabilities: List[str] = field(default_factory=list)
+    skills: List[EnemySkill] = field(default_factory=list)
+    talent: str = ""
+
+
+@dataclass
+class Enemy:
+    enemy_id: str = ""
+    name: str = ""
+    code_index: str = ""
+    rank: str = ""          # 领袖 / 精英 / 普通
+    desc: str = ""
+    damage_type: str = ""
+    attack_type: str = ""
+    motion: str = ""
+    race: str = ""
+    ability: str = ""
+    appear: str = ""
+    portrait_file: str = ""
+    levels: List[EnemyLevel] = field(default_factory=list)
+    source_url: str = ""
+
+
+def parse_enemy(wikitext: str, page_name: str = "") -> Enemy:
+    """解析 PRTS 敌人页面 wikitext（{{敌人信息/common2}} + {{敌人信息/levelcontent}}）。"""
+    src = wt.strip_comments(wikitext)
+    enemy = Enemy(name=page_name)
+    enemy.source_url = f"https://prts.wiki/w/{page_name}"
+
+    # 页面顶部可选剧情立绘（如 Avg avg npc 025 1.png）
+    head_part = src.split("==级别", 1)[0]
+    m_img = _AVG_IMG_RE.search(head_part)
+    if m_img:
+        enemy.portrait_file = m_img.group(1).strip()
+
+    # ---- 基础信息 common2 ----
+    found_common = False
+    for _name, body, _s, _e in wt.find_templates(src, {"敌人信息/common2", "敌人信息/common", "敌方信息"}):
+        found_common = True
+        _n, p, _pos = wt.parse_template(body)
+        enemy.enemy_id = wt.strip_markup(p.get("id", ""))
+        enemy.name = wt.strip_markup(p.get("名称", "")) or enemy.name
+        enemy.code_index = wt.strip_markup(p.get("index", ""))
+        enemy.rank = wt.strip_markup(p.get("地位级别", "")) or wt.strip_markup(p.get("地位", ""))
+        enemy.desc = wt.strip_markup(p.get("描述", ""))
+        enemy.damage_type = wt.strip_markup(p.get("伤害类型", ""))
+        enemy.attack_type = wt.strip_markup(p.get("攻击方式", ""))
+        enemy.motion = wt.strip_markup(p.get("行动方式", ""))
+        enemy.race = wt.strip_markup(p.get("种类", ""))
+        enemy.ability = wt.strip_markup(p.get("能力修正", "") or p.get("能力", ""))
+        enemy.appear = wt.strip_markup(p.get("登场活动", ""))
+        break
+
+    # ---- 各级别详细数值与机制 levelcontent ----
+    base_params: Dict[str, str] = {}
+    for _name, body, _s, _e in wt.find_templates(src, {"敌人信息/levelcontent"}):
+        _n, p, _pos = wt.parse_template(body)
+        merged = dict(base_params)
+        for k, v in p.items():
+            if v != "":
+                merged[k] = v
+        if not base_params:
+            base_params = dict(merged)
+
+        lv_idx = wt.parse_int(p.get("index", str(len(enemy.levels))), len(enemy.levels))
+        immunities: List[str] = []
+        vulnerabilities: List[str] = []
+        for field_key, label in _ENEMY_IMMUNITY_FIELDS:
+            val = wt.strip_markup(merged.get(field_key, ""))
+            if val == "有":
+                immunities.append(label)
+            elif val == "无":
+                vulnerabilities.append(label)
+
+        skills: List[EnemySkill] = []
+        for si in range(0, 12):
+            sname = wt.strip_markup(merged.get(f"技能{si}", "")).replace("\n", " ")
+            sdesc = wt.strip_markup(merged.get(f"技能{si}效果", ""))
+            if not sname and not sdesc:
+                continue
+            sp_init = wt.strip_markup(merged.get(f"技能{si}初始", ""))
+            sp_cost = wt.strip_markup(merged.get(f"技能{si}消耗", ""))
+            # PRTS 用 9999 表示被动/不可常规充能
+            if sp_init in ("9999", "99999"):
+                sp_init = ""
+            if sp_cost in ("9999", "99999"):
+                sp_cost = ""
+            skills.append(EnemySkill(name=sname or f"技能 {si + 1}", desc=sdesc, sp_init=sp_init, sp_cost=sp_cost))
+
+        lvl = EnemyLevel(
+            index=lv_idx,
+            hp=wt.strip_markup(merged.get("最大生命值", "")),
+            atk=wt.strip_markup(merged.get("攻击力", "")),
+            defense=wt.strip_markup(merged.get("防御力", "")),
+            res=wt.strip_markup(merged.get("法术抗性", "")),
+            move_speed=wt.strip_markup(merged.get("移动速度", "")),
+            atk_speed=wt.strip_markup(merged.get("攻击速度", "")),
+            atk_interval=wt.strip_markup(merged.get("攻击间隔", "")),
+            hp_regen=wt.strip_markup(merged.get("生命恢复速度", "")),
+            weight=wt.strip_markup(merged.get("重量等级", "")),
+            life_point=wt.strip_markup(merged.get("数量", "")),
+            range_radius=wt.strip_markup(merged.get("攻击范围半径", "")),
+            elemental_res=wt.strip_markup(merged.get("元素抗性", "")),
+            damage_res=wt.strip_markup(merged.get("损伤抵抗", "")),
+            immunities=immunities,
+            vulnerabilities=vulnerabilities,
+            skills=skills,
+            talent=wt.strip_markup(merged.get("天赋", "")),
+        )
+        enemy.levels.append(lvl)
+        if not enemy.rank:
+            enemy.rank = wt.strip_markup(merged.get("地位", ""))
+        if not enemy.race:
+            enemy.race = wt.strip_markup(merged.get("种类", ""))
+
+    if not found_common and not enemy.levels:
+        enemy.name = ""
+    return enemy

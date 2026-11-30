@@ -187,6 +187,10 @@ def _render_template(name: str, body: str) -> str:
     if name in ("br", "换行"):
         return "\n"
     _n, params, positional = parse_template(body)
+    if name == "异常效果" and len(positional) >= 2:
+        return "".join(_render_wikitext(p) for p in positional[:2])
+    if name in ("修正lite", "变动数值", "变动数值lite") and positional:
+        return _render_wikitext(positional[0])
     if positional:
         return _render_wikitext(positional[-1])
     for key in ("内容", "文本", "text", "1"):

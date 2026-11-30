@@ -29,9 +29,11 @@ from .calendar_render import to_png_bytes as calendar_png_bytes
 from .drop_render import DropRow, build_rows, fmt_times, render_drop
 from .drop_render import to_png_bytes as drop_png_bytes
 from .drops import Penguin
+from .enemy_render import render_enemy
+from .enemy_render import to_png_bytes as enemy_png_bytes
 from .prts import Prts, PrtsError
 from .recruit import Recruit
-from .render import render_operator, to_png_bytes
+from .render import render_module_card, render_operator, render_skill_card, to_png_bytes
 from .yituliu import Yituliu
 
 
@@ -186,6 +188,274 @@ class ArkService:
             return self.prts.resolve(query) or self.prts.find_char(query)
         except Exception:
             return None
+
+    # ------------------------------------------------------------ 敌人
+    @staticmethod
+    def _format_enemy_summary(em) -> str:
+        meta = "｜".join(x for x in (em.rank, em.code_index, em.race) if x)
+        atk_meta = "·".join(x for x in (em.damage_type, em.attack_type, em.motion) if x)
+        head = f"{em.name}（{meta}）" if meta else em.name
+        if atk_meta:
+            head += f" [{atk_meta}]"
+        lines = [head]
+        if em.levels:
+            lv0 = em.levels[0]
+            lines.append(
+                f"Lv.{lv0.index}：生命 {lv0.hp or '-'}｜攻击 {lv0.atk or '-'}"
+                f"｜防御 {lv0.defense or '-'}｜法抗 {lv0.res or '-'}"
+            )
+            if lv0.immunities:
+                lines.append("免疫：" + "、".join(lv0.immunities))
+            mech = (lv0.talent or em.ability or "").strip()
+            if mech:
+                lines.append("机制：" + mech.replace("\n", " / "))
+            for sk in lv0.skills:
+                lines.append(f"技能「{sk.name}」：{sk.desc}")
+        elif em.ability:
+            lines.append("机制：" + em.ability.replace("\n", " / "))
+        return "\n".join(lines)
+
+    def enemy_summary(self, query: str) -> str:
+        """敌人纯文本数值与机制摘要（发不出图时的兜底）。"""
+        em = self.prts.enemy(query)
+        return self._format_enemy_summary(em)
+
+    def enemy_card(self, query: str, max_width: int = 0) -> Tuple[Optional[bytes], str]:
+        """敌人数值与机制卡 → (png 字节, 文本摘要)。"""
+        em = self.prts.enemy(query)
+        try:
+            self.store.prefetch_enemy(em)
+        except Exception:
+            pass
+        img = render_enemy(em, assets=self.store)
+        return enemy_png_bytes(img, max_width), self._format_enemy_summary(em)
+
+    # ------------------------------------------------------------ 技能卡 / 模组卡
+    @staticmethod
+    def _resize_png(img, max_width: int = 0) -> bytes:
+        if max_width and img.width > int(max_width):
+            from PIL import Image as _Image
+
+            ratio = int(max_width) / float(img.width)
+            img = img.resize(
+                (int(max_width), max(1, int(img.height * ratio))), _Image.LANCZOS
+            )
+        return to_png_bytes(img)
+
+    @staticmethod
+    def match_skill_index(op, selector: str) -> Optional[int]:
+        """按序号（1/2/3、一/二/三、s1/s2/s3）或技能名定位技能下标。"""
+        skills = getattr(op, "skills", None) or []
+        if not skills:
+            return None
+        raw = str(selector or "").strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        idx_map = {
+            "1": 0, "一": 0, "s1": 0, "1技能": 0, "一技能": 0, "技能1": 0, "技能一": 0,
+            "2": 1, "二": 1, "s2": 1, "2技能": 1, "二技能": 1, "技能2": 1, "技能二": 1,
+            "3": 2, "三": 2, "s3": 2, "3技能": 2, "三技能": 2, "技能3": 2, "技能三": 2,
+        }
+        if low in idx_map:
+            i = idx_map[low]
+            return i if i < len(skills) else None
+        # 精确匹配技能名
+        for i, sk in enumerate(skills):
+            if sk.name == raw:
+                return i
+        # 子串匹配（至少 2 字）
+        if len(raw) >= 2:
+            for i, sk in enumerate(skills):
+                if raw in sk.name or sk.name in raw:
+                    return i
+        return None
+
+    @staticmethod
+    def match_module_index(op, selector: str) -> Optional[int]:
+        """按 1模/2模、X/Y/Δ/特限模 或模组名定位可升级模组下标；未指定返回 None（表示展示全部）。"""
+        valid_mods = [
+            m for m in (getattr(op, "modules", None) or [])
+            if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
+        ]
+        if not valid_mods:
+            return None
+        raw = str(selector or "").strip()
+        if not raw:
+            return None
+        low = raw.lower().replace("模组", "").replace("模", "").strip()
+        if not low:
+            return None
+        # 1) 序号：1模 / 2模 / 3模
+        num_map = {"1": 0, "一": 0, "2": 1, "二": 1, "3": 2, "三": 2}
+        if low in num_map:
+            i = num_map[low]
+            return i if i < len(valid_mods) else None
+        # 2) 类型后缀：X / Y / Δ(delta/d/三角) / 特限(α/alpha/a)
+        wanted_suffixes: Tuple[str, ...] = ()
+        if low in ("x",):
+            wanted_suffixes = ("-x", "x")
+        elif low in ("y",):
+            wanted_suffixes = ("-y", "y")
+        elif low in ("Δ", "δ", "delta", "d", "三角"):
+            wanted_suffixes = ("-δ", "-Δ", "-d", "δ", "Δ")
+        elif low in ("α", "alpha", "a", "特限", "肉鸽", "集成战略"):
+            wanted_suffixes = ("-α", "α", "特限")
+        if wanted_suffixes:
+            for i, m in enumerate(valid_mods):
+                tl = (m.type_label or "").lower()
+                if any(tl.endswith(sfx) or sfx in tl for sfx in wanted_suffixes):
+                    return i
+            return -1  # 明确指定了类型但该干员没有该类型模组
+        # 3) 模组名匹配
+        for i, m in enumerate(valid_mods):
+            clean_name = (m.name or "").strip("《》")
+            if raw == m.name or raw == clean_name or (len(raw) >= 2 and (raw in clean_name or clean_name in raw)):
+                return i
+        return -1
+
+    def _find_operator_by_page_search(self, keyword: str) -> List[str]:
+        """用 PRTS 全文搜索反查可能拥有某技能/模组名的干员候选标题。"""
+        q = str(keyword or "").strip()
+        if len(q) < 2:
+            return []
+        try:
+            titles = self.prts.search(q, limit=6)
+        except Exception:
+            return []
+        chars = {str((r or {}).get("cn") or "").strip() for r in (self.prts.all_chars() or [])}
+        return [t for t in titles if t in chars]
+
+    def skill_card(
+        self,
+        op_query: str = "",
+        selector: str = "",
+        max_width: int = 0,
+    ) -> Tuple[Optional[bytes], str]:
+        """渲染技能专卡；支持「干员+序号/技能名」、「干员（全部技能）」或仅传「技能名」反查。"""
+        op = None
+        skill_idx: Optional[int] = None
+
+        if op_query:
+            op = self.prts.operator(op_query)
+            if not op.skills:
+                return None, f"干员「{op.name}」暂时没有技能数据。"
+            if selector:
+                skill_idx = self.match_skill_index(op, selector)
+                if skill_idx is None:
+                    return None, f"没找到干员「{op.name}」的「{selector}」技能。"
+        else:
+            # 仅传技能名：通过 PRTS 搜索反查干员并严格核验技能名
+            for cand in self._find_operator_by_page_search(selector):
+                try:
+                    cand_op = self.prts.operator(cand)
+                except Exception:
+                    continue
+                idx = self.match_skill_index(cand_op, selector)
+                if idx is not None:
+                    op, skill_idx = cand_op, idx
+                    break
+            if op is None or skill_idx is None:
+                return None, f"没找到名为「{selector}」的干员技能。"
+
+        try:
+            self.store.prefetch_operator(op)
+        except Exception:
+            pass
+        img = render_skill_card(op, skill_index=skill_idx, assets=self.store)
+        if skill_idx is not None:
+            sk = op.skills[skill_idx]
+            top = sk.levels.get("M3") or sk.levels.get("7") or (list(sk.levels.values())[-1] if sk.levels else None)
+            summary = f"{op.name} · 技能 {skill_idx + 1}「{sk.name}」"
+            if top and top.desc:
+                summary += f"\n{top.desc}"
+        else:
+            names = "、".join(f"技能{i + 1}「{s.name}」" for i, s in enumerate(op.skills))
+            summary = f"{op.name} · 全部技能（{names}）"
+        return self._resize_png(img, max_width), summary
+
+    def module_card(
+        self,
+        op_query: str = "",
+        selector: str = "",
+        max_width: int = 0,
+    ) -> Tuple[Optional[bytes], str]:
+        """渲染干员模组专卡；支持「干员+1模/2模/X/Y/Δ/特限模/模组名」或仅传模组名反查。"""
+        op = None
+        mod_idx: Optional[int] = None
+
+        if op_query:
+            op = self.prts.operator(op_query)
+            valid_mods = [
+                m for m in (op.modules or [])
+                if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
+            ]
+            if not valid_mods:
+                return None, f"干员「{op.name}」暂时没有可升级模组。"
+            if selector:
+                mod_idx = self.match_module_index(op, selector)
+                if mod_idx is None or mod_idx < 0:
+                    avail = "、".join(f"{m.type_label or m.name}" for m in valid_mods)
+                    return None, f"干员「{op.name}」没有匹配「{selector}」的模组（现有：{avail}）。"
+        else:
+            for cand in self._find_operator_by_page_search(selector):
+                try:
+                    cand_op = self.prts.operator(cand)
+                except Exception:
+                    continue
+                idx = self.match_module_index(cand_op, selector)
+                if idx is not None and idx >= 0:
+                    op, mod_idx = cand_op, idx
+                    break
+            if op is None:
+                return None, f"没找到名为「{selector}」的干员模组。"
+
+        try:
+            self.store.prefetch_operator(op)
+        except Exception:
+            pass
+        img = render_module_card(op, module_index=mod_idx, assets=self.store)
+        valid_mods = [
+            m for m in (op.modules or [])
+            if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
+        ]
+        if mod_idx is not None and 0 <= mod_idx < len(valid_mods):
+            m = valid_mods[mod_idx]
+            summary = f"{op.name} · 模组「{m.name}」（{m.type_label}）"
+        else:
+            summary = f"{op.name} · 模组档案（共 {len(valid_mods)} 套）"
+        return self._resize_png(img, max_width), summary
+
+    def cached_skill_module_index(self) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """扫描本地已缓存的 PRTS 干员 wikitext，构建 {技能名: 干员名} 与 {模组名: 干员名} 索引（零网络开销）。"""
+        import json as _json
+        from pathlib import Path as _Path
+        from .model import parse_operator
+
+        skills_map: Dict[str, str] = {}
+        mods_map: Dict[str, str] = {}
+        prts_dir = _Path(self.config.cache_dir) / "prts"
+        if not prts_dir.is_dir():
+            return skills_map, mods_map
+        for fp in prts_dir.rglob("*.json"):
+            try:
+                blob = _json.loads(fp.read_text(encoding="utf-8"))
+                data = blob.get("data")
+                if not isinstance(data, str) or "{{CharinfoV2" not in data:
+                    continue
+                op = parse_operator(data, "")
+                if not op.name:
+                    continue
+                for sk in op.skills:
+                    if sk.name and len(sk.name) >= 2:
+                        skills_map[sk.name] = op.name
+                for m in op.modules:
+                    clean_name = (m.name or "").strip("《》")
+                    if clean_name and len(clean_name) >= 2:
+                        mods_map[clean_name] = op.name
+            except Exception:
+                continue
+        return skills_map, mods_map
 
     # ------------------------------------------------------------ 掉落
     def drop(self, item: str, limit: int = 5,
@@ -453,6 +723,70 @@ class ArkService:
             )
         return out
 
+    def calendar_webui_enrich(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """给 WebUI 自定义页面补齐活动缩略图与卡池六星头像的轻量 data URL。"""
+        self._calendar_assets(snapshot)
+
+        def thumb_url(image_name: str, max_chars: int = 16000) -> str:
+            if not image_name:
+                return ""
+            try:
+                img = self.store.thumb(image_name, 320)
+                if img is not None:
+                    return _jpeg_data_url(img, max_chars=max_chars)
+            except Exception:
+                pass
+            return ""
+
+        def avatar_url(op_name: str) -> str:
+            if not op_name:
+                return ""
+            try:
+                img = self.store.avatar(op_name)
+                if img is not None:
+                    return _jpeg_data_url(img, max_chars=5000)
+            except Exception:
+                pass
+            return ""
+
+        acts = snapshot.get("activities") or {}
+        enriched_acts: Dict[str, List[Dict[str, Any]]] = {}
+        for bucket in ("current", "upcoming", "ended"):
+            rows: List[Dict[str, Any]] = []
+            for row in (acts.get(bucket) or [])[:8]:
+                prog = row.get("progress")
+                prog_f = float(prog) if isinstance(prog, (int, float)) else 0.0
+                rows.append({
+                    **row,
+                    "progress": prog_f,
+                    "progress_text": f"{prog_f:.0f}%",
+                    "thumb": thumb_url(str(row.get("image") or "")),
+                })
+            enriched_acts[bucket] = rows
+
+        enriched_perm: List[Dict[str, Any]] = []
+        for row in (snapshot.get("permanent") or [])[:6]:
+            enriched_perm.append({
+                **row,
+                "thumb": thumb_url(str(row.get("image") or "")),
+            })
+
+        bans = snapshot.get("banners") or {}
+        enriched_bans: Dict[str, List[Dict[str, Any]]] = {}
+        for bucket in ("current", "upcoming", "ended"):
+            rows = []
+            for row in (bans.get(bucket) or [])[:8]:
+                six_list = list(row.get("six_list") or [])
+                avatars = [{"name": n, "avatar": avatar_url(n)} for n in six_list[:8]]
+                rows.append({**row, "six_avatars": avatars})
+            enriched_bans[bucket] = rows
+
+        return {
+            "activities": enriched_acts,
+            "permanent": enriched_perm,
+            "banners": enriched_bans,
+        }
+
     def calendar_summary(self, snapshot: Optional[Dict[str, Any]] = None) -> str:
         """日历的纯文本摘要，图发不出去时降级用。"""
         snap = snapshot or self.calendar_snapshot()
@@ -534,6 +868,7 @@ class ArkService:
                 steps.append(f"✗ {label}：{exc}")
 
         run("PRTS 干员索引", lambda: self.prts.all_chars(refresh=True))
+        run("PRTS 敌人索引", lambda: self.prts.all_enemies(refresh=True))
         run("PRTS 材料索引", lambda: self.prts.item_index(refresh=True))
         run("一图流 关卡表", lambda: self.yituliu.stages(refresh=True))
         run(

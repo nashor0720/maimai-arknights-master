@@ -28,7 +28,7 @@ INSTALLED = Path(
 )
 
 INCLUDE_FILES = ["_manifest.json", "plugin.py", "config.toml", "config.example.toml", "README.md", "webui.json"]
-INCLUDE_DIRS = ["arkmaster", "assets"]
+INCLUDE_DIRS = ["arkmaster", "assets", "webui"]
 SKIP_NAMES = {"__pycache__", "data", ".pytest_cache"}
 SKIP_SUFFIX = {".pyc", ".pyo"}
 

@@ -34,8 +34,11 @@ ITEM_RAW_TEMPLATE = "道具_{name}.png"
 SKILL_TEMPLATE = "技能_{name}.png"
 PORTRAIT_TEMPLATE = "立绘_{name}_{elite}.png"
 BRANCH_TEMPLATE = "职业分支图标_{name}.png"
-MODULE_TEMPLATE = "模组图标_{name}.png"
+MODULE_TEMPLATE = "模组_{name}.png"
+MODULE_FALLBACK_TEMPLATE = "模组图标_{name}.png"
+MASTERY_TEMPLATE = "专精_{name}.png"
 AVATAR_TEMPLATE = "头像_{name}.png"
+ENEMY_AVATAR_TEMPLATE = "头像_敌人_{name}.png"
 BUILD_SKILL_DIRECT = TORAPPU + "/build_skill_icon/{icon}.png"
 
 
@@ -170,6 +173,32 @@ class AssetStore(Assets):
             return None
         return self._get(f"avatar:{name}", [media_path(AVATAR_TEMPLATE.format(name=name), 96)], None)
 
+    def enemy_avatar(self, name: str) -> Optional[Image.Image]:
+        """敌人头像（``头像_敌人_<名>.png``）。"""
+        if not name:
+            return None
+        return self._get(
+            f"enemy_avatar:{name}",
+            [
+                media_path(ENEMY_AVATAR_TEMPLATE.format(name=name), 160),
+                media_path(ENEMY_AVATAR_TEMPLATE.format(name=name)),
+            ],
+            None,
+        )
+
+    def prefetch_enemy(self, enemy) -> None:
+        """并发预取敌人头像与可选剧情立绘。"""
+        futs = []
+        if getattr(enemy, "name", ""):
+            futs.append(self._pool.submit(self.enemy_avatar, enemy.name))
+        if getattr(enemy, "portrait_file", ""):
+            futs.append(self._pool.submit(self.thumb, enemy.portrait_file, 640))
+        for f in futs:
+            try:
+                f.result(timeout=30)
+            except Exception:
+                pass
+
     def icon(self, kind: str, name: str) -> Optional[Image.Image]:
         if not name:
             return None
@@ -186,7 +215,13 @@ class AssetStore(Assets):
         elif kind == "branch":
             urls = [media_path(BRANCH_TEMPLATE.format(name=name), 110)]
         elif kind == "module":
-            urls = [media_path(MODULE_TEMPLATE.format(name=name), 110)]
+            urls = [
+                media_path(MODULE_TEMPLATE.format(name=name), 120),
+                media_path(MODULE_TEMPLATE.format(name=name)),
+                media_path(MODULE_FALLBACK_TEMPLATE.format(name=name), 120),
+            ]
+        elif kind == "mastery":
+            urls = [media_path(MASTERY_TEMPLATE.format(name=name))]
         elif kind == "file":
             # 任意 wiki 文件（活动标题图等）：name 就是完整文件名，如「活动预告 感谢庆典2026 02.JPG」
             urls = [media_path(name, 360), media_path(name, 240), media_path(name)]
@@ -221,9 +256,13 @@ class AssetStore(Assets):
                 for m in stage:
                     jobs.append(("icon", ("item", m.name)))
         for mod in op.modules:
+            if getattr(mod, "name", ""):
+                jobs.append(("icon", ("module", mod.name)))
             for group in mod.materials:
                 for m in group:
                     jobs.append(("icon", ("item", m.name)))
+        for lv in ("1", "2", "3"):
+            jobs.append(("icon", ("mastery", lv)))
 
         seen = set()
         futs = []

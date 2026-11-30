@@ -21,7 +21,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import net
-from .model import Operator, parse_operator
+from .model import Enemy, Operator, parse_enemy, parse_operator
 
 API = "https://prts.wiki/api.php"
 
@@ -47,6 +47,7 @@ class Prts:
         self._mem_ts: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._chars: Optional[List[Dict[str, Any]]] = None
+        self._enemies: Optional[List[str]] = None
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
@@ -302,6 +303,106 @@ class Prts:
                 scored.append((score, name))
         scored.sort(reverse=True)
         return [name for _score, name in scored[:limit]]
+
+    # ------------------------------------------------------------ 敌人
+    def all_enemies(self, refresh: bool = False) -> List[str]:
+        """全部敌人名称索引（分类:敌人），分页拉取并缓存在本地。"""
+        if not refresh:
+            with self._lock:
+                if self._enemies is not None:
+                    return self._enemies
+        key = "prts:all_enemies:v1"
+        if not refresh:
+            hit = self._cache_read(key)
+            if isinstance(hit, list) and hit:
+                with self._lock:
+                    self._enemies = hit
+                return hit
+        titles: List[str] = []
+        cmcontinue = ""
+        try:
+            for _ in range(12):  # 至多 6000 条
+                params: Dict[str, Any] = {
+                    "action": "query",
+                    "list": "categorymembers",
+                    "cmtitle": "分类:敌人",
+                    "cmnamespace": 0,
+                    "cmlimit": 500,
+                    "format": "json",
+                }
+                if cmcontinue:
+                    params["cmcontinue"] = cmcontinue
+                data = net.fetch_json(API, params=params)
+                for row in (data.get("query") or {}).get("categorymembers") or []:
+                    t = str((row or {}).get("title") or "").strip()
+                    if t and not _SKIP_TITLE_RE.match(t):
+                        titles.append(t)
+                cmcontinue = str((data.get("continue") or {}).get("cmcontinue") or "")
+                if not cmcontinue:
+                    break
+        except Exception:
+            stale = self._cache_read(key, allow_stale=True)
+            if isinstance(stale, list) and stale:
+                with self._lock:
+                    self._enemies = stale
+                return stale
+        if titles:
+            self._cache_write(key, titles)
+            with self._lock:
+                self._enemies = titles
+            return titles
+        return self._enemies or []
+
+    def find_enemy(self, query: str, threshold: float = 0.68) -> Optional[str]:
+        """在全部敌人名中精确/模糊匹配，返回 PRTS 页面标题。"""
+        q = (query or "").strip()
+        if not q:
+            return None
+        q_clean = q.strip("“”\"'")
+        names = self.all_enemies()
+        if not names:
+            return None
+        for n in names:
+            if n == q or n.strip("“”\"'") == q_clean:
+                return n
+        best: Tuple[float, Optional[str]] = (0.0, None)
+        ql = q_clean.lower()
+        for n in names:
+            nc = n.strip("“”\"'")
+            score = _similarity(ql, nc.lower())
+            if ql and ql in nc.lower():
+                score = max(score, 0.85 + 0.1 * (len(ql) / max(1, len(nc))))
+            if score > best[0]:
+                best = (score, n)
+        return best[1] if best[0] >= threshold else None
+
+    def enemy(self, query: str) -> Enemy:
+        """按名称取敌人完整数据。"""
+        q = (query or "").strip()
+        if not q:
+            raise PrtsError("未指定敌人名称。")
+        cands: List[str] = []
+        hit = self.find_enemy(q)
+        if hit:
+            cands.append(hit)
+        resolved = self.resolve(q)
+        if resolved and resolved not in cands:
+            cands.append(resolved)
+        if q not in cands:
+            cands.append(q)
+        tried: List[str] = []
+        for title in cands:
+            if title in tried:
+                continue
+            tried.append(title)
+            try:
+                text = self.wikitext(title)
+            except PrtsError:
+                continue
+            em = parse_enemy(text, title)
+            if em.name and (em.levels or em.ability):
+                return em
+        raise PrtsError(f"没找到敌人「{q}」的数据。")
 
     # ------------------------------------------------------------ 材料索引
     def item_index(self, refresh: bool = False) -> List[Dict[str, Any]]:

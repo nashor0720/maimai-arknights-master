@@ -5,7 +5,7 @@
 # 总开关
 enabled = true
 # 配置版本号，请勿手动改小
-config_version = "2.5.2"
+config_version = "2.6.0"
 
 [basic]
 # 指令前缀（可配多个，大小写不敏感；留空则只走自然语言）

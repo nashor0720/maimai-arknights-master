@@ -40,7 +40,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.5.2"
+CONFIG_VERSION = "2.6.0"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -58,23 +58,29 @@ _SESSION_RE = re.compile(
 _GROUP_CHATS = {"group", "guild", "channel", "discuss"}
 # 常见干员简称：不算整齐的名字也常被拿来提问
 _SHORT_NAMES = ("小羊", "桃子", "狗子", "老玛", "银老板", "陈sir", "黑丝羊")
-# 自然语言触发必须带「明确想查数据」的意图：光提到干员名不算。
-# ↓ 数据名词：说出来就是要看数值卡
+# 自然语言触发大卡片必须带「明确查询数值或卡片」的强意图（宁可少发，绝不多发）。
+# 宽泛的「怎么样」「强不强」「介绍一下」「帮我看看」一律不触发，交还宿主。
 _INTENT_DATA_WORDS = (
-    "数值", "面板", "属性", "数据", "资料", "白值", "技能", "天赋", "模组", "专精",
-    "精英化", "潜能", "立绘", "练度", "攻击间隔", "阻挡数", "部署费用", "再部署",
-    "生命上限", "法抗", "基建技能", "后勤技能",
+    "数值", "面板", "属性", "白值", "数据卡", "干员卡", "敌人卡", "卡片", "资料卡",
+    "满级属性", "满级面板", "信赖加成", "精英化材料", "专精材料", "练度材料",
+    "攻击间隔", "阻挡数", "部署费用", "再部署", "生命上限", "法抗",
+    "基建技能", "后勤技能",
 )
-# ↓ 请求动词：这是让我去查，而不是在聊
-_INTENT_REQUEST_WORDS = (
-    "帮我", "帮忙", "请问", "问一下", "问下", "查一下", "查下", "查查", "查询",
-    "看看", "看一下", "看下", "介绍一下", "介绍下", "分析", "告诉我", "发一下",
-    "来一张", "贴一下",
+# 敌人卡片专用机制触发词（例如「爱国者的机制是什么」「霜星机制」「塔露拉抗性」）
+_INTENT_ENEMY_MECHANIC_WORDS = (
+    "机制", "技能机制", "打法机制", "阶段", "抗性", "免疫什么", "怕什么",
 )
-# ↓ 评价类疑问：必须配合问号/吗/呢 才算（避免「塔露拉好强」这种感叹被当成提问）
-_INTENT_QUESTION_WORDS = (
-    "怎么样", "如何", "强不强", "厉害吗", "好用吗", "值不值得", "值得练",
-    "要不要练", "能不能练", "厉害不", "好用不",
+# 当名字同时是干员和敌人（如泥岩、W）时，出现以下词优先走敌人卡
+_INTENT_ENEMY_HINTS = ("敌人", "敌方", "boss", "BOSS", "Boss", "首领", "领袖")
+# 技能 / 模组定位正则
+_SKILL_SLOT_RE = re.compile(r"(?:第?\s*([123一二三])\s*技能|技能\s*([123一二三])|(?<![A-Za-z0-9])[sS]([123])(?![A-Za-z0-9]))")
+_MODULE_SEL_RE = re.compile(
+    r"(?:([123一二三])\s*模组?|(特限|alpha|delta|Δ|δ|α|[xXyYdDaA])\s*模组?|(模组))"
+)
+# 明确的技能/模组查询词（用于直接问技能名/模组名，例如「爆裂黎明是什么」「爆裂黎明数值」）
+_SPECIFIC_QUERY_WORDS = (
+    "是什么", "啥效果", "什么效果", "效果", "数值", "数据", "专三", "专精",
+    "技力", "消耗", "持续", "查一下", "查下", "看看", "看一下", "看下", "卡片",
 )
 # 从整句里抠干员名时要去掉的语气/动词（长的排前面，避免「看看」被拆成「看」）
 _NAME_NOISE = (
@@ -92,20 +98,12 @@ _DROP_INTENT_WORDS = (
     "刷", "肝", "掉率", "掉落", "掉么", "哪里出", "哪关", "哪一关", "哪个关卡",
     "在哪", "去哪", "怎么得", "怎么拿", "怎么刷", "怎么获得", "哪里多", "哪里好",
 )
-def _has_data_intent(text: str) -> bool:
-    """这句话是不是在明确要数据（而不是单纯提到干员名）。
 
-    判定：出现数据名词 / 请求动词 → 是；评价类疑问只有配合问号或「吗/呢」才算。
-    「塔露拉」「塔露拉好帅」「我抽到塔露拉了」这类都返回 False，插件不接话。
-    """
+
+def _has_data_intent(text: str) -> bool:
+    """是否明确表达了「查干员数值/面板/卡片」意图（严格模式：宁可少发，不要多发）。"""
     raw = str(text or "")
-    if any(word in raw for word in _INTENT_DATA_WORDS):
-        return True
-    if any(word in raw for word in _INTENT_REQUEST_WORDS):
-        return True
-    if any(word in raw for word in _INTENT_QUESTION_WORDS):
-        return any(mark in raw for mark in ("?", "？", "吗", "呢"))
-    return False
+    return any(word in raw for word in _INTENT_DATA_WORDS)
 
 
 # 钩子返回值：abort 会终止该条消息的后续链路（不会再进 MaiSaka / 大模型），
@@ -599,7 +597,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _known_sessions: Dict[str, str]
     _announced: Dict[str, float]
     _op_names: set
+    _enemy_names: Dict[str, str]
     _item_names: set
+    _skill_names: Dict[str, str]
+    _module_names: Dict[str, str]
     _served: Dict[str, float]
     _keyword_last_at: Dict[str, float]
     _keyword_last_msg: Dict[str, str]
@@ -608,7 +609,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
         super().__init__(*args, **kwargs)
         self._op_names = set()
+        self._enemy_names = {}
         self._item_names = set()
+        self._skill_names = {}
+        self._module_names = {}
         self._last_platform = ""
         self._last_chat_id = ""
         self._served = {}
@@ -738,8 +742,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     async def _warmup(self) -> None:
         try:
             await asyncio.wait_for(self._run(self.svc.prts.all_chars), timeout=90)
+            try:
+                await asyncio.wait_for(self._run(self.svc.prts.all_enemies), timeout=90)
+            except Exception as exc:
+                self.ctx.logger.warning("PRTS 敌人索引预热失败：%s", exc)
             self._cache_names()
-            self.ctx.logger.info("PRTS 干员索引预热完成（%d 个名字）", len(self._op_names))
+            self.ctx.logger.info(
+                "PRTS 索引预热完成（干员 %d 个名字，敌人 %d 个名字）",
+                len(self._op_names),
+                len(self._enemy_names),
+            )
         except Exception as exc:
             self.ctx.logger.warning("PRTS 干员索引预热失败：%s", exc)
 
@@ -1216,6 +1228,21 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     names.add(value.lower())
         self._op_names = names
         try:
+            enemies = self.svc.prts.all_enemies()
+        except Exception:
+            enemies = []
+        enemy_map: Dict[str, str] = {}
+        for title in enemies or []:
+            t = str(title or "").strip()
+            if not t:
+                continue
+            if len(t) >= 2:
+                enemy_map[t] = t
+            cleaned = t.strip("“”\"'")
+            if len(cleaned) >= 2:
+                enemy_map.setdefault(cleaned, t)
+        self._enemy_names = enemy_map
+        try:
             items = self.svc.penguin.item_map()
         except Exception:
             return
@@ -1229,6 +1256,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 if len(alias_text) >= 2:
                     item_names.add(alias_text)
         self._item_names = item_names
+        try:
+            sk_map, mod_map = self.svc.cached_skill_module_index()
+            self._skill_names.update(sk_map)
+            self._module_names.update(mod_map)
+        except Exception:
+            pass
 
     @staticmethod
     def _session_info(session_id: str) -> Tuple[str, bool, str]:
@@ -1461,6 +1494,83 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if image is None and not cfg.render.text_fallback:
                 text = f"{name} 的数据卡渲染失败，请稍后再试。"
             return text, image
+        if kind == "enemy":
+            name = (params.get("name") or "").strip()
+            if not name:
+                return "要查哪位敌人？把名字告诉我就行，比如「/ark 敌人 爱国者」或直接问「爱国者的机制是什么」。", None
+            image = None
+            summary = ""
+            if cfg.render.send_image:
+                try:
+                    image, summary = await asyncio.wait_for(
+                        self._run(svc.enemy_card, name, cfg.render.max_width),
+                        timeout=cfg.render.timeout_sec,
+                    )
+                except Exception as exc:
+                    self.ctx.logger.info("敌人查询/渲染未命中 name=%s: %s", name, exc)
+                    if params.get("quiet"):
+                        return "", None
+                    return f"没找到敌人「{name}」的数据。", None
+                if image:
+                    return summary, image
+                if not cfg.render.text_fallback:
+                    return f"{name} 的敌人卡片渲染失败，请稍后再试。", None
+                return summary, None
+            try:
+                summary = await self._run(svc.enemy_summary, name)
+            except Exception as exc:
+                self.ctx.logger.info("敌人摘要未命中 name=%s: %s", name, exc)
+                if params.get("quiet"):
+                    return "", None
+                return f"没找到敌人「{name}」的数据。", None
+            return summary, None
+        if kind == "skill":
+            op_name = (params.get("op") or "").strip()
+            selector = (params.get("selector") or "").strip()
+            if not op_name and not selector:
+                return "要查哪个技能？比如「/ark 技能 逻各斯 2」或「/ark 技能 爆裂黎明」。", None
+            try:
+                image, summary = await asyncio.wait_for(
+                    self._run(svc.skill_card, op_name, selector, cfg.render.max_width),
+                    timeout=cfg.render.timeout_sec,
+                )
+            except Exception as exc:
+                self.ctx.logger.warning("技能卡片渲染失败 op=%s selector=%s: %s", op_name, selector, exc)
+                if params.get("quiet"):
+                    return "", None
+                return f"没能查到「{op_name or selector}」的技能信息。", None
+            if not image:
+                # 明确查到了干员但没有技能数据时，直接给提示文字（不出图）
+                if params.get("quiet") and not op_name:
+                    return "", None
+                return summary, None
+            # 顺手记住已命中的技能名，后续直接提技能名也能 0ms 识别
+            if selector and not selector.isdigit() and summary and "·" in summary:
+                hit_op = summary.split("·", 1)[0].strip()
+                if hit_op and len(selector) >= 2:
+                    self._skill_names[selector] = hit_op
+            return (summary if not cfg.render.send_image else summary), (image if cfg.render.send_image else None)
+        if kind == "module":
+            op_name = (params.get("op") or "").strip()
+            selector = (params.get("selector") or "").strip()
+            if not op_name and not selector:
+                return "要查哪个模组？比如「/ark 模组 逻各斯」或「/ark 模组 逻各斯 y」。", None
+            try:
+                image, summary = await asyncio.wait_for(
+                    self._run(svc.module_card, op_name, selector, cfg.render.max_width),
+                    timeout=cfg.render.timeout_sec,
+                )
+            except Exception as exc:
+                self.ctx.logger.warning("模组卡片渲染失败 op=%s selector=%s: %s", op_name, selector, exc)
+                if params.get("quiet"):
+                    return "", None
+                return f"没能查到「{op_name or selector}」的模组信息。", None
+            if not image:
+                # 明确查到了干员但该干员没有模组时，直接发文字提示（不出图）
+                if params.get("quiet") and not op_name:
+                    return "", None
+                return summary, None
+            return summary, (image if cfg.render.send_image else None)
         if kind == "drop":
             item = (params.get("item") or "").strip()
             if not item:
@@ -1833,11 +1943,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         lines = [
             "【方舟糕手 · 指令】",
             f"{prefix} 干员名　干员数值卡（属性/技能/模组/材料）",
+            f"{prefix} 技能 干员名 序号/技能名　单技能详卡",
+            f"{prefix} 模组 干员名 1模/Y模/Δ模　模组详卡",
+            f"{prefix} 敌人 敌人名　敌人属性与机制卡",
             f"{prefix} 刷 材料　刷取推荐图（哪关最划算）",
             f"{prefix} 日历　版本日历（活动与卡池，发图）",
             f"{prefix} 播报　提醒状态；加「测试」立即试发",
             f"{prefix} 状态　名单判定；{prefix} 帮助　这张表",
-            "发公招截图自动出组合图；也能直接用大白话问。",
+            "发公招截图自动出组合图；明确问面板/技能/模组/敌人机制/刷材料也能直接识别。",
         ]
         if cfg.broadcast.enabled and targets:
             lines.append("本群" + ("在" if here and here in targets else "不在") + "播报白名单")
@@ -1872,6 +1985,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         raw = (
             params.get("name")
             or params.get("item")
+            or (f"{params.get('op', '')}:{params.get('selector', '')}" if kind in ("skill", "module") else "")
             or params.get("tags")
             or params.get("stage")
             or params.get("theme")
@@ -1915,7 +2029,52 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return "drop", {"item": body[2:].strip()}
         if lowered.startswith("刷"):
             return "drop", {"item": body[1:].strip()}
-        name, _known = self._extract_operator_name(body)
+        if lowered.startswith(("敌人", "敌方", "机制")):
+            rest = body[2:].strip()
+            enemy_name, enemy_known = self._extract_enemy_name(rest)
+            return "enemy", {"name": enemy_name if enemy_known else rest}
+        if lowered.startswith("boss"):
+            rest = body[4:].strip()
+            enemy_name, enemy_known = self._extract_enemy_name(rest)
+            return "enemy", {"name": enemy_name if enemy_known else rest}
+        if lowered.startswith("技能"):
+            rest = body[2:].strip()
+            parts = rest.split(None, 1)
+            if len(parts) == 2:
+                return "skill", {"op": parts[0], "selector": parts[1]}
+            name, known = self._extract_operator_name(rest)
+            slot_m = _SKILL_SLOT_RE.search(rest)
+            if name and known and slot_m:
+                sel = next(g for g in slot_m.groups() if g)
+                return "skill", {"op": name, "selector": sel}
+            if name and known:
+                return "skill", {"op": name, "selector": ""}
+            return "skill", {"op": "", "selector": rest}
+        if lowered.startswith("模组"):
+            rest = body[2:].strip()
+            parts = rest.split(None, 1)
+            if len(parts) == 2:
+                return "module", {"op": parts[0], "selector": parts[1]}
+            name, known = self._extract_operator_name(rest)
+            if name and known:
+                sel = rest.replace(name, "", 1).strip()
+                return "module", {"op": name, "selector": sel}
+            return "module", {"op": "", "selector": rest}
+        # 前缀后直接写「逻各斯 2技能」或「逻各斯 y模」也自动分流
+        skill_hit = self._parse_skill_natural(body, allow_bare=True)
+        if skill_hit is not None:
+            return "skill", {k: v for k, v in skill_hit.items() if k != "quiet"}
+        mod_hit = self._parse_module_natural(body, allow_bare=True)
+        if mod_hit is not None:
+            return "module", {k: v for k, v in mod_hit.items() if k != "quiet"}
+        enemy_hit = self._parse_enemy_natural(body)
+        if enemy_hit is not None:
+            return "enemy", {k: v for k, v in enemy_hit.items() if k != "quiet"}
+        name, known = self._extract_operator_name(body)
+        if not known:
+            enemy_name, enemy_known = self._extract_enemy_name(body)
+            if enemy_known:
+                return "enemy", {"name": enemy_name}
         return "operator", {"name": name or body}
 
     def _extract_operator_name(self, text: str) -> Tuple[str, bool]:
@@ -1949,17 +2108,122 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return cleaned, False
         return "", False
 
+    def _parse_skill_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
+        """识别技能查询：如「逻各斯2技能是什么」「银灰s3」「爆裂黎明」「爆裂黎明是什么」。"""
+        if not self._op_names:
+            self._cache_names()
+        # 1) 已知干员名 + 技能序号（1/2/3技能、s1/s2/s3）
+        name, known = self._extract_operator_name(raw)
+        slot_m = _SKILL_SLOT_RE.search(raw)
+        if name and known and slot_m:
+            sel = next(g for g in slot_m.groups() if g)
+            # 自然语言必须带问句/查询词，或者整句就是紧凑的「干员名+X技能」
+            compact = len(raw) <= len(name) + 8
+            if allow_bare or compact or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？", "吗", "呢")):
+                return {"op": name, "selector": sel, "quiet": True}
+        # 1b) 已知干员名 + 笼统问「技能」（如「逻各斯的技能是什么」「逻各斯技能」）→ 展示全部技能
+        if name and known and "技能" in raw and not any(w in raw for w in ("基建技能", "后勤技能")):
+            exact_bare = raw in (f"{name}技能", f"{name}的技能")
+            if allow_bare or exact_bare or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？")):
+                return {"op": name, "selector": "", "quiet": True}
+        # 2) 本地已缓存技能名精确/包含命中（例如直接发「爆裂黎明」或「爆裂黎明是什么」）
+        best_sk = ""
+        for sk_name in self._skill_names:
+            if sk_name in raw and len(sk_name) > len(best_sk):
+                best_sk = sk_name
+        if best_sk:
+            if allow_bare or raw == best_sk or len(raw) <= len(best_sk) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
+                return {"op": self._skill_names[best_sk], "selector": best_sk, "quiet": True}
+        # 3) 未在本地索引但明确在问某个技能名（如「爆裂黎明是什么」「查一下爆裂黎明数值」）
+        if (
+            not known
+            and not any(w in raw for w in _INTENT_ENEMY_MECHANIC_WORDS)
+            and (
+                any(w in raw for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果"))
+                or (raw.endswith(("是什么", "是什么？", "是什么?")) and 4 <= len(raw) <= 13)
+            )
+        ):
+            cleaned = raw
+            for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果", "是什么", "技能", "数值", "效果", "专三", "查一下", "看看", "的"):
+                cleaned = cleaned.replace(w, "")
+            cleaned = re.sub(r"[\s，。！？、,.!?：:；;\"'“”‘’()（）【】\[\]]+", "", cleaned)
+            if 2 <= len(cleaned) <= 10:
+                return {"op": "", "selector": cleaned, "quiet": True}
+        return None
+
+    def _parse_module_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
+        """识别模组查询：如「逻各斯y模」「逻各斯2模是什么」「小羊1模」「某某特限模」「语义范式百科」。"""
+        if not self._op_names:
+            self._cache_names()
+        # 1) 已知干员名 + 模组定位（1模/2模/x模/y模/Δ模/特限模/模组）
+        name, known = self._extract_operator_name(raw)
+        mod_m = _MODULE_SEL_RE.search(raw)
+        if name and known and mod_m:
+            g1, g2, g3 = mod_m.groups()
+            sel = g1 or g2 or ""
+            # 如果只说了「模组」未指定哪一个，需要有明确查询意图或精准句「干员名(的)模组」才触发
+            if not sel and not allow_bare:
+                exact_bare = raw in (f"{name}模组", f"{name}的模组")
+                if not (exact_bare or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？"))):
+                    return None
+            return {"op": name, "selector": sel, "quiet": True}
+        # 2) 本地已缓存模组名命中（如直接发「语义范式百科」「来自河谷的笔盒」）
+        best_mod = ""
+        for mod_name in self._module_names:
+            if mod_name in raw and len(mod_name) > len(best_mod):
+                best_mod = mod_name
+        if best_mod:
+            if allow_bare or raw == best_mod or len(raw) <= len(best_mod) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
+                return {"op": self._module_names[best_mod], "selector": best_mod, "quiet": True}
+        return None
+
+    def _extract_enemy_name(self, text: str) -> Tuple[str, bool]:
+        """从一句话里找出已知敌人名（最长匹配），返回 (规范页面标题, 是否命中)。"""
+        raw = str(text or "").strip()
+        if not raw:
+            return "", False
+        if not self._enemy_names:
+            self._cache_names()
+        if raw in self._enemy_names:
+            return self._enemy_names[raw], True
+        best_key = ""
+        for key in self._enemy_names:
+            if len(key) >= 2 and key in raw and len(key) > len(best_key):
+                best_key = key
+        if best_key:
+            return self._enemy_names[best_key], True
+        return "", False
+
+    def _parse_enemy_natural(self, raw: str) -> Optional[Dict[str, Any]]:
+        """识别敌人查询：与干员卡同等严格，额外支持「机制」触发词（如「爱国者的机制是什么」）。"""
+        enemy_name, enemy_known = self._extract_enemy_name(raw)
+        if not enemy_known:
+            return None
+        has_mech = any(w in raw for w in _INTENT_ENEMY_MECHANIC_WORDS)
+        has_data = _has_data_intent(raw)
+        if not (has_mech or has_data):
+            return None
+        # 同名干员/敌人消歧（例如 泥岩 / W）：
+        # 明确问「机制」或带「敌人/boss/领袖」词时优先敌人卡；否则交给干员卡。
+        op_name, op_known = self._extract_operator_name(raw)
+        if op_known and (op_name in enemy_name or enemy_name.strip("“”\"'") in op_name):
+            if not (has_mech or any(w in raw for w in _INTENT_ENEMY_HINTS)):
+                return None
+        return {"name": enemy_name, "quiet": True}
+
     def _parse_natural(self, text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         """把自然语言拆成 (kind, params)；拆不出来就返回 None（保持安静）。
 
-        干员查询必须同时满足「找到干员名」+「明确的数据查询意图」，
-        光提到干员名（例如「塔露拉」「我抽到塔露拉了」）一律不触发。
+        严格原则（宁可少发，不要多发）：
+        - 干员大卡：必须同时命中已知干员名 + 明确数值/面板/卡片词；
+        - 技能卡 / 模组卡：明确指向某技能或某模组时触发；
+        - 敌人卡：必须同时命中已知敌人名 + 明确数值/面板/卡片词或「机制」触发词；
+        - 光提干员名/敌人名或泛泛闲聊（「爱国者好帅」「逻各斯怎么样」）一律静默。
         """
         raw = str(text or "").strip()
         if len(raw) < 2:
             return None
-        # 先判刷取意图：没有「刷/掉/去哪」之类字眼就不碰材料名，
-        # 更不做昂贵的模糊匹配（_fuzzy_item_name 是数百材料名 × 滑动窗口）。
+        # 1) 刷材料意图
         if self._has_drop_intent(raw):
             item = self._find_item_name(raw)
             if not item:
@@ -1969,11 +2233,21 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if any(k in raw for k in ("掉率", "在哪刷", "哪里刷", "哪关", "刷什么")):
             item = self._extract_item_name(raw)
             return ("drop", {"item": item}) if item else None
+        # 2) 敌人卡片（含「机制」专用触发词；同名实体未提机制/敌人词时让位给干员卡）
+        enemy_params = self._parse_enemy_natural(raw)
+        if enemy_params is not None:
+            return "enemy", enemy_params
+        # 3) 细分卡片优先：模组卡 / 技能卡
+        mod_params = self._parse_module_natural(raw)
+        if mod_params is not None:
+            return "module", mod_params
+        skill_params = self._parse_skill_natural(raw)
+        if skill_params is not None:
+            return "skill", skill_params
+        # 4) 干员大卡片：严格校验强数值/卡片意图
         if not _has_data_intent(raw):
             return None
         name, known = self._extract_operator_name(raw)
-        # 自然语言必须确认是真干员名；_known=False 只是去噪残余（如「这个技能怎么样」），
-        # 拿它去查会白跑一次网络请求，直接放弃交给大模型。
         if name and known:
             return "operator", {"name": name, "quiet": True}
         return None
@@ -2166,65 +2440,74 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     # ------------------------------------------------------ WebUI 控制台页面
     @API(
         "arknights_calendar",
-        description="版本日历数据：进行中/即将开启/刚结束的活动与卡池",
+        description="版本日历数据：进行中/即将开启/刚结束的活动、常驻更新、内容节点与卡池",
         version="1",
     )
-    async def api_calendar(self, **kwargs: Any) -> Dict[str, Any]:
-        """给插件 WebUI 页面（webui.json）用的只读数据接口。"""
+    async def api_calendar(self, refresh: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        """给插件 WebUI 页面（webui/calendar.html）用的数据接口。"""
         empty: Dict[str, Any] = {
             "updated": "",
             "activities": {"current": [], "upcoming": [], "ended": []},
             "banners": {"current": [], "upcoming": [], "ended": []},
+            "permanent": [],
             "highlights": [
                 {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
                 for _ in range(6)
             ],
-            "stats": {"current": 0, "upcoming": 0, "ended": 0, "banners": 0},
+            "stats": {"current": 0, "upcoming": 0, "ended": 0, "banners": 0, "permanent": 0},
             "phases": [],
         }
         try:
-            snap = await self._run(self.svc.calendar_snapshot, False)
+            snap = await self._run(self.svc.calendar_snapshot, bool(refresh))
         except Exception as exc:
             self.ctx.logger.warning("WebUI 日历数据获取失败：%s", exc)
             return empty
         if not isinstance(snap, dict):
             return empty
-        acts = snap.get("activities") or {}
-        bans = snap.get("banners") or {}
-
-        def with_progress(rows: Any) -> List[Dict[str, Any]]:
-            out: List[Dict[str, Any]] = []
-            for row in rows or []:
-                prog = row.get("progress")
-                if not isinstance(prog, (int, float)):
-                    prog = 0.0
-                out.append({**row, "progress": float(prog), "progress_text": f"{float(prog):.0f}%"})
-            return out
-
         try:
-            highlights = await self._run(self.svc.calendar_highlights, snap, 6)
+            enriched = await self._run(self.svc.calendar_webui_enrich, snap)
         except Exception as exc:
-            self.ctx.logger.warning("WebUI 活动缩略图生成失败：%s", exc)
-            highlights = []
+            self.ctx.logger.warning("WebUI 活动缩略图与头像生成失败：%s", exc)
+            enriched = {}
+
+        acts = enriched.get("activities") or snap.get("activities") or {}
+        bans = enriched.get("banners") or snap.get("banners") or {}
+        perm = enriched.get("permanent") if "permanent" in enriched else list(snap.get("permanent") or [])
+        cur_acts = list(acts.get("current") or [])
+        highlights = [
+            {
+                "name": str(item.get("name") or ""),
+                "full_name": str(item.get("full_name") or item.get("name") or ""),
+                "kind": str(item.get("kind") or ""),
+                "span": str(item.get("span") or ""),
+                "thumb": str(item.get("thumb") or ""),
+                "progress": float(item.get("progress") or 0.0),
+            }
+            for item in cur_acts[:6]
+        ]
+        while len(highlights) < 6:
+            highlights.append({"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0})
 
         return {
             "updated": str(snap.get("updated") or ""),
             "activities": {
-                "current": with_progress(acts.get("current")),
-                "upcoming": with_progress(acts.get("upcoming")),
-                "ended": with_progress(acts.get("ended")),
+                "current": cur_acts,
+                "upcoming": list(acts.get("upcoming") or []),
+                "ended": list(acts.get("ended") or []),
             },
             "banners": {
                 "current": list(bans.get("current") or []),
                 "upcoming": list(bans.get("upcoming") or []),
                 "ended": list(bans.get("ended") or []),
             },
+            "permanent": list(perm or []),
             "highlights": highlights,
             "stats": {
-                "current": len(acts.get("current") or []),
+                "current": len(cur_acts),
                 "upcoming": len(acts.get("upcoming") or []),
                 "ended": len(acts.get("ended") or []),
                 "banners": len(bans.get("current") or []),
+                "permanent": len(perm or []),
             },
             "phases": list(snap.get("phases") or []),
         }
