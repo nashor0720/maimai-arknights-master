@@ -33,6 +33,7 @@ ITEM_TEMPLATE = "道具_带框_{name}.png"
 ITEM_RAW_TEMPLATE = "道具_{name}.png"
 SKILL_TEMPLATE = "技能_{name}.png"
 PORTRAIT_TEMPLATE = "立绘_{name}_{elite}.png"
+BUST_E2_TEMPLATE = "半身像_{name}_2.png"
 BRANCH_TEMPLATE = "职业分支图标_{name}.png"
 MODULE_TEMPLATE = "模组_{name}.png"
 MODULE_FALLBACK_TEMPLATE = "模组图标_{name}.png"
@@ -158,14 +159,26 @@ class AssetStore(Assets):
     # ------------------------------------------------------------ 公共接口
     def portrait(self, char_id: str, name: str = "") -> Optional[Image.Image]:
         n = name or char_id
-        key = f"portrait:{n}"
+        key = f"portrait:hd:{n}"
         urls = []
         for elite in ("2", "1"):
+            urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 1280))
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 900))
         if char_id:
             urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
-        img = self._get(key, urls, 900)
+        img = self._get(key, urls, 1280)
         return _crop_alpha(img) if img is not None else None
+
+    def bust_e2(self, char_id: str, name: str = "") -> Optional[Image.Image]:
+        """精二官方半身像（``半身像_<名>_2.png``，180×360），用于定位大尺寸精二立绘中的角色主体坐标。"""
+        n = name or char_id
+        if not n:
+            return None
+        key = f"bust_e2:{n}"
+        urls = [media_path(BUST_E2_TEMPLATE.format(name=n))]
+        if char_id:
+            urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
+        return self._get(key, urls, None)
 
     def avatar(self, name: str) -> Optional[Image.Image]:
         """公招结果用的方头像（``头像_<名>.png``）。"""
@@ -244,6 +257,8 @@ class AssetStore(Assets):
     def prefetch_operator(self, op) -> None:
         """并发预取渲染一张干员卡要用到的全部图片。"""
         jobs: list[Tuple] = [("portrait", (op.char_id, op.name))]
+        if "e2" in (getattr(op, "elite", None) or {}):
+            jobs.append(("bust_e2", (op.char_id, op.name)))
         for sk in op.skills:
             jobs.append(("icon", ("skill", sk.name)))
         for bs in op.base_skills:
@@ -271,7 +286,7 @@ class AssetStore(Assets):
             if key in seen:
                 continue
             seen.add(key)
-            fn = self.portrait if meth == "portrait" else self.icon
+            fn = getattr(self, meth, self.icon)
             futs.append(self._pool.submit(fn, *args))
         for f in futs:
             try:

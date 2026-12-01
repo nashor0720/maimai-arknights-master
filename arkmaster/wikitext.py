@@ -19,7 +19,7 @@ _DISPLAY_LAST = {
     "特殊机制", "技能释义", "干员技能", "链接", "popup-text", "划掉", "高亮",
 }
 # 这些模板整体丢弃（不产生可见文本）
-_DROP = {"材料消耗", "popup", "ads/normal", "ads/mobile", "pathnav2", "干员页面名", "板块"}
+_DROP = {"材料消耗", "popup", "ads/normal", "ads/mobile", "pathnav2", "干员页面名", "板块", "图标", "icon", "fa", "fas", "far", "fab"}
 
 
 def strip_comments(text: str) -> str:
@@ -187,9 +187,11 @@ def _render_template(name: str, body: str) -> str:
     if name in ("br", "换行"):
         return "\n"
     _n, params, positional = parse_template(body)
+    if name.lower() == "mdi":
+        return "◆" if positional and "diamond" in positional[0].lower() else ""
     if name == "异常效果" and len(positional) >= 2:
         return "".join(_render_wikitext(p) for p in positional[:2])
-    if name in ("修正lite", "变动数值", "变动数值lite") and positional:
+    if name == "修正lite" and positional:
         return _render_wikitext(positional[0])
     if positional:
         return _render_wikitext(positional[-1])
@@ -221,6 +223,7 @@ def strip_markup(text: str) -> str:
     s = clean_links(s)
     s = s.replace("'''", "").replace("''", "")
     s = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", s)
+    s = re.sub(r"([，。！？；：、])[ \t]+", r"\1", s)
     s = re.sub(r"[ \t]+\n", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()

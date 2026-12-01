@@ -18,6 +18,7 @@ import asyncio
 import base64
 import difflib
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -36,13 +37,28 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:  # 保证 arkmaster 包可导入
     sys.path.insert(0, str(_HERE))
 
+# 热重载兼容：宿主重载 plugin.py 时同步按依赖序刷新已驻留内存的 arkmaster 子模块，确保渲染/数据改动即时生效
+if "arkmaster.service" in sys.modules:
+    for _submod in (
+        "net", "theme", "textutil", "wikitext", "data", "model",
+        "prts", "assets", "drops", "yituliu", "recruit", "recruit_scan",
+        "calendar", "render", "enemy_render", "drop_render", "recruit_render",
+        "calendar_render", "service",
+    ):
+        _mod_key = f"arkmaster.{_submod}"
+        if _mod_key in sys.modules:
+            try:
+                importlib.reload(sys.modules[_mod_key])
+            except Exception:
+                pass
+
 from arkmaster.net import atomic_write_text as _atomic_write_text  # noqa: E402
 from arkmaster.prts import ENEMY_NICKNAMES  # noqa: E402
 from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.4"
+CONFIG_VERSION = "2.6.5"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -140,6 +156,51 @@ def _contains_name(raw: str, name: str) -> bool:
     if name.lower() not in raw.lower():
         return False
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", raw, re.IGNORECASE) is not None
+
+
+# 单字干员在自然语言中的合法前文与后文边界，避免「期望数值」「剩余属性」「指令面板」「今年面板」等日常词误触
+_OP_1CHAR_PRE_RE = (
+    r"(?:^|[\s，,。！？!?：:；;、\"'“”‘’「」『』【】()（）]"
+    r"|(?:看看|看下|看一下|查一下|查下|查查|查询|查|看|问下|问一下|请问|想看|想知道|了解|方舟|明日方舟|干员))"
+)
+_OP_1CHAR_POST_RE = (
+    r"(?=(?:$|[\s，,。！？!?：:；;、\"'“”‘’「」『』【】()（）]"
+    r"|的(?!话)"
+    r"|[123一二三]\s*(?:技能|模)"
+    r"|[sS][123](?![A-Za-z0-9])"
+    r"|(?:特限|alpha|delta|Δ|δ|α|[xXyYdDaA])\s*模"
+    r"|技能|模组|特限|精[一二012]|满级|专[一二三123]"
+    r"|数值|面板|属性|白值|数据|干员卡|卡片|资料|天赋|潜能|阻挡|法抗|攻击|生命|防御|费用|再部署|基建|后勤))"
+)
+# 单字官方材料（糖、碳）在日常语境中的常见复合词排除表（方舟自身二字以上材料如「糖组」「代糖」「碳素」会优先最长匹配）
+_NON_ARK_1CHAR_ITEM_WORDS = (
+    "糖果", "糖尿", "血糖", "红糖", "白糖", "冰糖", "黑糖", "焦糖", "蔗糖", "果糖", "乳糖",
+    "喜糖", "奶糖", "软糖", "硬糖", "半糖", "少糖", "无糖", "微糖", "全糖", "糖水", "糖醋",
+    "糖葫", "棒棒糖", "棉花糖", "口香糖", "麦芽糖", "发糖", "磕糖", "嗑糖", "撒糖",
+    "碳酸", "碳水", "低碳", "氧化碳", "碳纤维", "碳排", "碳烤", "碳中", "木碳", "煤炭",
+)
+
+
+def _match_1char_operator(raw: str, candidates: set) -> str:
+    """在自然语言中安全匹配单字干员代号（如 芬、黍、令、年、夕、山、W）。"""
+    if not raw or not candidates:
+        return ""
+    if raw in candidates:
+        return "W" if raw == "w" and "W" in candidates else raw
+    for ch in candidates:
+        if ch.isascii() and ch.islower() and ch.upper() in candidates:
+            continue
+        if ch.isascii():
+            pat = rf"{_OP_1CHAR_PRE_RE}(?<![A-Za-z0-9]){re.escape(ch)}(?![A-Za-z0-9]){_OP_1CHAR_POST_RE}"
+            if re.search(pat, raw, re.IGNORECASE):
+                return ch
+        else:
+            if ch not in raw:
+                continue
+            pat = rf"{_OP_1CHAR_PRE_RE}{re.escape(ch)}{_OP_1CHAR_POST_RE}"
+            if re.search(pat, raw):
+                return ch
+    return ""
 
 
 # 钩子返回值：abort 会终止该条消息的后续链路（不会再进 MaiSaka / 大模型），
@@ -726,13 +787,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _known_sessions: Dict[str, str]
     _announced: Dict[str, float]
     _op_names: set
+    _op_names_1char: set
     _enemy_names: Dict[str, str]
     _item_names: set
+    _item_names_1char: set
     _skill_names: Dict[str, str]
     _module_names: Dict[str, str]
     _names_lock: threading.Lock
     _names_tried_at: float
     _served: Dict[str, float]
+    _suppress_reply_until: Dict[str, float]
     _keyword_last_at: Dict[str, float]
     _keyword_last_msg: Dict[str, str]
     _self_ids: set
@@ -740,8 +804,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
         super().__init__(*args, **kwargs)
         self._op_names = set()
+        self._op_names_1char = set()
         self._enemy_names = {}
         self._item_names = set()
+        self._item_names_1char = set()
         self._skill_names = {}
         self._module_names = {}
         self._names_lock = threading.Lock()
@@ -749,6 +815,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._last_platform = ""
         self._last_chat_id = ""
         self._served = {}
+        self._suppress_reply_until = {}
         self._known_sessions = {}
         self._announced = {}
         self._keyword_last_at = {}
@@ -879,10 +946,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 await asyncio.wait_for(self._run(self.svc.prts.all_enemies), timeout=90)
             except Exception as exc:
                 self.ctx.logger.warning("PRTS 敌人索引预热失败：%s", exc)
-            self._cache_names()
+            await self._run(self._cache_names)
             self.ctx.logger.info(
                 "PRTS 索引预热完成（干员 %d 个名字，敌人 %d 个名字）",
-                len(self._op_names),
+                len(self._op_names) + len({c for c in self._op_names_1char if not (c.isascii() and c.islower())}),
                 len(self._enemy_names),
             )
         except Exception as exc:
@@ -1151,6 +1218,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "一到两句，别用列表和序号，别把每个数字都念一遍；"
                 "不要编造卡池或活动内容，也不要承诺官方未公布的事。"
             )
+        elif rows and all(r.get("missed") for r in rows):
+            instruction = (
+                "你是这个群里的老玩家，刚才不在线现在补发提醒，用你自己平时的说话语气口语化地提一嘴："
+                "一到两句，别用列表和序号，只说这些活动或卡池刚刚到期结束了；"
+                "不要编造卡池或活动内容，也不要承诺官方未公布的事。"
+            )
         else:
             instruction = (
                 "你是这个群里的老玩家，用你自己平时的说话语气口语化地提醒大家这件事："
@@ -1285,12 +1358,31 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 continue
             sent_any = False
             try:
+                img_ok = False
                 if image:
-                    sent_any = bool(await self._send_image(image, stream)) or sent_any
+                    img_ok = await self._send_image(image, stream)
+                    if not img_ok:
+                        # 关键保护：MaiBot 刚启动时 QQ/OneBot 适配器或聊天流可能尚未就绪，
+                        # ctx.send.image 会返回 False 而不抛异常；此时绝不能写入 broadcast_state.json，
+                        # 否则该活动会被误标为“已播报”而永久跳过后续补发。
+                        self.ctx.logger.warning(
+                            "活动提醒图片发送未成功（目标群 %s / stream=%s 尚未就绪或适配器未连接），将在后续轮询自动重试",
+                            gid,
+                            stream,
+                        )
+                        continue
+                txt_ok = False
                 text = await self._persona_reminder(stream, pending, pending_start)
                 if text:
-                    await self.ctx.send.text(text, stream)
-                    sent_any = True
+                    res = await self.ctx.send.text(text, stream)
+                    txt_ok = self._send_ok(res)
+                    if not txt_ok:
+                        self.ctx.logger.warning(
+                            "活动提醒文字发送未成功（目标群 %s / stream=%s）",
+                            gid,
+                            stream,
+                        )
+                sent_any = img_ok or txt_ok
             except Exception as exc:
                 self.ctx.logger.warning(
                     "活动提醒播报失败（%s）：%s —— 若目标群没发过指令，先在那个群发一次「/ark 状态」让插件记住会话号",
@@ -1340,11 +1432,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             start_rows = self._pending_start_reminders()
         except Exception:
             start_rows = []
+        target_streams = [self._group_stream(gid, cfg.broadcast.platform) for gid in targets]
+
+        def _still_pending(item: Dict[str, Any]) -> bool:
+            if not target_streams:
+                return True
+            return any(f"{item['key']}@{st}" not in self._announced for st in target_streams)
+
         pending_lines: List[str] = []
         if start_rows:
-            pending_lines.append("待播报（已开启）：\n" + self._reminder_lines(start_rows, "start"))
+            unp_s = [r for r in start_rows if _still_pending(r)]
+            done_s = [r for r in start_rows if not _still_pending(r)]
+            if unp_s:
+                pending_lines.append("待播报（已开启）：\n" + self._reminder_lines(unp_s, "start"))
+            if done_s:
+                pending_lines.append("本轮已推送（已开启）：\n" + self._reminder_lines(done_s, "start"))
         if rows:
-            pending_lines.append("待播报（即将结束）：\n" + self._reminder_lines(rows))
+            unp_e = [r for r in rows if _still_pending(r)]
+            done_e = [r for r in rows if not _still_pending(r)]
+            if unp_e:
+                pending_lines.append("待播报（即将结束）：\n" + self._reminder_lines(unp_e))
+            if done_e:
+                pending_lines.append("本轮已推送（即将结束）：\n" + self._reminder_lines(done_e))
         if pending_lines:
             lines.extend(pending_lines)
         else:
@@ -1361,6 +1470,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     async def _broadcast_loop(self) -> None:
         """每分钟检查一次：活动结束前一天的 at_hour 之后，向播报白名单群推提醒。"""
+        # 启动缓冲：等宿主消息服务与 OneBot/适配器完成握手注册后再做首轮主动推送
+        await asyncio.sleep(15.0)
         while True:
             try:
                 cfg = cast(ArknightsConfig, self.config)
@@ -1387,91 +1498,109 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _cache_names(self) -> None:
         """把干员名、敌人名与材料名缓存成内存索引，供自然语言识别使用（避免每条消息都查网络）。"""
         with self._names_lock:
-            self._names_tried_at = time.time()
             try:
-                chars = self.svc.prts.all_chars()
-            except Exception:
-                chars = []
-            names = set()
-            for row in chars or []:
-                # 自然语言只收录国服官方代号 cn（含 12F / Mon3tr / THRM-EX 等本身就是英文的代号），
-                # 避免把外服英文名（如 Doc / Ash / Spot / Lin / May）混入中文聊天造成误触；
-                # 前缀指令（/ark Ash）仍可通过 prts.find_char 正常查到外文名。
-                value = str((row or {}).get("cn") or "").strip()
-                if len(value) >= 2:
-                    names.add(value)
-                    if value.isascii():
-                        names.add(value.lower())
-            if names:
-                self._op_names = names
+                try:
+                    chars = self.svc.prts.all_chars()
+                except Exception:
+                    chars = []
+                names = set()
+                names_1char = set()
+                for row in chars or []:
+                    # 自然语言只收录国服官方代号 cn（含 12F / Mon3tr / THRM-EX 等本身就是英文的代号），
+                    # 避免把外服英文名（如 Doc / Ash / Spot / Lin / May）混入中文聊天造成误触；
+                    # 前缀指令（/ark Ash）仍可通过 prts.find_char 正常查到外文名。
+                    value = str((row or {}).get("cn") or "").strip()
+                    if len(value) >= 2:
+                        names.add(value)
+                        if value.isascii():
+                            names.add(value.lower())
+                    elif len(value) == 1:
+                        names_1char.add(value)
+                        if value.isascii():
+                            names_1char.add(value.lower())
+                if names:
+                    self._op_names = names
+                if names_1char:
+                    self._op_names_1char = names_1char
 
-            try:
-                enemies = self.svc.prts.all_enemies()
-            except Exception:
-                enemies = []
-            enemy_map: Dict[str, str] = {}
-            enemy_list = list(enemies or [])
-            enemy_set = set(enemy_list)
-            # 先处理常规本体名称，再处理 S / 第二形态 等变体，保证简称优先指向本体（如「蒸汽骑士」→「“最后的蒸汽骑士”」而非「蒸汽骑士S」）
-            ordered_enemies = sorted(enemy_list, key=lambda x: (1 if _ENEMY_VARIANT_RE.search(str(x)) else 0))
-            for title in ordered_enemies:
-                t = str(title or "").strip()
-                if not t:
-                    continue
-                if len(t) >= 2:
-                    enemy_map[t] = t
-                cleaned = t.strip("“”\"'")
-                if len(cleaned) >= 2:
-                    enemy_map.setdefault(cleaned, t)
-                # 兼容 PRTS 同名首领后缀（如「泥岩(敌方)」「塔露拉(敌方)」「弑君者(敌方)」）
-                base = _ENEMY_SUFFIX_RE.sub("", cleaned).strip()
-                if base and base != cleaned and (len(base) >= 2 or base.upper() == "W"):
-                    enemy_map.setdefault(base, t)
-                # 去定语前缀简称（如「“最后的蒸汽骑士”」→「蒸汽骑士」，「“不死的黑蛇”」→「黑蛇」）
-                stripped_adj = _ENEMY_ADJ_PREFIX_RE.sub("", base).strip()
-                if len(stripped_adj) >= 2 and stripped_adj != base and stripped_adj not in _GENERIC_ENEMY_SEGMENTS:
-                    enemy_map.setdefault(stripped_adj, t)
-                # 逗号/中点/引号分段简称（如「奎隆，摩诃萨埵权化」→「奎隆」「摩诃萨埵权化」，「“殉道者”，安多恩」→「安多恩」）
-                for seg in re.split(r"[，,·・“”\"'()（）]+", base):
-                    seg = seg.strip()
-                    if len(seg) >= 2 and seg not in _GENERIC_ENEMY_SEGMENTS:
-                        enemy_map.setdefault(seg, t)
-            # 注入社区常用外号/简称（仅当目标存在于 PRTS 敌人库时生效）
-            for alias, target in ENEMY_NICKNAMES.items():
-                if target in enemy_set:
-                    enemy_map[alias] = target
-            if enemy_map:
-                self._enemy_names = enemy_map
+                try:
+                    enemies = self.svc.prts.all_enemies()
+                except Exception:
+                    enemies = []
+                enemy_map: Dict[str, str] = {}
+                enemy_list = list(enemies or [])
+                enemy_set = set(enemy_list)
+                # 先处理常规本体名称，再处理 S / 第二形态 等变体，保证简称优先指向本体（如「蒸汽骑士」→「“最后的蒸汽骑士”」而非「蒸汽骑士S」）
+                ordered_enemies = sorted(enemy_list, key=lambda x: (1 if _ENEMY_VARIANT_RE.search(str(x)) else 0))
+                for title in ordered_enemies:
+                    t = str(title or "").strip()
+                    if not t:
+                        continue
+                    if len(t) >= 2:
+                        enemy_map[t] = t
+                    cleaned = t.strip("“”\"'")
+                    if len(cleaned) >= 2:
+                        enemy_map.setdefault(cleaned, t)
+                    # 兼容 PRTS 同名首领后缀（如「泥岩(敌方)」「塔露拉(敌方)」「弑君者(敌方)」）
+                    base = _ENEMY_SUFFIX_RE.sub("", cleaned).strip()
+                    if base and base != cleaned and (len(base) >= 2 or base.upper() == "W"):
+                        enemy_map.setdefault(base, t)
+                    # 去定语前缀简称（如「“最后的蒸汽骑士”」→「蒸汽骑士」，「“不死的黑蛇”」→「黑蛇」）
+                    stripped_adj = _ENEMY_ADJ_PREFIX_RE.sub("", base).strip()
+                    if len(stripped_adj) >= 2 and stripped_adj != base and stripped_adj not in _GENERIC_ENEMY_SEGMENTS:
+                        enemy_map.setdefault(stripped_adj, t)
+                    # 逗号/中点/引号分段简称（如「奎隆，摩诃萨埵权化」→「奎隆」「摩诃萨埵权化」，「“殉道者”，安多恩」→「安多恩」）
+                    for seg in re.split(r"[，,·・“”\"'()（）]+", base):
+                        seg = seg.strip()
+                        if len(seg) >= 2 and seg not in _GENERIC_ENEMY_SEGMENTS:
+                            enemy_map.setdefault(seg, t)
+                # 注入社区常用外号/简称（仅当目标存在于 PRTS 敌人库时生效）
+                for alias, target in ENEMY_NICKNAMES.items():
+                    if target in enemy_set:
+                        enemy_map[alias] = target
+                if enemy_map:
+                    self._enemy_names = enemy_map
 
-            try:
-                items = self.svc.penguin.item_map()
-            except Exception:
-                items = None
-            if items:
-                item_names = set()
-                for entry in (items or {}).values():
-                    name = str((entry or {}).get("name") or "").strip()
-                    if len(name) >= 2:
-                        item_names.add(name)
-                    for alias in ((entry or {}).get("alias") or {}).get("zh") or []:
-                        alias_text = str(alias or "").strip()
-                        if len(alias_text) >= 2:
-                            item_names.add(alias_text)
-                if item_names:
-                    self._item_names = item_names
+                try:
+                    items = self.svc.penguin.item_map()
+                except Exception:
+                    items = None
+                if items:
+                    item_names = set()
+                    item_names_1char = set()
+                    for entry in (items or {}).values():
+                        name = str((entry or {}).get("name") or "").strip()
+                        if len(name) >= 2:
+                            item_names.add(name)
+                        elif len(name) == 1:
+                            item_names_1char.add(name)
+                        for alias in ((entry or {}).get("alias") or {}).get("zh") or []:
+                            alias_text = str(alias or "").strip()
+                            if len(alias_text) >= 2:
+                                item_names.add(alias_text)
+                    if item_names:
+                        self._item_names = item_names
+                    if item_names_1char:
+                        self._item_names_1char = item_names_1char
 
-            try:
-                sk_map, mod_map = self.svc.cached_skill_module_index()
-                self._skill_names.update(sk_map)
-                self._module_names.update(mod_map)
-            except Exception:
-                pass
+                try:
+                    sk_map, mod_map = self.svc.cached_skill_module_index()
+                    self._skill_names.update(sk_map)
+                    self._module_names.update(mod_map)
+                except Exception:
+                    pass
+            finally:
+                self._names_tried_at = time.time()
+
+    def _wait_names_lock(self) -> None:
+        with self._names_lock:
+            return
 
     def _maybe_cache_names_sync(self) -> None:
         """仅在非异步事件循环环境（如离线单元测试直接调用解析函数）下同步补建名表。"""
         if self._op_names and self._enemy_names:
             return
-        if time.time() - self._names_tried_at < 60.0:
+        if time.time() - self._names_tried_at < 60.0 and not self._names_lock.locked():
             return
         try:
             asyncio.get_running_loop()
@@ -1483,6 +1612,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         """异步预备名表索引（冷启动或断网冷却过后丢入线程池加载，绝不阻塞事件循环）。"""
         if self._op_names and self._enemy_names and self._item_names:
             return
+        if self._names_lock.locked():
+            await self._run(self._wait_names_lock)
+            if self._op_names and self._enemy_names and self._item_names:
+                return
         if time.time() - self._names_tried_at < 60.0:
             return
         try:
@@ -1662,6 +1795,18 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         )
         return str(stream)
 
+    @staticmethod
+    def _send_ok(res: Any) -> bool:
+        """校验宿主 ctx.send.* 返回值：真 SDK 发送失败时不抛异常而返回 False（或 sent=False）。"""
+        if res is False:
+            return False
+        if isinstance(res, dict):
+            if "sent" in res:
+                return bool(res["sent"])
+            if "success" in res:
+                return bool(res["success"])
+        return True
+
     async def _send_image(self, data: bytes, stream_id: str) -> bool:
         if not data or not stream_id:
             return False
@@ -1669,7 +1814,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
             if delay > 0:
                 await asyncio.sleep(delay)
-            await self.ctx.send.image(base64.b64encode(data).decode("ascii"), stream_id)
+            res = await self.ctx.send.image(base64.b64encode(data).decode("ascii"), stream_id)
+            if not self._send_ok(res):
+                self.ctx.logger.warning("发送卡片图片未成功（会话或适配器未就绪）：stream=%s", stream_id)
+                return False
             return True
         except Exception as exc:
             self.ctx.logger.warning("发送干员卡片失败：%s", exc)
@@ -1857,7 +2005,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             req_ctx = params.get("_ctx") or {}
             prefixes = cast(ArknightsConfig, self.config).basic.command_prefixes
             chat_id = req_ctx.get("chat_id") if "chat_id" in req_ctx else self._last_chat_id
-            return self._help_text(prefixes[0] if prefixes else "/ark", chat_id=chat_id), None
+            is_grp = bool(req_ctx.get("is_group") if "is_group" in req_ctx else self._last_is_group)
+            return self._help_text(prefixes[0] if prefixes else "/ark", chat_id=chat_id, is_group=is_grp), None
         if kind == "debug":
             req_ctx = params.get("_ctx") or {}
             stream_id = str(req_ctx.get("stream_id") if "stream_id" in req_ctx else self._last_stream_id)
@@ -1870,23 +2019,63 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             block = self._access_block(
                 stream_id, user_id, is_group=is_group, chat_id=chat_id
             )
+            mode_label = {
+                "off": "自由模式（不限名单）",
+                "whitelist": "白名单模式",
+                "blacklist": "黑名单模式",
+            }.get(cfg.access.mode, str(cfg.access.mode))
+            is_adm = self._is_admin(user_id)
+            pass_txt = (
+                f"已拦截（{block}）"
+                if block
+                else ("已放行 · 管理员豁免" if (cfg.access.admin_bypass and is_adm) else "已放行")
+            )
+            op_cnt = len(self._op_names) + len({c for c in self._op_names_1char if not (c.isascii() and c.islower())})
+            en_cnt = len(self._enemy_names)
+            it_cnt = len(self._item_names) + len(self._item_names_1char)
+            idx_txt = (
+                f"干员 {op_cnt} · 敌人 {en_cnt} · 材料 {it_cnt}"
+                if (op_cnt or en_cnt)
+                else "后台预热中"
+            )
+            targets = self._broadcast_targets()
+            if not cfg.broadcast.enabled:
+                bcast_txt = "已关闭"
+            elif not targets:
+                bcast_txt = "已开启（尚未配置目标群）"
+            elif is_group:
+                sub_state = "本群已订阅" if (chat_id and chat_id in targets) else "本群未订阅"
+                bcast_txt = f"已开启（结束前一日 {int(cfg.broadcast.at_hour)}:00 提醒 · {sub_state}）"
+            else:
+                bcast_txt = f"已开启（共订阅 {len(targets)} 个群 · 结束前一日 {int(cfg.broadcast.at_hour)}:00 提醒）"
+
+            plat_tag = f"（{platform.upper()}）" if platform else ""
+            scene_line = (
+                f"  会话场景：群聊{plat_tag} ｜ 群号：{chat_id or '未解析'}"
+                if is_group
+                else f"  会话场景：私聊{plat_tag}"
+            )
+            delay_s = float(cfg.delay.send_delay_seconds)
             lines = [
-                "【插件状态】",
-                f"会话号：{stream_id or '（未知）'}",
-                f"会话类型：{'群聊' if is_group else '私聊'}"
-                + (f"（{platform}）" if platform else ""),
-                f"会话 ID：{chat_id or '（未解析出）'}",
-                f"你的 QQ：{user_id or '（未知）'}",
-                f"名单模式：{cfg.access.mode}",
-                f"当前是否放行：{'禁止（' + block + '）' if block else '放行'}"
-                + ("（管理员豁免）" if cfg.access.admin_bypass and self._is_admin(user_id) else ""),
-                "自动更新："
-                + (
-                    f"每 {int(cfg.sync.interval_hours)} 小时一次"
+                f"【憧憬成为明日方舟糕手 · 运行状态】v{CONFIG_VERSION}",
+                "",
+                "▸ 当前会话",
+                scene_line,
+                f"  触发账号：{user_id or '未知'}" + ("（管理员）" if is_adm else ""),
+                f"  会话号：{stream_id or '未知'}",
+                "",
+                "▸ 访问与触发策略",
+                f"  名单模式：{mode_label}（{pass_txt}）",
+                f"  功能开关：自然语言 [{'开' if cfg.basic.group_auto_reply else '关'}] ｜ 公招识图 [{'开' if cfg.basic.scan_recruit_image else '关'}] ｜ 延迟 {delay_s:.1f}s",
+                "",
+                "▸ 数据与播报服务",
+                f"  本地索引：{idx_txt}",
+                (
+                    f"  自动同步：每 {int(cfg.sync.interval_hours)} 小时一次（上次同步：{self._fmt_ago(self._read_last_sync())}）"
                     if cfg.sync.enabled
-                    else "已关闭"
-                )
-                + f"，上次更新 {self._fmt_ago(self._read_last_sync())}",
+                    else f"  自动同步：已关闭（上次同步：{self._fmt_ago(self._read_last_sync())}）"
+                ),
+                f"  活动播报：{bcast_txt}",
             ]
             return "\n".join(lines), None
         return "还不支持这种查询。", None
@@ -1901,12 +2090,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if text and stream_id:
             await self._send_text_delayed(text, stream_id)
 
-    async def _send_text_delayed(self, text: str, stream_id: str) -> None:
+    async def _send_text_delayed(self, text: str, stream_id: str) -> bool:
         """按配置延迟后发送文本，避免秒回。"""
         delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
         if delay > 0:
             await asyncio.sleep(delay)
-        await self.ctx.send.text(text, stream_id)
+        res = await self.ctx.send.text(text, stream_id)
+        return self._send_ok(res)
 
     # ------------------------------------------------------------ 关键词固定回复
     @staticmethod
@@ -1972,7 +2162,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not stream_id:
             return False
         try:
-            await self._send_text_delayed(str(cfg.reply_text).strip(), stream_id)
+            if not await self._send_text_delayed(str(cfg.reply_text).strip(), stream_id):
+                return False
         except Exception as exc:  # 发送失败则放行，避免吞消息
             self.ctx.logger.warning("关键词固定回复发送失败，放行：%s", exc)
             return False
@@ -2053,6 +2244,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 return _ABORT
 
         if not text:
+            self._clear_followup_suppression(stream_id)
             return None
 
         await self._ensure_names()
@@ -2069,7 +2261,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     await self._send_text_delayed(blocked, stream_id)
                 return _ABORT
             if not body:
-                await self._send_text_delayed(self._help_text(prefix, chat_id=chat_id), stream_id)
+                await self._send_text_delayed(
+                    self._help_text(prefix, chat_id=chat_id, is_group=is_group), stream_id
+                )
                 return _ABORT
             kind, params = self._parse_command(body)
             params["_ctx"] = req_ctx
@@ -2081,9 +2275,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         #    消息不会再进大模型，所以不会有任何多余的点评。
         #    但只有「找到干员名 + 明确要数据」才动手；查不到就静默，把消息还给宿主。
         if not cfg.basic.group_auto_reply:
+            self._clear_followup_suppression(stream_id)
             return None
         parsed = self._parse_natural(text)
         if parsed is None:
+            self._clear_followup_suppression(stream_id)
             return None
         blocked = self._blocked_reply(
             stream_id, user_id, is_group=is_group, chat_id=chat_id
@@ -2097,7 +2293,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if cfg.basic.log_queries:
             self.ctx.logger.info("自然语言命中 kind=%s params=%s", kind, params)
         answered = await self._dispatch(kwargs, kind, params, stream_id)
-        return _ABORT if answered else None
+        if answered:
+            return _ABORT
+        self._clear_followup_suppression(stream_id)
+        return None
 
     # ------------------------------------------------------------ 公招识图
     @staticmethod
@@ -2176,24 +2375,41 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._mark_served("recruit_scan", {"n": len(hit)}, stream_id)
         return True
 
-    def _help_text(self, prefix: str, chat_id: Optional[str] = None) -> str:
+    def _help_text(
+        self,
+        prefix: str,
+        chat_id: Optional[str] = None,
+        *,
+        is_group: Optional[bool] = None,
+    ) -> str:
         cfg = cast(ArknightsConfig, self.config)
         targets = self._broadcast_targets()
         here = str((self._last_chat_id if chat_id is None else chat_id) or "").strip()
+        in_group = self._last_is_group if is_group is None else bool(is_group)
         lines = [
-            "【方舟糕手 · 指令】",
-            f"{prefix} 干员名　干员数值卡（属性/技能/模组/材料）",
-            f"{prefix} 技能 干员名 序号/技能名　单技能详卡",
-            f"{prefix} 模组 干员名 1模/Y模/Δ模　模组详卡",
-            f"{prefix} 敌人 敌人名　敌人属性与机制卡",
-            f"{prefix} 刷 材料　刷取推荐图（哪关最划算）",
-            f"{prefix} 日历　版本日历（活动与卡池，发图）",
-            f"{prefix} 播报　提醒状态；加「测试」立即试发",
-            f"{prefix} 状态　名单判定；{prefix} 帮助　这张表",
-            "发公招截图自动出组合图；明确问面板/技能/模组/敌人机制/刷材料也能直接识别。",
+            "【憧憬成为明日方舟糕手 · 指令指南】",
+            "",
+            "▸ 档案与机制查询",
+            f"  {prefix} <干员名>          干员完整档案卡（例：{prefix} 逻各斯）",
+            f"  {prefix} 技能 <干员> [序号]  技能专精详卡（例：{prefix} 技能 黍 3）",
+            f"  {prefix} 模组 <干员> [类型]  模组强化详卡（例：{prefix} 模组 空弦 y）",
+            f"  {prefix} 敌人 <名称/简称>   敌方属性与机制卡（例：{prefix} 敌人 奎隆）",
+            "",
+            "▸ 刷图规划与版本日程",
+            f"  {prefix} 刷 <材料名>       企鹅物流×一图流效率推荐（例：{prefix} 刷 固源岩）",
+            f"  {prefix} 日历 [刷新]       当期活动与寻访卡池时间轴",
+            f"  {prefix} 播报 [测试]       查看活动提醒规则，加「测试」立即试发",
+            "",
+            "▸ 免前缀直发触发",
+            "  · 直接发送「公开招募」游戏截图，自动识别标签并计算高星保底组合",
+            "  · 聊天直问「逻各斯面板」「令y模」「奎隆机制」「去哪里刷糖」自动出卡",
+            "",
+            "▸ 运行与管理",
+            f"  {prefix} 状态  查看会话权限与服务自检 ｜ {prefix} 帮助  展开本指南",
         ]
-        if cfg.broadcast.enabled and targets:
-            lines.append("本群" + ("在" if here and here in targets else "不在") + "播报白名单")
+        if in_group and cfg.broadcast.enabled and targets:
+            sub = "已加入" if (here and here in targets) else "未加入"
+            lines.append(f"（当前群聊：{sub}活动提醒播报）")
         return "\n".join(lines)
 
 
@@ -2242,6 +2458,52 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if len(self._served) > 64:
             cutoff = time.time() - _DEDUPE_TTL * 4
             self._served = {k: v for k, v in self._served.items() if v >= cutoff}
+
+    def _suppress_followup_reply(self, stream_id: str, ttl: float = 20.0) -> None:
+        """标记该会话本轮已由插件直接发出结果，拦截 MaiSaka 紧随其后的多余文字回复。"""
+        if not stream_id:
+            return
+        now = time.time()
+        self._suppress_reply_until[stream_id] = now + ttl
+        if len(self._suppress_reply_until) > 128:
+            self._suppress_reply_until = {
+                k: v for k, v in self._suppress_reply_until.items() if v > now
+            }
+
+    def _clear_followup_suppression(self, stream_id: str) -> None:
+        """新一条非插件拦截的普通消息进入时解除抑制，保证后续正常对话不受影响。"""
+        if stream_id:
+            self._suppress_reply_until.pop(stream_id, None)
+
+    @HookHandler(
+        "maisaka.replyer.before_request",
+        name="arknights_suppress_followup_reply",
+        description="当插件已直接向会话发出查询结果卡片时，取消同轮多余的大模型文字回复",
+        mode=HookMode.BLOCKING,
+    )
+    async def suppress_followup_reply(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.plugin.enabled:
+            return None
+        # 放行插件自身通过 maisaka.reply.generate 发起的活动播报人设文案生成
+        if str(kwargs.get("request_type") or "").strip() == "plugin.replyer":
+            return None
+        session_id = str(kwargs.get("session_id") or "").strip()
+        if not session_id:
+            return None
+        until = self._suppress_reply_until.get(session_id, 0.0)
+        if until <= 0.0:
+            return None
+        if time.time() >= until:
+            self._suppress_reply_until.pop(session_id, None)
+            return None
+        self.ctx.logger.info("已拦截插件发图后的多余文字回复（session=%s）", session_id)
+        return {
+            "action": "abort",
+            "custom_result": {
+                "reason": "明日方舟插件已直接向会话发送查询结果图片卡片，无需再次发送文字回复；请直接调用 wait 结束本轮，不要重试 reply。"
+            },
+        }
 
     def _already_served(self, kind: str, params: Dict[str, Any], stream_id: str) -> bool:
         """同一会话、同一次查询是否刚刚已经发过（用于避免重复发图）。"""
@@ -2346,6 +2608,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 best = alias
         if best:
             return best, True
+        hit_1 = _match_1char_operator(raw, self._op_names_1char)
+        if hit_1:
+            return hit_1, True
         cleaned = raw
         for word in sorted(_NAME_NOISE, key=len, reverse=True):
             cleaned = cleaned.replace(word, "")
@@ -2528,7 +2793,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         for name in self._item_names:
             if name in raw and len(name) > len(best):
                 best = name
-        return best
+        if best:
+            return best
+        if self._item_names_1char:
+            scrubbed = raw
+            for bad in _NON_ARK_1CHAR_ITEM_WORDS:
+                if bad in scrubbed:
+                    scrubbed = scrubbed.replace(bad, "")
+            for ch in self._item_names_1char:
+                if ch in scrubbed:
+                    return ch
+        return ""
 
     def _fuzzy_item_name(self, text: str) -> str:
         """材料名打错字时兜底：滑动窗口比对已知材料名。
@@ -2630,10 +2905,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         stream_id = self._resolve_stream(kwargs)
         # 同一条消息里的前缀指令已经发过卡片时，这里不再重复发图
         if stream_id and self._already_served("operator", {"name": name}, stream_id):
+            self._suppress_followup_reply(stream_id)
             self.ctx.logger.info("跳过重复发图：干员 %s 刚刚已由前缀指令发出", name)
             return {
                 "name": "arknights_operator_values",
-                "content": f"「{name}」的数据卡刚刚已经发在聊天里了，不要再发一次，也不要复述卡片内容。",
+                "content": f"「{name}」的数据卡刚刚已经发在聊天里了；本轮已完成，严禁调用 reply，请直接调用 wait 结束本轮。",
             }
         try:
             text, image = await self._answer("operator", {"name": name})
@@ -2643,21 +2919,24 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "name": "arknights_operator_values",
                 "content": f"查询「{name}」失败，请直接告诉用户稍后再试，不要猜测数据。",
             }
-        note = ""
         if image:
             if stream_id:
                 self._mark_served("operator", {"name": name}, stream_id)
-                # 等发送结果再决定话术：发失败时让大模型用下面的数值摘要兜底，
-                # 而不是谎称「已发出」又禁止它输出任何文字。
+                # 等发送结果再决定话术：发成功时立即拦截同轮文字回复；发失败时让大模型用数值摘要兜底
                 sent = await self._send_image(image, stream_id)
-                note = (
-                    "\n（数据卡已直接发出；不要再输出任何文字，不要复述、点评或补充说明）"
-                    if sent else "\n（图片发送失败，请用上面的数值摘要用文字回答，不要声称发了图片）"
-                )
+                if sent:
+                    self._suppress_followup_reply(stream_id)
+                    return {
+                        "name": "arknights_operator_values",
+                        "content": f"「{name}」的数据卡图片已直接发送到当前会话。本轮查询已完成，严禁再调用 reply 输出任何文字，请直接调用 wait 结束本轮。",
+                    }
+                note = "\n（图片发送失败，请用上面的数值摘要用文字回答，不要声称发了图片）"
             else:
                 note = "\n（暂时定位不到会话，未能发送图片，可用纯文本数值回答）"
         elif not cast(ArknightsConfig, self.config).render.send_image:
             note = "\n（图片发送已在配置中关闭）"
+        else:
+            note = ""
         return {"name": "arknights_operator_values", "content": text + note}
 
     @Tool(
@@ -2690,10 +2969,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         stream_id = self._resolve_stream(kwargs)
         # 与 tool_operator 对齐：去重检查放在渲染之前，避免并发调用重复发图
         if stream_id and self._already_served("drop", {"item": item}, stream_id):
+            self._suppress_followup_reply(stream_id)
             return {
                 "name": "arknights_material_drop",
-                "content": "「" + item + "」的刷取推荐图刚刚已经发在聊天里了，不要再发一次，"
-                "也不要复述图片内容。",
+                "content": f"「{item}」的刷取推荐图刚刚已经发在聊天里了；本轮已完成，严禁调用 reply，请直接调用 wait 结束本轮。",
             }
         try:
             text, image = await self._answer("drop", {"item": item, "limit": limit})
@@ -2704,10 +2983,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 self._mark_served("drop", {"item": item}, stream_id)
             sent = await self._send_image(image, stream_id) if stream_id else False
             if sent:
-                note = text or f"「{item}」的刷取推荐图已发送。"
+                self._suppress_followup_reply(stream_id)
                 return {
                     "name": "arknights_material_drop",
-                    "content": note + "（图片已直接发出；不要再输出任何文字，不要复述、点评或补充说明）",
+                    "content": f"「{item}」的刷取推荐图已直接发送到当前会话。本轮查询已完成，严禁再调用 reply 输出任何文字，请直接调用 wait 结束本轮。",
                 }
             return {
                 "name": "arknights_material_drop",

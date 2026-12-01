@@ -74,6 +74,9 @@ class Assets:
     def portrait(self, char_id: str, name: str = "") -> Optional[Image.Image]:
         return None
 
+    def bust_e2(self, char_id: str, name: str = "") -> Optional[Image.Image]:
+        return None
+
     def icon(self, kind: str, name: str) -> Optional[Image.Image]:
         return None
 
@@ -198,11 +201,14 @@ def _card_header(
 # ------------------------------------------------------------------ 数据精炼
 
 
+_MOD_COND_RE = re.compile(r"(?:模组|[A-Za-z]{2,4}-[XYΔαβγ\d]+\s*\d*级)")
+
+
 def _dedup_talents(talents: Sequence) -> List:
-    """过滤模组升级条目（模组区会单独展示），同一天赋组优先保留最高阶段基础效果。"""
-    base_rows = [t for t in talents if "模组" not in (t.condition or "")]
+    """过滤模组升级条目（含 X/Y/Δ 模组及 ISW-α/SO-β 等特限模组词条），同一天赋组优先保留最高阶段基础效果。"""
+    base_rows = [t for t in talents if not _MOD_COND_RE.search(t.condition or "")]
     if not base_rows:
-        return list(talents)
+        base_rows = list(talents)
     by_group: Dict[str, object] = {}
     order: List[str] = []
     for t in base_rows:
@@ -211,6 +217,16 @@ def _dedup_talents(talents: Sequence) -> List:
             order.append(key)
         by_group[key] = t
     return [by_group[k] for k in order]
+
+
+def _split_talents(talents: Sequence) -> Tuple[List, List]:
+    """拆分为 (常规战斗天赋, 特勤/模式专属精通分支)。"""
+    deduped = _dedup_talents(talents)
+    core = [t for t in deduped if "精通" not in (t.group or "")]
+    special = [t for t in deduped if "精通" in (t.group or "")]
+    if not core and special:
+        return special, []
+    return core, special
 
 
 def _skill_progression(sk) -> List[str]:
@@ -232,17 +248,125 @@ def _skill_progression(sk) -> List[str]:
 # ------------------------------------------------------------------ 1. Hero 顶栏
 
 
+_FOCUS_CACHE: Dict[str, Tuple[float, float, float]] = {}
+
+
+def _locate_e2_focus(
+    splash: Image.Image,
+    bust: Image.Image,
+    cache_key: str = "",
+) -> Optional[Tuple[float, float, float]]:
+    """利用官方精二半身像（180×360）在精二立绘大图中的像素匹配，定位角色脸部/上身精确坐标。
+
+    返回 ``(focus_x, focus_y, bust_width_fraction)``，采用粗搜（180px）+ 精修（360px）两级采样，
+    单次耗时约 35ms，并缓存在进程内。
+    """
+    if cache_key and cache_key in _FOCUS_CACHE:
+        return _FOCUS_CACHE[cache_key]
+
+    bw, bh = bust.size
+    if bw < 32 or bh < 32 or splash.width < 64 or splash.height < 64:
+        return None
+
+    b_rgba = bust.convert("RGBA")
+    b_px = b_rgba.load()
+    samples: List[Tuple[float, float, int, int, int]] = []
+    for gy in range(7):
+        v = 0.10 + gy * (0.56 / 6.0)
+        py = int(bh * v)
+        for gx in range(6):
+            u = 0.22 + gx * (0.56 / 5.0)
+            px = int(bw * u)
+            r, g, b, a = b_px[px, py]
+            if a > 230:
+                samples.append((u, v, r, g, b))
+    if len(samples) < 10:
+        return None
+
+    bust_aspect = bh / float(bw)
+    sp_rgb = splash.convert("RGB")
+    n_s = len(samples)
+
+    # 第一级：180px 宽粗搜
+    cw = 180
+    ch = max(1, int(splash.height * cw / float(splash.width)))
+    c_raw = sp_rgb.resize((cw, ch), Image.BILINEAR).tobytes()
+    best_coarse = (999.0, 0.5, 0.35, 0.14)
+    for bw_frac in (0.062, 0.078, 0.098, 0.122, 0.152, 0.19, 0.24, 0.30, 0.38):
+        tw = cw * bw_frac
+        th = tw * bust_aspect
+        if tw >= cw - 2 or th >= ch - 2:
+            continue
+        offsets = [(int(tw * u), int(th * v), r, g, b) for (u, v, r, g, b) in samples]
+        max_x, max_y = int(cw - tw), int(ch - th)
+        best_err = best_coarse[0] * 3.0 * n_s
+        step = 2 if bw_frac < 0.14 else 3
+        for y in range(0, max_y, step):
+            row_base = y * cw
+            for x in range(0, max_x, step):
+                err = 0
+                for ox, oy, tr, tg, tb in offsets:
+                    idx = ((row_base + oy * cw) + (x + ox)) * 3
+                    err += abs(c_raw[idx] - tr) + abs(c_raw[idx + 1] - tg) + abs(c_raw[idx + 2] - tb)
+                    if err >= best_err:
+                        break
+                else:
+                    best_err = err
+                    best_coarse = (err / (3.0 * n_s), x / float(cw), y / float(ch), bw_frac)
+
+    # 第二级：360px 宽局部精修（在粗搜命中点附近细化坐标与尺度）
+    fw = 360
+    fh = max(1, int(splash.height * fw / float(splash.width)))
+    f_raw = sp_rgb.resize((fw, fh), Image.BILINEAR).tobytes()
+    _, c_x0, c_y0, c_frac = best_coarse
+    best_final: Optional[Tuple[float, float, float]] = None
+    best_f_score = 999.0
+    for mult in (0.88, 1.0, 1.14):
+        bw_frac = max(0.055, min(0.45, c_frac * mult))
+        tw = fw * bw_frac
+        th = tw * bust_aspect
+        if tw >= fw - 2 or th >= fh - 2:
+            continue
+        offsets = [(int(tw * u), int(th * v), r, g, b) for (u, v, r, g, b) in samples]
+        x_start = max(0, int(c_x0 * fw) - 10)
+        x_end = min(int(fw - tw), int(c_x0 * fw) + 12)
+        y_start = max(0, int(c_y0 * fh) - 10)
+        y_end = min(int(fh - th), int(c_y0 * fh) + 12)
+        best_err = best_f_score * 3.0 * n_s
+        for y in range(y_start, max(y_start + 1, y_end)):
+            row_base = y * fw
+            for x in range(x_start, max(x_start + 1, x_end)):
+                err = 0
+                for ox, oy, tr, tg, tb in offsets:
+                    idx = ((row_base + oy * fw) + (x + ox)) * 3
+                    err += abs(f_raw[idx] - tr) + abs(f_raw[idx + 1] - tg) + abs(f_raw[idx + 2] - tb)
+                    if err >= best_err:
+                        break
+                else:
+                    best_err = err
+                    best_f_score = err / (3.0 * n_s)
+                    best_final = ((x + tw * 0.5) / fw, (y + th * 0.30) / fh, bw_frac)
+
+    if best_final is not None and cache_key:
+        if len(_FOCUS_CACHE) > 512:
+            _FOCUS_CACHE.clear()
+        _FOCUS_CACHE[cache_key] = best_final
+    return best_final
+
+
 def _prepare_hero_portrait(
     portrait: Image.Image,
     op,
     art_w: int,
     h: int,
     *,
+    assets: Optional[Assets] = None,
     compact: bool = False,
 ) -> Image.Image:
     """裁切并渐隐 Hero 右侧立绘。
 
-    - 有精二立绘（4★~6★）：原图含大面积背景特效，沿用半身居中偏上取景；
+    - 有精二立绘（4★~6★）：结合官方精二半身像自动定位角色主体焦点（解决塔露拉等大背景精二立绘中
+      人物偏下、过小的问题），将角色面部与上半身稳定锚定在右侧黄金视觉区，同时保留背景气势；
     - 无精二立绘（1★~3★ 等）：原图为紧贴头顶裁切的角色全身立绘/小车图，镜头上移留出头顶呼吸空间，
       避免切掉头顶、兔耳或帽檐。
     """
@@ -250,12 +374,28 @@ def _prepare_hero_portrait(
     has_e2 = "e2" in (getattr(op, "elite", None) or {})
 
     if has_e2:
-        scale = max(art_w / max(1, src.width), (h * (1.45 if compact else 1.18)) / max(1, src.height))
-        nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        cx = max(0, (nw - art_w) // 2)
-        cy = max(0, int((nh - h) * (0.14 if compact else 0.16)))
-        layer = resized.crop((cx, cy, cx + art_w, cy + h))
+        base_scale = max(art_w / max(1, src.width), (h * (1.45 if compact else 1.18)) / max(1, src.height))
+        bust = assets.bust_e2(op.char_id, op.name) if (assets is not None and hasattr(assets, "bust_e2")) else None
+        focus = _locate_e2_focus(src, bust, cache_key=op.char_id or op.name) if bust is not None else None
+        if focus is not None:
+            fx, fy, bw_frac = focus
+            min_bust_px = 92.0 if compact else 116.0
+            want_scale = min_bust_px / max(1.0, src.width * bw_frac)
+            scale = min(base_scale * 1.85, max(base_scale, want_scale))
+            nw = max(art_w, int(src.width * scale))
+            nh = max(h, int(src.height * scale))
+            resized = src.resize((nw, nh), Image.LANCZOS)
+            target_x = art_w * 0.55
+            target_y = h * (0.34 if compact else 0.30)
+            cx = min(nw - art_w, max(0, int(nw * fx - target_x)))
+            cy = min(nh - h, max(0, int(nh * fy - target_y)))
+            layer = resized.crop((cx, cy, cx + art_w, cy + h))
+        else:
+            nw, nh = max(art_w, int(src.width * base_scale)), max(h, int(src.height * base_scale))
+            resized = src.resize((nw, nh), Image.LANCZOS)
+            cx = max(0, (nw - art_w) // 2)
+            cy = max(0, int((nh - h) * (0.14 if compact else 0.18)))
+            layer = resized.crop((cx, cy, cx + art_w, cy + h))
     else:
         top_pad = 10 if compact else 14
         layer = Image.new("RGBA", (art_w, h), (0, 0, 0, 0))
@@ -315,7 +455,7 @@ def _render_hero(op, assets: Assets) -> Image.Image:
     art_w = 500
     portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
-        cropped = _prepare_hero_portrait(portrait, op, art_w, h, compact=False)
+        cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=False)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
     else:
         placeholder = Image.new("RGBA", (INNER_W, h), (0, 0, 0, 0))
@@ -409,14 +549,15 @@ def _render_hero(op, assets: Assets) -> Image.Image:
 # ------------------------------------------------------------------ 2. 左栏卡片
 
 
-def _render_stat_card(op, width: int) -> Image.Image:
+def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
     elite_keys = [k for k in ("e0", "e1", "e2") if op.elite.get(k)]
     top_key = elite_keys[-1] if elite_keys else ""
     has_trust = any(op.trust.values())
     pot_rows = (len(op.potentials) + 1) // 2 if op.potentials else 0
-    total_h = (
+    row_step = 34 + (extra_h // max(2, len(elite_keys) + 2) if extra_h > 0 else 0)
+    base_h = (
         CARD_PAD
         + 36
         + 24
@@ -425,6 +566,7 @@ def _render_stat_card(op, width: int) -> Image.Image:
         + (18 + pot_rows * 30 if pot_rows else 0)
         + CARD_PAD
     )
+    total_h = base_h + max(0, extra_h)
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -442,7 +584,7 @@ def _render_stat_card(op, width: int) -> Image.Image:
     for i, head in enumerate(("生命", "攻击", "防御", "法抗")):
         cx = CARD_PAD + label_w + col_w * i + col_w / 2
         d.text((cx, y + 8), head, font=fh, fill=T.TEXT_FAINT, anchor="mm")
-    y += 24
+    y += 24 + (4 if extra_h >= 16 else 0)
 
     for key, label in (("e0", "精英0满级"), ("e1", "精英1满级"), ("e2", "精英2满级")):
         blk = op.elite.get(key)
@@ -467,7 +609,7 @@ def _render_stat_card(op, width: int) -> Image.Image:
                 fill=T.TEXT_STRONG if is_top else T.TEXT,
                 anchor="mm",
             )
-        y += 34
+        y += min(40, row_step)
 
     if has_trust:
         d.text((CARD_PAD + 2, y + 13), "信赖加成", font=fl, fill=T.BLUE, anchor="lm")
@@ -478,9 +620,11 @@ def _render_stat_card(op, width: int) -> Image.Image:
         y += 32
 
     if op.potentials:
-        y += 6
+        rem = max(0, total_h - CARD_PAD - (pot_rows * 30) - y)
+        div_pad = max(6, min(16, rem // 2))
+        y += div_pad
         d.line((CARD_PAD, y, width - CARD_PAD, y), fill=T.DIVIDER, width=1)
-        y += 12
+        y += max(12, rem - div_pad)
         fp = T.fonts().regular(12)
         fb = T.fonts().bold(11)
         col2 = (inner - 8) // 2
@@ -497,10 +641,10 @@ def _render_stat_card(op, width: int) -> Image.Image:
     return img
 
 
-def _render_talent_card(op, width: int) -> Image.Image:
+def _render_talent_card(op, width: int, *, talents: Optional[Sequence] = None, extra_h: int = 0) -> Image.Image:
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
-    talents = _dedup_talents(op.talents)
+    rows = list(talents) if talents is not None else _split_talents(op.talents)[0]
     has_mods = any(
         m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
         for m in (op.modules or [])
@@ -511,16 +655,23 @@ def _render_talent_card(op, width: int) -> Image.Image:
     lh = 21
 
     blocks = []
-    total_h = CARD_PAD + 36
-    for t in talents:
+    base_h = CARD_PAD + 36
+    for t in rows:
         runs = highlight_numbers(clean_desc(t.desc).replace("\n", " "), T.TEXT, T.BLUE)
         lines = wrap_runs(runs, fd, inner - 20)
         bh = 30 + len(lines) * lh + 10
-        blocks.append((t, lines, bh))
-        total_h += bh + 10
+        blocks.append([t, lines, bh])
+        base_h += bh + 10
     if not blocks:
-        total_h += 30
-    total_h += CARD_PAD - 6
+        base_h += 30
+    base_h += CARD_PAD - 6
+
+    add_total = max(0, extra_h)
+    if blocks and add_total > 0:
+        q, r = divmod(add_total, len(blocks))
+        for idx, blk in enumerate(blocks):
+            blk[2] += q + (1 if idx < r else 0)
+    total_h = base_h + add_total
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -535,16 +686,76 @@ def _render_talent_card(op, width: int) -> Image.Image:
 
     for t, lines, bh in blocks:
         d.rounded_rectangle((CARD_PAD, y, width - CARD_PAD, y + bh), radius=10, fill=SUB_BG)
-        d.text((CARD_PAD + 10, y + 8), ellipsize(t.name, fn, inner - 140), font=fn, fill=T.TEXT_STRONG, anchor="la")
         cond = " · ".join(x for x in (t.group, t.condition) if x)
+        cond_w = (fc.getlength(cond) + 24) if cond else 0
+        d.text((CARD_PAD + 10, y + 8), ellipsize(t.name, fn, max(80, inner - int(cond_w) - 16)), font=fn, fill=T.TEXT_STRONG, anchor="la")
         if cond:
             _draw_pill_right(d, width - CARD_PAD - 8, y + 7, cond, (232, 236, 245), T.TEXT_DIM, fc, px=8, h=20)
-        draw_lines(d, CARD_PAD + 10, y + 32, lines, fd, lh)
+        text_h = len(lines) * lh
+        avail = max(text_h, bh - 34)
+        ty = y + 32 + max(0, (avail - text_h) // 2 - 2)
+        draw_lines(d, CARD_PAD + 10, ty, lines, fd, lh)
         y += bh + 10
     return img
 
 
-def _render_base_skill_card(op, width: int, assets: Assets) -> Image.Image:
+def _render_special_talents_card(op, special_talents: Sequence, width: int) -> Optional[Image.Image]:
+    """渲染集成战略/特殊模式专属分支强化（如电弧的 6 条「特勤精通」），采用紧凑双列对称排布。"""
+    if not special_talents:
+        return None
+    accent = _accent_for(op)
+    inner = width - CARD_PAD * 2
+    col_gap = 14
+    col_w = (inner - col_gap) // 2
+    fn = T.fonts().bold(15)
+    fc = T.fonts().regular(11)
+    fd = T.fonts().regular(13)
+    lh = 20
+
+    n = len(special_talents)
+    pair_end = (n // 2) * 2
+    row_specs: List[List[Tuple[object, List, int, int]]] = []
+    for i in range(0, pair_end, 2):
+        pair_items = []
+        for t in special_talents[i : i + 2]:
+            runs = highlight_numbers(clean_desc(t.desc).replace("\n", " "), T.TEXT, T.BLUE)
+            lines = wrap_runs(runs, fd, col_w - 24)
+            bh = 32 + max(1, len(lines)) * lh + 10
+            pair_items.append((t, lines, col_w, bh))
+        rh = max(it[3] for it in pair_items)
+        row_specs.append([(it[0], it[1], it[2], rh) for it in pair_items])
+    if n % 2 == 1:
+        t = special_talents[-1]
+        runs = highlight_numbers(clean_desc(t.desc).replace("\n", " "), T.TEXT, T.BLUE)
+        lines = wrap_runs(runs, fd, inner - 24)
+        bh = 32 + max(1, len(lines)) * lh + 10
+        row_specs.append([(t, lines, inner, bh)])
+
+    rows_total = sum(r[0][3] for r in row_specs) + 10 * max(0, len(row_specs) - 1)
+    total_h = CARD_PAD + 36 + rows_total + CARD_PAD
+
+    img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+    y = CARD_PAD
+    y += _card_header(d, CARD_PAD, y, "特勤精通", accent, f"共 {n} 项模式专属分支强化")
+
+    for row in row_specs:
+        rh = row[0][3]
+        for ci, (t, lines, bw, _) in enumerate(row):
+            bx = CARD_PAD + ci * (col_w + col_gap)
+            d.rounded_rectangle((bx, y, bx + bw, y + rh), radius=10, fill=SUB_BG, outline=T.DIVIDER, width=1)
+            cond = " · ".join(x for x in (t.group, t.condition) if x)
+            cond_w = (fc.getlength(cond) + 24) if cond else 0
+            d.text((bx + 12, y + 8), ellipsize(t.name, fn, max(80, bw - int(cond_w) - 20)), font=fn, fill=T.TEXT_STRONG, anchor="la")
+            if cond:
+                _draw_pill_right(d, bx + bw - 10, y + 7, cond, (232, 236, 245), T.TEXT_DIM, fc, px=8, h=20)
+            draw_lines(d, bx + 12, y + 33, lines, fd, lh)
+        y += rh + 10
+    return img
+
+
+def _render_base_skill_card(op, width: int, assets: Assets, *, extra_h: int = 0) -> Image.Image:
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
     fn = T.fonts().bold(14)
@@ -553,16 +764,23 @@ def _render_base_skill_card(op, width: int, assets: Assets) -> Image.Image:
     lh = 20
 
     blocks = []
-    total_h = CARD_PAD + 36
+    base_h = CARD_PAD + 36
     for bs in op.base_skills:
         runs = highlight_numbers(clean_desc(bs.desc), T.TEXT, T.BLUE)
         lines = wrap_runs(runs, fd, inner - 48)
         bh = max(38, 22 + len(lines) * lh)
-        blocks.append((bs, lines, bh))
-        total_h += bh + 12
+        blocks.append([bs, lines, bh])
+        base_h += bh + 12
     if not blocks:
-        total_h += 28
-    total_h += CARD_PAD - 4
+        base_h += 28
+    base_h += CARD_PAD - 4
+
+    add_total = max(0, extra_h)
+    if blocks and add_total > 0:
+        q, r = divmod(add_total, len(blocks))
+        for idx, blk in enumerate(blocks):
+            blk[2] += q + (1 if idx < r else 0)
+    total_h = base_h + add_total
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -577,17 +795,19 @@ def _render_base_skill_card(op, width: int, assets: Assets) -> Image.Image:
     for idx, (bs, lines, bh) in enumerate(blocks):
         if idx > 0:
             d.line((CARD_PAD, y - 6, width - CARD_PAD, y - 6), fill=T.DIVIDER, width=1)
+        content_h = max(38, 22 + len(lines) * lh)
+        oy = y + max(0, (bh - content_h) // 2)
         icon = assets.icon("build_skill", bs.icon_id)
         if icon is not None:
-            img.alpha_composite(_roundify(_fit(icon.convert("RGBA"), 36, 36), 8), (CARD_PAD, y + 2))
+            img.alpha_composite(_roundify(_fit(icon.convert("RGBA"), 36, 36), 8), (CARD_PAD, oy + 2))
         else:
-            d.rounded_rectangle((CARD_PAD, y + 2, CARD_PAD + 36, y + 38), radius=8, fill=SUB_BG)
+            d.rounded_rectangle((CARD_PAD, oy + 2, CARD_PAD + 36, oy + 38), radius=8, fill=SUB_BG)
         tx = CARD_PAD + 46
-        d.text((tx, y), ellipsize(bs.name, fn, inner - 150), font=fn, fill=T.TEXT_STRONG, anchor="la")
+        d.text((tx, oy), ellipsize(bs.name, fn, inner - 150), font=fn, fill=T.TEXT_STRONG, anchor="la")
         badge = " · ".join(x for x in (bs.room, bs.stage) if x)
         if badge:
-            _draw_pill_right(d, width - CARD_PAD, y - 1, badge, SUB_BG, T.TEXT_DIM, fc, px=8, h=20)
-        draw_lines(d, tx, y + 22, lines, fd, lh)
+            _draw_pill_right(d, width - CARD_PAD, oy - 1, badge, SUB_BG, T.TEXT_DIM, fc, px=8, h=20)
+        draw_lines(d, tx, oy + 22, lines, fd, lh)
         y += bh + 12
     return img
 
@@ -595,7 +815,7 @@ def _render_base_skill_card(op, width: int, assets: Assets) -> Image.Image:
 # ------------------------------------------------------------------ 3. 右栏技能组
 
 
-def _render_skills_card(op, width: int, assets: Assets) -> Image.Image:
+def _render_skills_card(op, width: int, assets: Assets, *, extra_h: int = 0) -> Image.Image:
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
     fn = T.fonts().title(20)
@@ -606,7 +826,7 @@ def _render_skills_card(op, width: int, assets: Assets) -> Image.Image:
     lh = 22
 
     skill_blocks = []
-    total_h = CARD_PAD + 36
+    base_h = CARD_PAD + 36
     for sk in op.skills:
         top = sk.levels.get("M3") or sk.levels.get("7") or (list(sk.levels.values())[-1] if sk.levels else None)
         runs: List[Tuple[str, Color]] = []
@@ -637,11 +857,20 @@ def _render_skills_card(op, width: int, assets: Assets) -> Image.Image:
             + (10 + len(prog_lines) * 18 + 10 if prog_lines else 0)
             + 12
         )
-        skill_blocks.append((sk, lines, prog_lines, has_mastery, bh))
-        total_h += bh + 12
+        skill_blocks.append([sk, lines, prog_lines, has_mastery, bh, 0])
+        base_h += bh + 12
     if not skill_blocks:
-        total_h += 30
-    total_h += CARD_PAD - 6
+        base_h += 30
+    base_h += CARD_PAD - 6
+
+    add_total = max(0, extra_h)
+    if skill_blocks and add_total > 0:
+        q, r = divmod(add_total, len(skill_blocks))
+        for idx, blk in enumerate(skill_blocks):
+            inc = q + (1 if idx < r else 0)
+            blk[4] += inc
+            blk[5] = inc
+    total_h = base_h + add_total
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -661,7 +890,7 @@ def _render_skills_card(op, width: int, assets: Assets) -> Image.Image:
         d.text((CARD_PAD, y), "暂无技能数据", font=fd, fill=T.TEXT_FAINT, anchor="la")
         return img
 
-    for idx, (sk, lines, prog_lines, has_mastery, bh) in enumerate(skill_blocks):
+    for idx, (sk, lines, prog_lines, has_mastery, bh, inc) in enumerate(skill_blocks):
         bx = CARD_PAD
         by = y
         d.rounded_rectangle((bx, by, width - CARD_PAD, by + bh), radius=12, fill=SUB_BG, outline=T.DIVIDER, width=1)
@@ -721,13 +950,13 @@ def _render_skills_card(op, width: int, assets: Assets) -> Image.Image:
                 anchor="mm",
             )
 
-        dy = my + 54
+        dy = my + 54 + (inc // 3 if inc >= 9 else 0)
         if lines:
             draw_lines(d, bx + 12, dy, lines, fd, lh)
         dy += max(24, len(lines) * lh)
 
         if prog_lines:
-            dy += 8
+            dy += 8 + (inc // 4 if inc >= 12 else 0)
             ph = len(prog_lines) * 18 + 10
             d.rounded_rectangle((bx + 12, dy, width - CARD_PAD - 12, dy + ph), radius=7, fill=(236, 243, 253))
             draw_lines(d, bx + 20, dy + 5, [[(ln, T.BLUE)] for ln in prog_lines], T.fonts().medium(12), 18)
@@ -778,47 +1007,86 @@ def _draw_mat_icons(
     return rows * (size + gap + 4)
 
 
+def _format_mod_stat_str(m) -> str:
+    parts = []
+    for field_name, label in (("hp", "生命"), ("atk", "攻击"), ("def", "防御"), ("res", "法抗")):
+        vals = [s.get(field_name) for s in m.stage_stats if s.get(field_name)]
+        if vals:
+            parts.append(f"{label} +" + "/+".join(vals))
+    return "  ·  ".join(parts)
+
+
+def _wrap_mod_texts(m, fd, wrap_w: int) -> Tuple[List, List[List]]:
+    trait_head = "特性追加：" if getattr(m, "trait_added", False) else "特性更新："
+    trait_lines = (
+        wrap_runs([(trait_head, T.ACCENT)] + highlight_numbers(clean_desc(m.trait), T.TEXT_DIM, T.BLUE), fd, wrap_w)
+        if m.trait
+        else []
+    )
+    t_lines_list = []
+    multi = len(m.talent_updates) >= 2
+    for ti, t in enumerate(m.talent_updates):
+        prefix = [(f"Lv.{ti + 2} · ", T.BLUE)] if multi else []
+        runs = prefix + highlight_numbers(clean_desc(t).replace("\n", " "), T.TEXT, T.BLUE)
+        t_lines_list.append(wrap_runs(runs, fd, wrap_w))
+    return trait_lines, t_lines_list
+
+
 def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image]:
     mods = [m for m in op.modules if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)]
     if not mods:
         return None
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
-    cols = 2 if len(mods) >= 2 else 1
     col_gap = 14
-    col_w = (inner - col_gap * (cols - 1)) // cols
+    col_w = (inner - col_gap) // 2
 
     fd = T.fonts().regular(13)
     lh = 20
 
-    prepared = []
-    for m in mods:
-        parts = []
-        for field_name, label in (("hp", "生命"), ("atk", "攻击"), ("def", "防御"), ("res", "法抗")):
-            vals = [s.get(field_name) for s in m.stage_stats if s.get(field_name)]
-            if vals:
-                parts.append(f"{label} +" + "/+".join(vals))
-        stat_str = "  ·  ".join(parts)
-        trait_lines = (
-            wrap_runs(highlight_numbers("特性追加：" + clean_desc(m.trait), T.TEXT_DIM, T.BLUE), fd, col_w - 24)
-            if m.trait
-            else []
-        )
-        t_lines_list = [
-            wrap_runs(highlight_numbers(clean_desc(t).replace("\n", " "), T.TEXT, T.BLUE), fd, col_w - 24)
-            for t in m.talent_updates
-        ]
-        mat_rows = [g for g in m.materials if g]
-        h = 14 + 56 + (len(trait_lines) * lh + 6 if trait_lines else 0)
-        for tl in t_lines_list:
-            h += len(tl) * lh + 6
-        if mat_rows:
-            h += 8 + len(mat_rows) * 48
-        h += 10
-        prepared.append((m, stat_str, trait_lines, t_lines_list, mat_rows, h))
+    n = len(mods)
+    pair_end = (n // 2) * 2
+    pair_rows: List[Tuple[int, List[Tuple]]] = []
+    for i in range(0, pair_end, 2):
+        row_items = []
+        for m in mods[i : i + 2]:
+            stat_str = _format_mod_stat_str(m)
+            trait_lines, t_lines_list = _wrap_mod_texts(m, fd, col_w - 24)
+            mat_rows = [g for g in m.materials if g]
+            h = 14 + 56 + (len(trait_lines) * lh + 6 if trait_lines else 0)
+            for tl in t_lines_list:
+                h += len(tl) * lh + 6
+            if mat_rows:
+                h += 12 + len(mat_rows) * 46
+            h += 10
+            row_items.append((m, stat_str, trait_lines, t_lines_list, mat_rows, h))
+        rh = max(it[-1] for it in row_items)
+        pair_rows.append((rh, row_items))
 
-    rows_h = [max(item[-1] for item in prepared[i : i + cols]) for i in range(0, len(prepared), cols)]
-    total_h = CARD_PAD + 36 + sum(rows_h) + col_gap * max(0, len(rows_h) - 1) + CARD_PAD
+    odd_spec: Optional[Tuple] = None
+    if n % 2 == 1:
+        m = mods[-1]
+        stat_str = _format_mod_stat_str(m)
+        mat_rows = [g for g in m.materials if g]
+        if mat_rows:
+            left_pane_w = 616
+            trait_lines, t_lines_list = _wrap_mod_texts(m, fd, left_pane_w - 24)
+            left_h = 14 + 56 + (len(trait_lines) * lh + 6 if trait_lines else 0)
+            for tl in t_lines_list:
+                left_h += len(tl) * lh + 6
+            right_h = 14 + 24 + len(mat_rows) * 46 + 6
+            single_h = max(left_h + 10, right_h)
+            odd_spec = (m, stat_str, trait_lines, t_lines_list, mat_rows, single_h, left_pane_w)
+        else:
+            trait_lines, t_lines_list = _wrap_mod_texts(m, fd, inner - 24)
+            single_h = 14 + 56 + (len(trait_lines) * lh + 6 if trait_lines else 0)
+            for tl in t_lines_list:
+                single_h += len(tl) * lh + 6
+            single_h += 10
+            odd_spec = (m, stat_str, trait_lines, t_lines_list, mat_rows, single_h, inner)
+
+    all_row_heights = [rh for rh, _ in pair_rows] + ([odd_spec[5]] if odd_spec is not None else [])
+    total_h = CARD_PAD + 36 + sum(all_row_heights) + col_gap * max(0, len(all_row_heights) - 1) + CARD_PAD
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -829,10 +1097,9 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
     fn = T.fonts().bold(16)
     fm = T.fonts().medium(12)
     row_y = y
-    for ri in range(0, len(prepared), cols):
-        rh = rows_h[ri // cols]
-        for ci, item in enumerate(prepared[ri : ri + cols]):
-            m, stat_str, trait_lines, t_lines_list, mat_rows, _ = item
+
+    for rh, row_items in pair_rows:
+        for ci, (m, stat_str, trait_lines, t_lines_list, mat_rows, _) in enumerate(row_items):
             bx = CARD_PAD + ci * (col_w + col_gap)
             d.rounded_rectangle((bx, row_y, bx + col_w, row_y + rh), radius=12, fill=SUB_BG, outline=T.DIVIDER, width=1)
             yy = row_y + 12
@@ -853,12 +1120,51 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
                 draw_lines(d, bx + 12, yy, tl, fd, lh)
                 yy += len(tl) * lh + 6
             if mat_rows:
-                yy += 6
+                mat_total_h = len(mat_rows) * 46
+                my = max(yy + 8, row_y + rh - mat_total_h - 10)
+                d.line((bx + 12, my - 5, bx + col_w - 12, my - 5), fill=T.DIVIDER, width=1)
                 for gi, grp in enumerate(mat_rows):
-                    d.text((bx + 12, yy + 20), f"Lv.{gi + 1}", font=fm, fill=T.TEXT_FAINT, anchor="lm")
-                    _draw_mat_icons(img, d, bx + 52, yy, [(x.name, x.qty) for x in grp], assets, size=40, gap=6, per_row=8)
-                    yy += 48
+                    d.text((bx + 12, my + 20), f"Lv.{gi + 1}", font=fm, fill=T.TEXT_FAINT, anchor="lm")
+                    _draw_mat_icons(img, d, bx + 52, my, [(x.name, x.qty) for x in grp], assets, size=40, gap=6, per_row=8)
+                    my += 46
         row_y += rh + col_gap
+
+    if odd_spec is not None:
+        m, stat_str, trait_lines, t_lines_list, mat_rows, single_h, left_pane_w = odd_spec
+        bx = CARD_PAD
+        d.rounded_rectangle((bx, row_y, bx + inner, row_y + single_h), radius=12, fill=SUB_BG, outline=T.DIVIDER, width=1)
+        yy = row_y + 12
+        has_img = _draw_module_thumb(img, d, bx + 12, yy, m.name, assets, size=50, radius=10)
+        tx = bx + (72 if has_img else 12)
+        head_right = bx + left_pane_w - 12
+        d.text((tx, yy + 2), ellipsize(m.name, fn, head_right - tx - 92), font=fn, fill=T.TITLE, anchor="la")
+        if m.type_label:
+            _draw_pill_right(d, head_right, yy + 1, m.type_label, T.ACCENT_SOFT, T.ACCENT, fm, px=9, h=22)
+        if stat_str:
+            sy = yy + 28
+            d.rounded_rectangle((tx, sy, head_right, sy + 22), radius=6, fill=HI_ROW_BG)
+            d.text((tx + 8, sy + 11), ellipsize(stat_str, fm, head_right - tx - 16), font=fm, fill=T.BLUE, anchor="lm")
+        yy += 58
+        if trait_lines:
+            draw_lines(d, bx + 12, yy, trait_lines, fd, lh)
+            yy += len(trait_lines) * lh + 6
+        for tl in t_lines_list:
+            draw_lines(d, bx + 12, yy, tl, fd, lh)
+            yy += len(tl) * lh + 6
+
+        if mat_rows:
+            div_x = bx + left_pane_w + 10
+            d.line((div_x, row_y + 14, div_x, row_y + single_h - 14), fill=T.DIVIDER, width=1)
+            rx = div_x + 18
+            mat_block_h = 22 + len(mat_rows) * 46
+            ry = row_y + max(12, (single_h - mat_block_h) // 2)
+            d.text((rx, ry), "模组升级消耗", font=T.fonts().bold(12), fill=T.TEXT_DIM, anchor="la")
+            ry += 22
+            for gi, grp in enumerate(mat_rows):
+                d.text((rx, ry + 20), f"Lv.{gi + 1}", font=fm, fill=T.TEXT_FAINT, anchor="lm")
+                _draw_mat_icons(img, d, rx + 40, ry, [(x.name, x.qty) for x in grp], assets, size=40, gap=6, per_row=6)
+                ry += 46
+
     return img
 
 
@@ -874,15 +1180,39 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
 
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
-    left_w = 340 if skill_cols else inner
+
+    # 无技能专精消耗（如 3★ 干员仅精一，或仅精一+精二）：横向排布消除右侧大片留白
+    if not skill_cols:
+        body_h = 54
+        total_h = CARD_PAD + 36 + body_h + CARD_PAD
+        img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+        y = CARD_PAD
+        y += _card_header(d, CARD_PAD, y, "养成材料", accent, "精英化晋升消耗")
+        if len(elite_rows) == 1:
+            lab, mats = elite_rows[0]
+            d.text((CARD_PAD + 4, y + 24), f"精英化 · {lab}", font=T.fonts().bold(13), fill=T.TEXT_DIM, anchor="lm")
+            _draw_mat_icons(img, d, CARD_PAD + 98, y + 2, [(m.name, m.qty) for m in mats], assets, size=46, gap=8, per_row=8)
+            note_txt = "该稀有度上限为精英1满级 · 无精英2与专精消耗"
+            _draw_pill_right(d, width - CARD_PAD, y + 12, note_txt, SUB_BG, T.TEXT_FAINT, T.fonts().regular(12), px=12, h=26)
+        else:
+            half = (inner - 24) // 2
+            for idx, (lab, mats) in enumerate(elite_rows[:2]):
+                ex = CARD_PAD + idx * (half + 24)
+                if idx > 0:
+                    d.line((ex - 12, y + 4, ex - 12, y + body_h - 4), fill=T.DIVIDER, width=1)
+                d.text((ex + 2, y + 24), f"精英化 · {lab}", font=T.fonts().bold(13), fill=T.TEXT_DIM, anchor="lm")
+                _draw_mat_icons(img, d, ex + 92, y + 2, [(m.name, m.qty) for m in mats], assets, size=46, gap=7, per_row=6)
+        return img
+
+    left_w = 340
     right_x = CARD_PAD + left_w + 20
     right_w = inner - left_w - 20
 
     elite_h = len(elite_rows) * 58 + 26 if elite_rows else 0
-    skill_h = 0
-    if skill_cols:
-        max_stages = max(len([st for st in s.mastery_materials if st]) for s in skill_cols)
-        skill_h = 28 + max_stages * 48
+    max_stages = max(len([st for st in s.mastery_materials if st]) for s in skill_cols)
+    skill_h = 28 + max_stages * 48
     body_h = max(elite_h, skill_h, 60)
     total_h = CARD_PAD + 36 + body_h + CARD_PAD
 
@@ -894,7 +1224,7 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
     y += _card_header(d, CARD_PAD, y, "养成材料", accent, "精英化与技能专精消耗")
 
     if elite_rows:
-        ey = y
+        ey = y + max(0, (body_h - elite_h) // 2)
         d.text((CARD_PAD, ey), "精英化", font=T.fonts().bold(14), fill=T.TEXT_DIM, anchor="la")
         ey += 24
         for lab, mats in elite_rows:
@@ -902,32 +1232,35 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
             _draw_mat_icons(img, d, CARD_PAD + 44, ey, [(m.name, m.qty) for m in mats], assets, size=46, gap=7, per_row=6)
             ey += 58
 
-    if skill_cols:
-        if elite_rows:
-            d.line((right_x - 10, y + 4, right_x - 10, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
-        else:
-            right_x = CARD_PAD
-            right_w = inner
-        n = len(skill_cols)
-        col_w = right_w // n
-        fs = T.fonts().bold(14)
-        fl = T.fonts().medium(11)
-        for ci, sk in enumerate(skill_cols):
-            sx = right_x + ci * col_w
-            d.text((sx + col_w / 2 - 4, y + 8), ellipsize(sk.name, fs, col_w - 14), font=fs, fill=T.TEXT_STRONG, anchor="mm")
-            sy = y + 26
-            for si, st in enumerate(sk.mastery_materials):
-                if not st:
-                    continue
-                d.text((sx + 2, sy + 20), f"专{si + 1}", font=fl, fill=T.TEXT_FAINT, anchor="lm")
-                _draw_mat_icons(img, d, sx + 28, sy, [(m.name, m.qty) for m in st], assets, size=40, gap=6, per_row=4)
-                sy += 48
-            if ci < n - 1:
-                d.line((sx + col_w - 6, y + 6, sx + col_w - 6, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
+    if elite_rows:
+        d.line((right_x - 10, y + 4, right_x - 10, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
+    else:
+        right_x = CARD_PAD
+        right_w = inner
+    n = len(skill_cols)
+    col_w = right_w // n
+    fs = T.fonts().bold(14)
+    fl = T.fonts().medium(11)
+    for ci, sk in enumerate(skill_cols):
+        sx = right_x + ci * col_w
+        d.text((sx + col_w / 2 - 4, y + 8), ellipsize(sk.name, fs, col_w - 14), font=fs, fill=T.TEXT_STRONG, anchor="mm")
+        sy = y + 26
+        for si, st in enumerate(sk.mastery_materials):
+            if not st:
+                continue
+            d.text((sx + 2, sy + 20), f"专{si + 1}", font=fl, fill=T.TEXT_FAINT, anchor="lm")
+            _draw_mat_icons(img, d, sx + 28, sy, [(m.name, m.qty) for m in st], assets, size=40, gap=6, per_row=4)
+            sy += 48
+        if ci < n - 1:
+            d.line((sx + col_w - 6, y + 6, sx + col_w - 6, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
     return img
 
 
 # ------------------------------------------------------------------ 主入口
+
+
+def _col_height(cards: Sequence[Image.Image]) -> int:
+    return sum(c.height for c in cards) + CARD_GAP * max(0, len(cards) - 1) if cards else 0
 
 
 def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Image.Image:
@@ -935,19 +1268,93 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
     assets = assets or Assets()
 
     hero = _render_hero(op, assets)
-    left_cards = [
-        _render_stat_card(op, LEFT_W),
-        _render_talent_card(op, LEFT_W),
-        _render_base_skill_card(op, LEFT_W, assets),
-    ]
-    right_cards = [
-        _render_skills_card(op, RIGHT_W, assets),
-    ]
-    mid_left_h = sum(c.height for c in left_cards) + CARD_GAP * (len(left_cards) - 1)
-    mid_right_h = sum(c.height for c in right_cards) + CARD_GAP * (len(right_cards) - 1)
+    core_talents, special_talents = _split_talents(op.talents)
+
+    if not op.skills:
+        # 1★~2★ 无主动技能干员：双等宽栏（左基础面板 / 右天赋+后勤），彻底避免右侧出现空技能占位大留白
+        left_col_w = (INNER_W - COL_GAP) // 2
+        right_col_w = INNER_W - left_col_w - COL_GAP
+        left_cards = [_render_stat_card(op, left_col_w)]
+        right_cards = [
+            _render_talent_card(op, right_col_w, talents=core_talents),
+            _render_base_skill_card(op, right_col_w, assets),
+        ]
+        diff = _col_height(right_cards) - _col_height(left_cards)
+        if diff > 0:
+            left_cards = [_render_stat_card(op, left_col_w, extra_h=min(diff, 72))]
+        elif diff < 0:
+            inc = min(-diff, 96)
+            right_cards = [
+                _render_talent_card(op, right_col_w, talents=core_talents, extra_h=inc // 2),
+                _render_base_skill_card(op, right_col_w, assets, extra_h=inc - inc // 2),
+            ]
+    else:
+        left_col_w = LEFT_W
+        right_col_w = RIGHT_W
+        stat_c = _render_stat_card(op, left_col_w)
+        tal_c = _render_talent_card(op, left_col_w, talents=core_talents)
+        base_l = _render_base_skill_card(op, left_col_w, assets)
+        sk_c = _render_skills_card(op, right_col_w, assets)
+
+        left_cards = [stat_c, tal_c, base_l]
+        right_cards = [sk_c]
+        lh0 = _col_height(left_cards)
+        rh0 = _col_height(right_cards)
+
+        # 当技能较少（如 3★~4★ 仅 1~2 技能）导致左栏显著高于右栏时，将后勤技能流式移入右栏平衡双栏高度
+        moved_base = False
+        if lh0 - rh0 > 150:
+            base_r = _render_base_skill_card(op, right_col_w, assets)
+            alt_lh = _col_height([stat_c, tal_c])
+            alt_rh = _col_height([sk_c, base_r])
+            if abs(alt_lh - alt_rh) + 20 < abs(lh0 - rh0):
+                left_cards = [stat_c, tal_c]
+                right_cards = [sk_c, base_r]
+                moved_base = True
+
+        # 微差底边齐平（Bento 网格对齐：将 <= 52px/卡 的余量均匀融入较短栏的内部子块间距中）
+        cur_lh = _col_height(left_cards)
+        cur_rh = _col_height(right_cards)
+        delta = cur_rh - cur_lh
+        if delta > 0:
+            inc = min(delta, 48 * len(left_cards))
+            if moved_base:
+                i_stat = inc // 3
+                i_tal = inc - i_stat
+                left_cards = [
+                    _render_stat_card(op, left_col_w, extra_h=i_stat),
+                    _render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal),
+                ]
+            else:
+                i_stat = inc // 4
+                i_tal = (inc - i_stat) // 2
+                i_base = inc - i_stat - i_tal
+                left_cards = [
+                    _render_stat_card(op, left_col_w, extra_h=i_stat),
+                    _render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal),
+                    _render_base_skill_card(op, left_col_w, assets, extra_h=i_base),
+                ]
+        elif delta < 0:
+            max_r_inc = 52 * max(len(op.skills), len(right_cards))
+            inc = min(-delta, max_r_inc)
+            if moved_base:
+                i_sk = (inc * 2) // 3
+                i_base = inc - i_sk
+                right_cards = [
+                    _render_skills_card(op, right_col_w, assets, extra_h=i_sk),
+                    _render_base_skill_card(op, right_col_w, assets, extra_h=i_base),
+                ]
+            else:
+                right_cards = [_render_skills_card(op, right_col_w, assets, extra_h=inc)]
+
+    mid_left_h = _col_height(left_cards)
+    mid_right_h = _col_height(right_cards)
     mid_h = max(mid_left_h, mid_right_h)
 
     bottom_cards: List[Image.Image] = []
+    spec_card = _render_special_talents_card(op, special_talents, INNER_W)
+    if spec_card is not None:
+        bottom_cards.append(spec_card)
     mod_card = _render_modules_card(op, INNER_W, assets)
     if mod_card is not None:
         bottom_cards.append(mod_card)
@@ -984,8 +1391,9 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
         canvas.alpha_composite(c, (MARGIN, ly))
         ly += c.height + CARD_GAP
     ry = y
+    rx_col = MARGIN + left_col_w + COL_GAP
     for c in right_cards:
-        canvas.alpha_composite(c, (MARGIN + LEFT_W + COL_GAP, ry))
+        canvas.alpha_composite(c, (rx_col, ry))
         ry += c.height + CARD_GAP
     y += mid_h + CARD_GAP
 
@@ -1042,7 +1450,7 @@ def _render_compact_hero(
     art_w = 420
     portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
-        cropped = _prepare_hero_portrait(portrait, op, art_w, h, compact=True)
+        cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=True)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
 
     # 左侧信息

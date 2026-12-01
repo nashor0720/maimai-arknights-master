@@ -105,8 +105,13 @@ def draw_lines(
         cx = x
         ly = y + i * line_height
         for text, color in line:
+            if not text:
+                continue
             draw.text((cx, ly), text, font=font, fill=color, anchor="la")
-            cx += font.getlength(text)
+            adv = font.getlength(text)
+            if text[-1].isascii() and text[-1].isalnum():
+                adv = max(adv, float(font.getbbox(text, anchor="la")[2]) + 0.5)
+            cx += adv
 
 
 def wrap_plain(

@@ -1041,6 +1041,32 @@ async def test_broadcast(p) -> None:
     p.config.broadcast.group_ids = orig_ids
     print("  ✓ 关闭开播提醒后安静")
 
+    # 5c. 启动初期适配器未连接（ctx.send.image / text 返回 False 而不抛异常）：
+    #     绝不能误记为已播报，等适配器恢复后下一轮必须能自动补发
+    p.config.broadcast.group_ids = ["828684887"]
+    p._announced = {}
+    _reset_send(p)
+    orig_send_img = p.ctx.send.image
+    orig_send_txt = p.ctx.send.text
+
+    async def _fail_img(b64: str, stream_id: str = "") -> bool:
+        return False
+
+    async def _fail_txt(txt: str, stream_id: str = "") -> bool:
+        return False
+
+    p.ctx.send.image = _fail_img  # type: ignore[assignment]
+    p.ctx.send.text = _fail_txt  # type: ignore[assignment]
+    assert await p._broadcast_once(now=end - 3 * 3600) == [], "发送返回 False 时不应算播报成功"
+    assert not p._announced, f"发送失败时绝不能写入 _announced：{p._announced}"
+    p.ctx.send.image = orig_send_img  # type: ignore[assignment]
+    p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
+    recovered = await p._broadcast_once(now=end - 3 * 3600 + 60)
+    assert recovered, "适配器恢复后下一轮应成功补发"
+    assert p._announced, "补发成功后应记录去重状态"
+    p.config.broadcast.group_ids = orig_ids
+    print("  ✓ 适配器未就绪（send 返回 False）时不吞去重状态，恢复后自动补发")
+
     # 6. 关掉总开关就什么都不做
     p.config.broadcast.enabled = False
     p._announced = {}
@@ -1058,6 +1084,51 @@ async def test_broadcast(p) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def test_single_char_and_followup_suppression(p) -> None:
+    """验证单字干员/单字材料识别（如「芬数值」「去哪里刷糖」）及插件发图后拦截宿主追评回复。"""
+    p._op_names_1char.update({"芬", "黍", "令", "望", "余", "年", "黑", "W", "w"})
+    p._item_names_1char.update({"糖", "碳"})
+    p._item_names.update({"糖组", "代糖", "碳素"})
+
+    # 1. 单字干员自然语言识别（直击钩子并 abort，绝不漏进大模型）
+    assert p._parse_natural("芬数值") == ("operator", {"name": "芬", "quiet": True})
+    assert p._parse_natural("看看黍的面板") == ("operator", {"name": "黍", "quiet": True})
+    assert p._parse_natural("令y模") == ("module", {"op": "令", "selector": "y", "quiet": True})
+    assert p._parse_natural("黍3技能是什么") == ("skill", {"op": "黍", "selector": "3", "quiet": True})
+    assert p._parse_natural("W数值") == ("operator", {"name": "W", "quiet": True})
+
+    # 2. 单字干员在日常复合词里绝不误触
+    for non_ark in ("期望数值是多少", "剩余属性点", "指令面板", "今年面板数据", "暗黑属性", "如果是空的话面板会变吗"):
+        assert p._parse_natural(non_ark) is None, f"{non_ark!r} 不该误触单字干员：{p._parse_natural(non_ark)}"
+    print("  ✓ 单字干员识别（芬/黍/令/W）且日常复合词不误触")
+
+    # 3. 单字材料识别（「去哪里刷糖」直击钩子，「刷糖组」优先最长匹配，「刷糖果」不误触）
+    assert p._parse_natural("去哪里刷糖") == ("drop", {"item": "糖"})
+    assert p._parse_natural("碳在哪刷") == ("drop", {"item": "碳"})
+    assert p._parse_natural("去哪里刷糖组") == ("drop", {"item": "糖组"})
+    assert p._parse_natural("去哪里刷糖果") is None
+    assert p._parse_natural("无糖可乐在哪里买") is None
+    print("  ✓ 单字材料识别（糖/碳）且复合词优先级与排除表正常")
+
+    # 4. 即使经由 @Tool 发图，也会注册会话级回复拦截并在下一条普通消息到来时自动解除
+    sess = "sess-suppress-check"
+    p._suppress_followup_reply(sess, ttl=15.0)
+    # 插件自身通过 maisaka.reply.generate 发起的活动播报（request_type=plugin.replyer）必须放行
+    allow_plugin = await p.suppress_followup_reply(session_id=sess, request_type="plugin.replyer")
+    assert allow_plugin is None, allow_plugin
+    # 宿主聊天回复器（request_type=maisaka.replyer）必须被 abort 拦截（且多次重试同样拦截）
+    blocked_1 = await p.suppress_followup_reply(session_id=sess, request_type="maisaka.replyer")
+    blocked_2 = await p.suppress_followup_reply(session_id=sess, request_type="maisaka.replyer")
+    assert isinstance(blocked_1, dict) and blocked_1.get("action") == "abort", blocked_1
+    assert isinstance(blocked_2, dict) and blocked_2.get("action") == "abort", blocked_2
+    # 新一条非插件查询消息进入后，立即解除该会话的拦截，恢复正常对话
+    passthrough = await call_hook(p, "今天晚饭吃什么好呢", session=sess)
+    assert passthrough is None
+    after_normal = await p.suppress_followup_reply(session_id=sess, request_type="maisaka.replyer")
+    assert after_normal is None, after_normal
+    print("  ✓ @Tool 发图后拦截同轮多余文字回复，新普通消息自动恢复")
+
+
 async def main(argv) -> int:
     quick = "quick" in argv
     p = make_plugin()
@@ -1065,7 +1136,8 @@ async def main(argv) -> int:
 
     cases = [test_config, test_tools_registered, test_usage_help, test_removed_features,
              test_prefix_and_group, test_access, test_schema_labels, test_keyword_reply,
-             test_auto_sync, test_fuzzy_item, test_natural_language, test_riic_removed,
+             test_auto_sync, test_fuzzy_item, test_natural_language,
+             test_single_char_and_followup_suppression, test_riic_removed,
              test_broadcast]
     if not quick:
         cases += [test_operator, test_no_double_send, test_drop, test_drop_rules,
