@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.arkmaster.arknights-master",
-  "version": "2.6.3",
+  "version": "2.6.4",
   "name": "憧憬成为明日方舟糕手",
   "description": "明日方舟群聊助手：查干员面板/技能/模组卡、敌人属性与机制卡、材料刷取推荐、公招截图识图、版本日历与活动提醒，自带回复延迟和黑白名单。",
   "author": {

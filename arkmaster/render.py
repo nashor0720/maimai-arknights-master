@@ -232,6 +232,66 @@ def _skill_progression(sk) -> List[str]:
 # ------------------------------------------------------------------ 1. Hero 顶栏
 
 
+def _prepare_hero_portrait(
+    portrait: Image.Image,
+    op,
+    art_w: int,
+    h: int,
+    *,
+    compact: bool = False,
+) -> Image.Image:
+    """裁切并渐隐 Hero 右侧立绘。
+
+    - 有精二立绘（4★~6★）：原图含大面积背景特效，沿用半身居中偏上取景；
+    - 无精二立绘（1★~3★ 等）：原图为紧贴头顶裁切的角色全身立绘/小车图，镜头上移留出头顶呼吸空间，
+      避免切掉头顶、兔耳或帽檐。
+    """
+    src = portrait.convert("RGBA")
+    has_e2 = "e2" in (getattr(op, "elite", None) or {})
+
+    if has_e2:
+        scale = max(art_w / max(1, src.width), (h * (1.45 if compact else 1.18)) / max(1, src.height))
+        nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
+        resized = src.resize((nw, nh), Image.LANCZOS)
+        cx = max(0, (nw - art_w) // 2)
+        cy = max(0, int((nh - h) * (0.14 if compact else 0.16)))
+        layer = resized.crop((cx, cy, cx + art_w, cy + h))
+    else:
+        top_pad = 10 if compact else 14
+        layer = Image.new("RGBA", (art_w, h), (0, 0, 0, 0))
+        if src.height >= src.width * 1.15:
+            # 人形站姿全身立绘：按上半身比例缩放，头顶从 top_pad 起完整露出
+            target_h = int((h - top_pad) * (1.85 if compact else 1.65))
+            scale = min(target_h / max(1, src.height), (art_w - 24) / max(1, src.width))
+            nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
+            resized = src.resize((nw, nh), Image.LANCZOS)
+            ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 18))
+            vis_h = min(nh, h - top_pad)
+            layer.alpha_composite(resized.crop((0, 0, nw, vis_h)), (ox, top_pad))
+        else:
+            # 近方形立绘（如 1★ 支援机械小车）：完整居中放入右侧取景框
+            scale = min((art_w - 36) / max(1, src.width), (h - top_pad - 10) / max(1, src.height))
+            nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
+            resized = src.resize((nw, nh), Image.LANCZOS)
+            ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 14))
+            oy = max(top_pad, (h - nh) // 2)
+            layer.alpha_composite(resized, (ox, oy))
+
+    alpha = layer.split()[3]
+    fade = Image.new("L", (art_w, h), 255)
+    fd = ImageDraw.Draw(fade)
+    fade_w = 140 if compact else 150
+    for x in range(fade_w):
+        v = int(255 * (x / float(fade_w)) ** 1.5)
+        fd.line((x, 0, x, h), fill=v)
+    if not compact:
+        for yy in range(h - 28, h):
+            v = int(255 * (1.0 - (yy - (h - 28)) / 36.0))
+            fd.line((0, yy, art_w, yy), fill=min(255, max(0, v)))
+    layer.putalpha(ImageChops.multiply(alpha, fade))
+    return layer
+
+
 def _render_hero(op, assets: Assets) -> Image.Image:
     h = 336
     accent = _accent_for(op)
@@ -251,27 +311,11 @@ def _render_hero(op, assets: Assets) -> Image.Image:
         dd.text((20, 12), op.name_en.upper(), font=fwm, fill=(255, 255, 255, 16), anchor="la")
     hero.alpha_composite(deco, (0, 0))
 
-    # 右侧立绘（半身展示 + 左/底渐隐融合）
+    # 右侧立绘（半身展示 + 左/底渐隐融合；自动适配有无精二立绘）
     art_w = 500
     portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
-        src = portrait.convert("RGBA")
-        scale = max(art_w / max(1, src.width), (h * 1.18) / max(1, src.height))
-        nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        cx = max(0, (nw - art_w) // 2)
-        cy = max(0, int((nh - h) * 0.16))
-        cropped = resized.crop((cx, cy, cx + art_w, cy + h))
-        alpha = cropped.split()[3]
-        fade = Image.new("L", (art_w, h), 255)
-        fd = ImageDraw.Draw(fade)
-        for x in range(150):
-            v = int(255 * (x / 150.0) ** 1.5)
-            fd.line((x, 0, x, h), fill=v)
-        for yy in range(h - 28, h):
-            v = int(255 * (1.0 - (yy - (h - 28)) / 36.0))
-            fd.line((0, yy, art_w, yy), fill=min(255, max(0, v)))
-        cropped.putalpha(ImageChops.multiply(alpha, fade))
+        cropped = _prepare_hero_portrait(portrait, op, art_w, h, compact=False)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
     else:
         placeholder = Image.new("RGBA", (INNER_W, h), (0, 0, 0, 0))
@@ -994,24 +1038,11 @@ def _render_compact_hero(
     dd.text((24, h - 8), watermark, font=T.fonts().title(68), fill=(255, 255, 255, 14), anchor="ld")
     hero.alpha_composite(deco, (0, 0))
 
-    # 右侧精二立绘（居中偏上裁切 + 左缘平滑渐隐）
+    # 右侧立绘（自动适配精二大图与 1~3★ 无精二全身立绘）
     art_w = 420
     portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
-        src = portrait.convert("RGBA")
-        scale = max(art_w / max(1, src.width), (h * 1.45) / max(1, src.height))
-        nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        cx = max(0, (nw - art_w) // 2)
-        cy = max(0, int((nh - h) * 0.14))
-        cropped = resized.crop((cx, cy, cx + art_w, cy + h))
-        alpha = cropped.split()[3]
-        fade = Image.new("L", (art_w, h), 255)
-        fd = ImageDraw.Draw(fade)
-        for x in range(140):
-            v = int(255 * (x / 140.0) ** 1.5)
-            fd.line((x, 0, x, h), fill=v)
-        cropped.putalpha(ImageChops.multiply(alpha, fade))
+        cropped = _prepare_hero_portrait(portrait, op, art_w, h, compact=True)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
 
     # 左侧信息

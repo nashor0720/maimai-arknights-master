@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from PIL import Image, ImageChops, ImageDraw
 
 from . import theme as T
-from .recruit import SENIOR, TOP_SENIOR, Recruit, RecruitOp
+from .recruit import ROBOT, SENIOR, TOP_SENIOR, Recruit, RecruitOp
 
 WIDTH = 1080
 MARGIN = 22
@@ -67,17 +67,34 @@ class Combo:
         return max((op.rarity for op in self.matches), default=0)
 
     @property
+    def is_robot(self) -> bool:
+        """是否为「支援机械」1★ 小车锁定组合（需设 3:50:00）。"""
+        return self.guarantee == 1 and self.best == 1
+
+    @property
     def must(self) -> bool:
-        """保底 ≥4★ 即算「必出高星」。"""
-        return self.guarantee >= 4
+        """保底 ≥4★ 或 1★ 小车锁定均视为高价值特殊组合。"""
+        return self.guarantee >= 4 or self.is_robot
 
     @property
     def has_high(self) -> bool:
         return self.best >= 4
 
 
+def _combo_tier(c: Combo) -> int:
+    """价值排序优先级：6★ > 5★ > 4★ > 1★小车(支援机械) > 3★常规 > 2★新手。"""
+    g = c.guarantee
+    if g >= 4:
+        return g * 10
+    if c.is_robot:
+        return 35
+    if g == 3:
+        return 30
+    return g * 10
+
+
 def build_combos(recruit: Recruit, tags: Sequence[str], limit: int = 12) -> List[Combo]:
-    """枚举 1~3 个标签的所有组合，按「保底高、最高星高、候选少」排序。"""
+    """枚举 1~3 个标签的所有组合，按「保底高星 / 锁小车优先、最高星高、候选少」排序。"""
     combos: List[Combo] = []
     uniq = [t for t in dict.fromkeys(tags) if t]
     for size in (3, 2, 1):
@@ -87,7 +104,7 @@ def build_combos(recruit: Recruit, tags: Sequence[str], limit: int = 12) -> List
                 continue
             matches.sort(key=lambda o: (-o.rarity, o.name))
             combos.append(Combo(tuple(picked), matches))
-    combos.sort(key=lambda c: (-c.guarantee, -c.best, len(c.matches), -len(c.tags)))
+    combos.sort(key=lambda c: (-_combo_tier(c), -c.best, len(c.matches), -len(c.tags)))
     return combos[:limit]
 
 
@@ -131,10 +148,15 @@ def _chips(
             cx = x
             cy += h + gap
         is_gold = tag in (TOP_SENIOR, SENIOR)
+        is_robot_tag = tag == ROBOT
         if is_gold:
             bg = (74, 54, 24) if dark_surface else (253, 243, 222)
             fg = (255, 206, 98) if dark_surface else (178, 110, 20)
             outline = (245, 168, 56)
+        elif is_robot_tag:
+            bg = (24, 62, 68) if dark_surface else (226, 246, 248)
+            fg = (116, 234, 244) if dark_surface else (18, 122, 136)
+            outline = (56, 178, 192)
         else:
             bg = HERO_PANEL if dark_surface else CHIP_BG
             fg = HERO_TEXT if dark_surface else CHIP_TX
@@ -265,14 +287,32 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         d.text((MARGIN + CARD_PAD + 6, y + 26), "没有可用组合", font=f_big, fill=T.TEXT_DIM, anchor="la")
         d.text((MARGIN + CARD_PAD + 6, y + 74), "所选标签在公招池里匹配不到任何干员。", font=f_body, fill=T.TEXT_FAINT, anchor="la")
     else:
-        must = [c for c in combos if c.must]
-        hi = [c for c in combos if c.has_high]
-        label = f"必出 {best_g}★" if must else f"保底 {best_g}★"
+        must_high = [c for c in combos if c.guarantee >= 4]
+        must_robot = [c for c in combos if c.is_robot]
+        if must_high:
+            best_g = max(c.guarantee for c in must_high)
+            label = f"必出 {best_g}★"
+            stars_disp = "★" * best_g
+            dur = "建议时长 9:00:00"
+            line1 = "必出高星组合：" + "  、  ".join("+".join(c.tags) for c in must_high[:3])
+            if must_robot:
+                line1 += f"（另有小车 3:50：{'+'.join(must_robot[0].tags)}）"
+        elif must_robot:
+            label = "可锁 1★ 小车"
+            stars_disp = "★"
+            dur = "建议时长 3:50:00"
+            line1 = "支援机械组合：" + "  、  ".join("+".join(c.tags) for c in must_robot[:3]) + "（切勿拉满 9 小时）"
+        else:
+            best_g = max((c.guarantee for c in combos), default=3)
+            label = f"保底 {best_g}★"
+            stars_disp = "★" * best_g
+            dur = "建议时长 7:30:00" if best_g == 2 else "建议时长 9:00:00"
+            line1 = "暂无必出 4★+ 组合，以下组合仍有高星候选"
+
         d.text((MARGIN + CARD_PAD + 6, y + 16), label, font=f_big, fill=accent, anchor="la")
         lw = f_big.getlength(label)
-        d.text((MARGIN + CARD_PAD + 6 + lw + 14, y + 28), "★" * best_g, font=lib.get(22, 700), fill=accent, anchor="la")
+        d.text((MARGIN + CARD_PAD + 6 + lw + 14, y + 28), stars_disp, font=lib.get(22, 700), fill=accent, anchor="la")
 
-        dur = "建议时长 9:00:00" if (must or hi) else "建议时长 7:40:00"
         dw = lib.get(18, 700).getlength(dur) + 26
         d.rounded_rectangle(
             (WIDTH - MARGIN - CARD_PAD - dw, y + 18, WIDTH - MARGIN - CARD_PAD, y + 54),
@@ -283,13 +323,8 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         )
         d.text((WIDTH - MARGIN - CARD_PAD - dw / 2, y + 36), dur, font=lib.get(18, 700), fill=T.BLUE, anchor="mm")
 
-        line1 = (
-            "必出高星组合：" + "  、  ".join("+".join(c.tags) for c in must[:3])
-            if must
-            else "暂无必出 4★+ 组合，以下组合仍有高星候选"
-        )
         d.text((MARGIN + CARD_PAD + 6, y + 64), line1, font=f_body, fill=T.TEXT, anchor="la")
-        d.text((MARGIN + CARD_PAD + 6, y + 88), "提示：勾选多个标签为「且」关系；无高级资深干员时最高可出 5★",
+        d.text((MARGIN + CARD_PAD + 6, y + 88), "提示：常规高星拉满 9:00:00；支援机械锁小车设 3:50:00；无高级资深最高可出 5★",
                font=lib.get(12, 400), fill=T.TEXT_FAINT, anchor="la")
     y += verdict_h + CARD_GAP
 
@@ -318,10 +353,15 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         gc = _rarity_color(combo.guarantee)
         gx = hx + chip_col_w
         d.text((gx, ty + 20), f"{combo.guarantee}★", font=lib.get(20, 700), fill=gc, anchor="lm")
-        if combo.must or combo.has_high:
-            badge = "必出" if combo.must else f"有{combo.best}★"
+        if combo.is_robot:
+            badge = "3:50"
             bw = d.textlength(badge, font=f_badge) + 12
-            if combo.must:
+            d.rounded_rectangle((gx + 38, ty + 10, gx + 38 + bw, ty + 30), radius=6, fill=(24, 136, 152))
+            d.text((gx + 38 + bw / 2, ty + 20), badge, font=f_badge, fill=(255, 255, 255), anchor="mm")
+        elif combo.guarantee >= 4 or combo.has_high:
+            badge = "必出" if combo.guarantee >= 4 else f"有{combo.best}★"
+            bw = d.textlength(badge, font=f_badge) + 12
+            if combo.guarantee >= 4:
                 fill = gc
                 tx = (255, 255, 255)
             else:

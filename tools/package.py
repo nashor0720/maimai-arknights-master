@@ -40,6 +40,7 @@ INCLUDE_FILES = [
     "plugin.py",
     "config.example.toml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "webui.json",
 ]

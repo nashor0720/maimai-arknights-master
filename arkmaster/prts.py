@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -27,6 +28,41 @@ API = "https://prts.wiki/api.php"
 
 # 不是干员页面的常见命名空间/特殊页，解析时直接跳过
 _SKIP_TITLE_RE = re.compile(r"^(分类|模板|文件|帮助|Widget|模块|MediaWiki|特殊)[:：]")
+_ENEMY_ROLE_SUFFIX_RE = re.compile(r"[（(](?:敌方|敌人)[)）]$")
+_ENEMY_VARIANT_RE = re.compile(r"(?:S$|[（(](?:第二形态|虚像|我方)[)）])")
+_ENEMY_ADJ_PREFIX_RE = re.compile(r"^(?:最后的|不死的|伤心的|愤怒的|腐败的|失控的|觉醒的|堕落的|狂暴的|永恒的|被遗忘的)")
+
+# 玩家常用的首领/精英怪简称与外号映射
+ENEMY_NICKNAMES: Dict[str, str] = {
+    "蒸汽骑士": "“最后的蒸汽骑士”",
+    "黑蛇": "“不死的黑蛇”",
+    "科西切": "“不死的黑蛇”",
+    "大锁": "伤心的大锁",
+    "白兔": "霜星，“冬痕”",
+    "冬痕": "霜星，“冬痕”",
+    "利刃": "“皇帝的利刃”",
+    "皇帝的利刃": "“皇帝的利刃”",
+    "内卫": "“皇帝的利刃”",
+    "国度哥": "“皇帝的利刃”",
+    "血骑士": "血骑士狄开俄波利斯",
+    "狄开俄波利斯": "血骑士狄开俄波利斯",
+    "烛骑士": "烛骑士薇薇安娜",
+    "奎隆": "奎隆，摩诃萨埵权化",
+    "摩诃萨埵": "奎隆，摩诃萨埵权化",
+    "剧作家": "“剧作家”",
+    "克雷松": "克雷松，时光之沙",
+    "伊莎玛拉": "伊莎玛拉，腐化之心",
+    "大爹": "爱国者",
+    "红刀哥": "复仇者",
+    "黄刀哥": "仇恨者",
+    "杰斯顿": "杰斯顿·威廉姆斯",
+    "威廉姆斯": "杰斯顿·威廉姆斯",
+    "安多恩": "“殉道者”，安多恩",
+    "殉道者": "“殉道者”，安多恩",
+    "变形者": "“变形者集群”",
+    "阿米娅boss": "“阿米娅”，炉芯终曲",
+    "炉芯终曲": "“阿米娅”，炉芯终曲",
+}
 
 
 class PrtsError(RuntimeError):
@@ -358,33 +394,72 @@ class Prts:
             return titles
         return self._enemies or []
 
-    def find_enemy(self, query: str, threshold: float = 0.68) -> Optional[str]:
-        """在全部敌人名中精确/模糊匹配，返回 PRTS 页面标题。"""
+    def find_enemy(self, query: str, threshold: float = 0.65) -> Optional[str]:
+        """在全部敌人名中精确/简称/分段/子串/模糊匹配，返回 PRTS 页面标题。"""
         q = (query or "").strip()
         if not q:
             return None
-        q_clean = re.sub(r"[（(](?:敌方|敌人)[)）]$", "", q.strip("“”\"'")).strip()
+        q_clean = _ENEMY_ROLE_SUFFIX_RE.sub("", q.strip("“”\"'《》「」")).strip()
+        if not q_clean:
+            return None
         names = self.all_enemies()
         if not names:
             return None
+        name_set = set(names)
+
+        # 1) 常用外号/简称直达
+        alias_target = ENEMY_NICKNAMES.get(q_clean) or ENEMY_NICKNAMES.get(q_clean.lower())
+        if alias_target and alias_target in name_set:
+            return alias_target
+
+        # 2) 完整名 / 去引号名精确命中
         for n in names:
             if n == q or n.strip("“”\"'") == q_clean:
                 return n
-        # 优先匹配带「(敌方)/(敌人)」后缀的同名首领（如「泥岩」→「泥岩(敌方)」，而非「泥岩巨像」）
-        for n in names:
-            base = re.sub(r"[（(](?:敌方|敌人)[)）]$", "", n.strip("“”\"'")).strip()
-            if base.lower() == q_clean.lower():
-                return n
-        best: Tuple[float, Optional[str]] = (0.0, None)
+
+        # 3) 优先匹配带「(敌方)/(敌人)」后缀的同名首领（如「泥岩」→「泥岩(敌方)」，而非「泥岩巨像」）
         ql = q_clean.lower()
         for n in names:
-            nc = n.strip("“”\"'")
-            score = _similarity(ql, nc.lower())
-            if ql and ql in nc.lower():
-                score = max(score, 0.85 + 0.1 * (len(ql) / max(1, len(nc))))
+            base = _ENEMY_ROLE_SUFFIX_RE.sub("", n.strip("“”\"'")).strip()
+            if base.lower() == ql:
+                return n
+
+        # 4) 分段匹配 / 去定语前缀匹配 / 子串包含 / 模糊相似度打分
+        best: Tuple[float, Optional[str]] = (0.0, None)
+        ask_variant = bool(_ENEMY_VARIANT_RE.search(q))
+        for n in names:
+            nc = _ENEMY_ROLE_SUFFIX_RE.sub("", n.strip("“”\"'")).strip()
+            if not nc:
+                continue
+            ncl = nc.lower()
+            penalty = 0.08 if (not ask_variant and _ENEMY_VARIANT_RE.search(n)) else 0.0
+
+            # 逗号/中点/引号切出的独立片段（如「奎隆，摩诃萨埵权化」→「奎隆」；「“最后的蒸汽骑士”」去定语 →「蒸汽骑士」）
+            segs = [s.strip() for s in re.split(r"[，,·・“”\"'()（）\s]+", nc) if len(s.strip()) >= 2]
+            stripped_adj = _ENEMY_ADJ_PREFIX_RE.sub("", nc).strip()
+            if len(stripped_adj) >= 2 and stripped_adj != nc:
+                segs.append(stripped_adj)
+
+            score = max(_similarity(ql, ncl), difflib.SequenceMatcher(None, ql, ncl).ratio() * 0.88)
+            if any(ql == seg.lower() for seg in segs):
+                score = max(score, 0.96)
+            elif len(ql) >= 2 and ql in ncl:
+                score = max(score, 0.86 + 0.09 * (len(ql) / max(1, len(ncl))))
+            score -= penalty
             if score > best[0]:
                 best = (score, n)
         return best[1] if best[0] >= threshold else None
+
+    def recruit_pool_names(self, refresh: bool = False) -> set[str]:
+        """从 PRTS ``char_obtain`` Cargo 表读取官方公开招募干员集合（1★~6★ 全量精确池）。"""
+        rows = self.cargo(
+            "char_obtain",
+            "_pageName=cn,obtainMethod",
+            where='obtainMethod LIKE "%公开招募%"',
+            limit=500,
+            refresh=refresh,
+        )
+        return {str((r or {}).get("cn") or "").strip() for r in (rows or []) if (r or {}).get("cn")}
 
     def enemy(self, query: str) -> Enemy:
         """按名称取敌人完整数据。"""

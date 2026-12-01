@@ -34,13 +34,14 @@ TAGS: Tuple[str, ...] = (
 SENIOR = "资深干员"
 TOP_SENIOR = "高级资深干员"
 ROOKIE = "新手"
+ROBOT = "支援机械"
 
-# 稀有度标签 -> 允许出现的稀有度集合
+# 互斥的特殊资质/小车标签 -> 对应锁定的唯一星级
 RARITY_GATE: Dict[str, Tuple[int, ...]] = {
     TOP_SENIOR: (6,),
     SENIOR: (5,),
-    # 公招「新手」标签会出 1★ 机器人和 2★，与 match() 里「1★ 只走新手」一致
-    ROOKIE: (1, 2),
+    ROOKIE: (2,),
+    ROBOT: (1,),
 }
 
 AVATAR_RE = re.compile(r"\{\{干员头像\|([^}|]+)")
@@ -175,6 +176,14 @@ class Recruit:
         text = self.prts.wikitext("公开招募", refresh=refresh)
         matrix, page_names = self._parse_page(text)
 
+        # 优先从 PRTS char_obtain 表读取官方精确公招池（覆盖全部 1★~6★ 公招干员，剔除联动/赠送/仅寻访干员）
+        obtain_names: set = set()
+        if hasattr(self.prts, "recruit_pool_names"):
+            try:
+                obtain_names = self.prts.recruit_pool_names(refresh=refresh)
+            except Exception:
+                obtain_names = set()
+
         pool: Dict[str, RecruitOp] = {}
         try:
             rows = self.prts.all_chars()
@@ -189,16 +198,30 @@ class Recruit:
                 rarity = int(row.get("rarity") or 0) + 1
             except (TypeError, ValueError):
                 rarity = 0
-            if rarity >= 4 and cn not in page_names:
-                continue  # 4★+ 只有页面收录的才在公招池
+            if obtain_names:
+                if cn not in obtain_names and cn not in page_names:
+                    continue
+                # 1★~3★ 严格以 char_obtain 公招池为准，防止混入联动小车（U-Official/虎狼丸等）或仅寻访三星（卡缇等）
+                if rarity <= 3 and cn not in obtain_names:
+                    continue
+            else:
+                # 离线兜底：1★ 与 4★+ 必须在「公开招募」页面出现过
+                if (rarity == 1 or rarity >= 4) and cn not in page_names:
+                    continue
+
+            # 完整拼接 TAG：职业 + 站位（近战位/远程位） + 词缀标签
             tags: List[str] = []
-            for tag in [row.get("profession", "")] + (row.get("tag") or "").split():
+            raw_tags = [row.get("profession", ""), row.get("position", "")] + (row.get("tag") or "").split()
+            if cn in matrix and matrix[cn].tags:
+                raw_tags.extend(matrix[cn].tags)
+            for tag in raw_tags:
                 tag = tag.strip()
                 if tag and tag not in tags:
                     tags.append(tag)
+
             op = RecruitOp(
                 name=cn,
-                tags=tags or (matrix.get(cn).tags if cn in matrix else []),
+                tags=tags,
                 rarity=rarity,
                 profession=row.get("profession", ""),
                 position=row.get("position", ""),
@@ -206,8 +229,6 @@ class Recruit:
             )
             if cn in matrix:
                 op.locked = matrix[cn].locked
-                if matrix[cn].tags:
-                    op.tags = matrix[cn].tags  # 官方 TAG 优先
             pool[cn] = op
 
         # 页面提到但 chara 里没有的（极少数），用页面数据补齐
@@ -228,14 +249,17 @@ class Recruit:
 
     # ---------- 计算 ----------
     def _gate(self, tags: Sequence[str]) -> Optional[Tuple[int, ...]]:
-        # 可能同时出现多个稀有度标签（如「资深」+「高级资深」）。取并集，
-        # 与 _max_rarity 的「有高级资深就到 6★」口径一致，避免只取第一个标签
-        # 结果依赖标签顺序、把 6★ 误过滤掉。
-        gates = [RARITY_GATE[tag] for tag in tags if tag in RARITY_GATE]
-        if not gates:
+        """检查特殊星级标签（高资=6★、资深=5★、新手=2★、支援机械=1★）。
+
+        游戏内单个干员不可能同时属于两个不同星级，因此若同时勾选了两个互斥星级标签
+        （如「高级资深干员 + 资深干员」或「新手 + 支援机械」），必有一项被划掉，作为不划签组合返回空。
+        """
+        hit_gates = [RARITY_GATE[tag] for tag in dict.fromkeys(tags) if tag in RARITY_GATE]
+        if not hit_gates:
             return None
-        merged: Tuple[int, ...] = tuple(sorted({r for g in gates for r in g}))
-        return merged
+        if len(hit_gates) > 1:
+            return ()
+        return hit_gates[0]
 
     @staticmethod
     def _max_rarity(tags: Sequence[str]) -> int:
@@ -245,20 +269,27 @@ class Recruit:
         return 5
 
     def match(self, tags: Sequence[str]) -> List[RecruitOp]:
-        sel = [t for t in tags if t in TAGS]
+        sel = [t for t in dict.fromkeys(tags) if t in TAGS]
         if not sel:
             return []
         gate = self._gate(sel)
-        base = [t for t in sel if t not in RARITY_GATE]
+        if gate == ():
+            return []
+        # 新手与支援机械本身也写在干员的 op.tags 里，高资/资深则由星级决定
+        base = [t for t in sel if t not in (TOP_SENIOR, SENIOR)]
         cap = self._max_rarity(sel)
         out: List[RecruitOp] = []
         for op in self.pool().values():
             if not all(t in op.tags for t in base):
                 continue
-            if gate is not None and op.rarity not in gate:
-                continue
-            if op.rarity == 1 and ROOKIE not in sel:
-                continue  # 1★ 机器人只走「新手」或纯随机，不参与常规标签匹配
+            if gate is not None:
+                if op.rarity not in gate:
+                    continue
+            else:
+                # 常规 9:00:00 招募（未选高资/资深/新手/支援机械）：
+                # 仅可能出现 3★~5★（1★ 小车仅在选「支援机械」时展示，2★ 仅在选「新手」时展示）
+                if op.rarity < 3 or op.rarity > cap:
+                    continue
             if op.rarity and op.rarity > cap:
                 continue
             out.append(op)
@@ -266,12 +297,17 @@ class Recruit:
         return out
 
     def evaluate(self, tags: Sequence[str]) -> Evaluation:
-        sel = [t for t in tags if t in TAGS]
+        sel = [t for t in dict.fromkeys(tags) if t in TAGS]
         matches = self.match(sel)
         ev = Evaluation(tags=list(sel), matches=matches)
         if matches:
             ev.guaranteed_rarity = min((op.rarity for op in matches if op.rarity), default=0)
-            ev.duration = "9:00:00" if ev.guaranteed_rarity >= 4 else "3:50:00"
+            if ev.guaranteed_rarity == 1:
+                ev.duration = "3:50:00"
+            elif ev.guaranteed_rarity == 2:
+                ev.duration = "7:30:00"
+            else:
+                ev.duration = "9:00:00"
         return ev
 
     def guaranteed(

@@ -37,11 +37,12 @@ if str(_HERE) not in sys.path:  # 保证 arkmaster 包可导入
     sys.path.insert(0, str(_HERE))
 
 from arkmaster.net import atomic_write_text as _atomic_write_text  # noqa: E402
+from arkmaster.prts import ENEMY_NICKNAMES  # noqa: E402
 from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.3"
+CONFIG_VERSION = "2.6.4"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -74,6 +75,24 @@ _INTENT_ENEMY_MECHANIC_WORDS = (
 # 当名字同时是干员和敌人（如泥岩、塔露拉、W）时，出现以下词优先走敌人卡
 _INTENT_ENEMY_HINTS = ("敌人", "敌方", "boss", "BOSS", "Boss", "首领", "领袖")
 _ENEMY_SUFFIX_RE = re.compile(r"[（(](?:敌方|敌人)[)）]$")
+_ENEMY_VARIANT_RE = re.compile(r"(?:S$|[（(](?:第二形态|虚像|我方)[)）])")
+_ENEMY_ADJ_PREFIX_RE = re.compile(r"^(?:最后的|不死的|伤心的|愤怒的|腐败的|失控的|觉醒的|堕落的|狂暴的|永恒的|被遗忘的)")
+# 切分复合敌人名时跳过的泛用词根，避免「精锐」「士兵」「骑士」单词泛化误匹配
+_GENERIC_ENEMY_SEGMENTS = frozenset({
+    "精锐", "组长", "学徒", "士兵", "佣兵", "猎狗", "源石虫", "无人机", "术师", "射手", "队长",
+    "干员", "骑士", "战士", "卫兵", "刺客", "暴徒", "幽灵", "宿主", "信徒", "工匠", "守卫",
+    "第一形态", "第二形态", "虚像", "我方", "敌方", "敌人", "碎片", "集群", "权化",
+})
+_ENEMY_QUERY_NOISE = (
+    "技能机制", "打法机制", "免疫什么", "怕什么", "是什么", "怎么打", "敌人卡", "数据卡", "资料卡",
+    "满级面板", "满级属性", "帮我看看", "帮我看", "我想知道", "请问一下", "请问", "看一下", "看下", "看看",
+    "查一下", "查下", "查查", "查询", "明日方舟", "方舟", "敌人", "敌方", "首领", "领袖",
+    "BOSS", "Boss", "boss", "机制", "阶段", "抗性", "数值", "面板", "属性", "卡片", "的", "吗", "呢", "啊",
+)
+_NON_ARK_SUBJECTS = frozenset({
+    "公司", "考核", "游戏", "匹配", "身体", "深渊", "上半", "下半", "怪物", "这关", "那关",
+    "这个", "那个", "什么", "今天", "工作", "第一", "第二", "第三", "系统", "抽卡", "保底",
+})
 # 与日常高频普通名词重合的二字敌人名：自然语言需带明确「机制/抗性/敌人/方舟」语境才触发，避免误伤「文档属性」等日常对话
 _COMMON_NOUN_ENEMIES = frozenset({
     "文档", "士兵", "信标", "幽灵", "妖怪", "墓碑", "中点", "余音", "唤醒", "圆仔", "太公", "威龙", "圣徒", "坚冰", "喷口",
@@ -1391,7 +1410,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             except Exception:
                 enemies = []
             enemy_map: Dict[str, str] = {}
-            for title in enemies or []:
+            enemy_list = list(enemies or [])
+            enemy_set = set(enemy_list)
+            # 先处理常规本体名称，再处理 S / 第二形态 等变体，保证简称优先指向本体（如「蒸汽骑士」→「“最后的蒸汽骑士”」而非「蒸汽骑士S」）
+            ordered_enemies = sorted(enemy_list, key=lambda x: (1 if _ENEMY_VARIANT_RE.search(str(x)) else 0))
+            for title in ordered_enemies:
                 t = str(title or "").strip()
                 if not t:
                     continue
@@ -1404,6 +1427,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 base = _ENEMY_SUFFIX_RE.sub("", cleaned).strip()
                 if base and base != cleaned and (len(base) >= 2 or base.upper() == "W"):
                     enemy_map.setdefault(base, t)
+                # 去定语前缀简称（如「“最后的蒸汽骑士”」→「蒸汽骑士」，「“不死的黑蛇”」→「黑蛇」）
+                stripped_adj = _ENEMY_ADJ_PREFIX_RE.sub("", base).strip()
+                if len(stripped_adj) >= 2 and stripped_adj != base and stripped_adj not in _GENERIC_ENEMY_SEGMENTS:
+                    enemy_map.setdefault(stripped_adj, t)
+                # 逗号/中点/引号分段简称（如「奎隆，摩诃萨埵权化」→「奎隆」「摩诃萨埵权化」，「“殉道者”，安多恩」→「安多恩」）
+                for seg in re.split(r"[，,·・“”\"'()（）]+", base):
+                    seg = seg.strip()
+                    if len(seg) >= 2 and seg not in _GENERIC_ENEMY_SEGMENTS:
+                        enemy_map.setdefault(seg, t)
+            # 注入社区常用外号/简称（仅当目标存在于 PRTS 敌人库时生效）
+            for alias, target in ENEMY_NICKNAMES.items():
+                if target in enemy_set:
+                    enemy_map[alias] = target
             if enemy_map:
                 self._enemy_names = enemy_map
 
@@ -2279,6 +2315,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             enemy_name, enemy_known = self._extract_enemy_name(body)
             if enemy_known:
                 return "enemy", {"name": enemy_name}
+            try:
+                fuzzy_enemy = self.svc.prts.find_enemy(name or body, threshold=0.72)
+            except Exception:
+                fuzzy_enemy = None
+            if fuzzy_enemy:
+                return "enemy", {"name": fuzzy_enemy}
         return "operator", {"name": name or body}
 
     def _extract_operator_name(self, text: str) -> Tuple[str, bool]:
@@ -2399,13 +2441,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return "", False
 
     def _parse_enemy_natural(self, raw: str) -> Optional[Dict[str, Any]]:
-        """识别敌人查询：与干员卡同等严格，额外支持「机制」触发词（如「爱国者的机制是什么」）。"""
-        enemy_name, enemy_known = self._extract_enemy_name(raw)
-        if not enemy_known:
-            return None
+        """识别敌人查询：与干员卡同等严格，额外支持「机制」触发词与简称/部分名模糊匹配。"""
         has_mech = any(w in raw for w in _INTENT_ENEMY_MECHANIC_WORDS)
         has_data = _has_data_intent(raw)
         if not (has_mech or has_data):
+            return None
+
+        enemy_name, enemy_known = self._extract_enemy_name(raw)
+        # 若内存简称未直接命中，但带有明确敌人/机制查询词（如「摩诃萨埵的机制是什么」），抠出主体走模糊匹配
+        if not enemy_known and (has_mech or any(w in raw for w in _INTENT_ENEMY_HINTS) or "敌人卡" in raw):
+            subj = raw
+            for w in _ENEMY_QUERY_NOISE:
+                subj = subj.replace(w, "")
+            subj = re.sub(r"[\s，。！？、,.!?：:；;\"'“”‘’()（）【】\[\]《》「」]+", "", subj)
+            if 2 <= len(subj) <= 12 and subj not in _NON_ARK_SUBJECTS and not any(bad in subj for bad in _NON_ARK_SUBJECTS):
+                try:
+                    hit = self.svc.prts.find_enemy(subj, threshold=0.78)
+                except Exception:
+                    hit = None
+                if hit:
+                    enemy_name, enemy_known = hit, True
+
+        if not enemy_known:
             return None
         enemy_base = _ENEMY_SUFFIX_RE.sub("", enemy_name).strip("“”\"'").strip()
         # 与日常高频普通名词重合的二字敌人名（如「文档」），仅在带机制/抗性或明确方舟/敌人语境时触发

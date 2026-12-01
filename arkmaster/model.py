@@ -470,10 +470,10 @@ def parse_enemy(wikitext: str, page_name: str = "") -> Enemy:
                 continue
             sp_init = wt.strip_markup(merged.get(f"技能{si}初始", ""))
             sp_cost = wt.strip_markup(merged.get(f"技能{si}消耗", ""))
-            # PRTS 用 9999 表示被动/不可常规充能
-            if sp_init in ("9999", "99999"):
+            # PRTS 用 9999 / / / - 表示被动或特定血线触发、不走常规技力充能
+            if sp_init in ("9999", "99999", "/", "-", "—", "无"):
                 sp_init = ""
-            if sp_cost in ("9999", "99999"):
+            if sp_cost in ("9999", "99999", "/", "-", "—", "无"):
                 sp_cost = ""
             skills.append(EnemySkill(name=sname or f"技能 {si + 1}", desc=sdesc, sp_init=sp_init, sp_cost=sp_cost))
 

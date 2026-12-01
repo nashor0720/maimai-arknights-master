@@ -676,9 +676,15 @@ class ArkService:
         img = recruit_render.render_recruit(tags, combos, assets=assets)
         detail = recruit_render.to_png_bytes(img, max_width)
         top = combos[0]
-        must = [c for c in combos if c.must]
-        if must:
-            head = f"识别到 {len(tags)} 个标签，有必出组合：{'、'.join('+'.join(c.tags) for c in must[:3])}（{top.guarantee}★ 起）"
+        must_high = [c for c in combos if c.guarantee >= 4]
+        must_robot = [c for c in combos if c.is_robot]
+        if must_high:
+            best_g = max(c.guarantee for c in must_high)
+            head = f"识别到 {len(tags)} 个标签，有必出组合：{'、'.join('+'.join(c.tags) for c in must_high[:3])}（{best_g}★ 起，设 9:00:00）"
+            if must_robot:
+                head += f"；另可锁 1★ 小车：{'+'.join(must_robot[0].tags)}（设 3:50:00）"
+        elif must_robot:
+            head = f"识别到 {len(tags)} 个标签，可锁 1★ 支援机械：{'、'.join('+'.join(c.tags) for c in must_robot[:3])}（建议时长 3:50:00）"
         else:
             best = max(c.best for c in combos)
             head = f"识别到 {len(tags)} 个标签：{'、'.join(tags)}。保底 {top.guarantee}★，最高可出 {best}★"
