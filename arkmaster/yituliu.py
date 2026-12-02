@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import net
 
 BASE = "https://backend.yituliu.cn"
+_LOG = logging.getLogger(__name__)
 
 
 class Yituliu:
@@ -29,8 +31,11 @@ class Yituliu:
         self.ttl = ttl
         self._lock = threading.Lock()
         self._stages: Optional[List[Dict[str, Any]]] = None
+        self._stages_ts: float = 0.0
         self._values: Optional[Dict[str, Dict[str, Any]]] = None
+        self._values_ts: float = 0.0
         self._values_sample: Optional[int] = None  # _values 对应的 sample_size
+        self._stale_hits: int = 0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
@@ -67,26 +72,30 @@ class Yituliu:
 
     # ------------------------------------------------------------ 关卡
     def stages(self, refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._stages is not None:
+                if self._stages is not None and now - self._stages_ts <= self.ttl:
                     return self._stages
         data = None if refresh else self._read("stages")
         if data is None:
             try:
-                payload = net.fetch_json(f"{BASE}/stage/info", timeout=60)
+                payload = net.fetch_json(f"{BASE}/stage/info", timeout=25)
                 if isinstance(payload, dict):
                     data = payload.get("data") or []
                 else:
                     data = payload
                 self._write("stages", data)
-            except Exception:
+            except Exception as exc:
                 stale = self._read("stages", allow_stale=True)
                 if stale is None:
                     raise
+                self._stale_hits += 1
+                _LOG.warning("一图流关卡表拉取失败，降级使用旧缓存：%s", exc)
                 data = stale
         with self._lock:
             self._stages = data if isinstance(data, list) else []
+            self._stages_ts = time.time()
             return self._stages
 
     def zone_names(self) -> Dict[str, str]:
@@ -107,26 +116,33 @@ class Yituliu:
         都用默认值）能直接复用；只有请求了不同的取样量才重拉，避免两套数据互相覆盖。
         """
         sample_size = max(50, int(sample_size))
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._values is not None and self._values_sample == sample_size:
+                if (
+                    self._values is not None
+                    and self._values_sample == sample_size
+                    and now - self._values_ts <= self.ttl
+                ):
                     return self._values
         name = f"values_{sample_size}"
         data = None if refresh else self._read(name)
         if data is None:
             try:
                 payload = net.fetch_json(
-                    f"{BASE}/item/v7/value", data={"sampleSize": sample_size}, timeout=60
+                    f"{BASE}/item/v7/value", data={"sampleSize": sample_size}, timeout=25
                 )
                 if isinstance(payload, dict) and payload.get("code") == 200:
                     data = payload.get("data") or []
                 else:
                     raise RuntimeError(f"一图流材料价值接口返回异常：{str(payload)[:200]}")
                 self._write(name, data)
-            except Exception:
+            except Exception as exc:
                 stale = self._read(name, allow_stale=True)
                 if stale is None:
                     raise
+                self._stale_hits += 1
+                _LOG.warning("一图流材料估值拉取失败，降级使用旧缓存：%s", exc)
                 data = stale
         idx: Dict[str, Dict[str, Any]] = {}
         for row in data or []:
@@ -141,6 +157,7 @@ class Yituliu:
             }
         with self._lock:
             self._values = idx
+            self._values_ts = time.time()
             self._values_sample = sample_size
         return idx
 
@@ -148,15 +165,21 @@ class Yituliu:
         vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
         if item_name in vals:
             return vals[item_name]
-        if not item_name:
+        if not item_name or len(item_name) < 2:
             return None
-        # 兜底子串匹配：候选按名称长度升序，取最短的那个（「源岩」命中「固源岩」
-        # 而非「固源岩组」），避免依赖 dict 插入顺序返回不相干材料。
-        cands = [(name, v) for name, v in vals.items() if item_name in name]
+        # 兜底子串匹配（仅对 ≥2 字名称启用）：候选按名称长度升序，取最短的那个（「源岩」命中「固源岩」
+        # 而非「固源岩组」），避免单字查询词或单字材料名引发错配。
+        cands = [(name, v) for name, v in vals.items() if len(name) >= 2 and item_name in name]
         if cands:
             cands.sort(key=lambda pair: len(pair[0]))
             return cands[0][1]
         return None
+
+    @staticmethod
+    def _ap_val(v: Dict[str, Any]) -> float:
+        # 严格使用等效理智价值 itemValueAp，缺项返回 0.0，绝不静默混用另一口径的 itemValue
+        ap = float(v.get("itemValueAp") or 0.0)
+        return ap if ap > 0 else 0.0
 
     # ------------------------------------------------------------ 关卡性价比
     def stage_efficiency(
@@ -176,7 +199,7 @@ class Yituliu:
             v = vals.get(name)
             if not v or rate <= 0:
                 continue
-            total += v["itemValue"] * rate
+            total += self._ap_val(v) * rate
         if ap_cost <= 0:
             return 0.0
         return total / ap_cost
@@ -187,7 +210,7 @@ class Yituliu:
         limit: int = 10,
         sample_size: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """批量算关卡性价比。
+        """批量算关卡性价比（统一按等效理智价值 ``itemValueAp`` 计算）。
 
         :param stage_drops: ``[(stageId, apCost, [(材料名, 掉率)])]``
         """
@@ -199,7 +222,7 @@ class Yituliu:
                 v = vals.get(name)
                 if not v:
                     continue
-                total += v["itemValue"] * rate
+                total += self._ap_val(v) * rate
             if ap <= 0 or total <= 0:
                 continue
             out.append({

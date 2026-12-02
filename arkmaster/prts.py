@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -25,6 +26,7 @@ from . import net
 from .model import Enemy, Operator, parse_enemy, parse_operator
 
 API = "https://prts.wiki/api.php"
+_LOG = logging.getLogger(__name__)
 
 # 不是干员页面的常见命名空间/特殊页，解析时直接跳过
 _SKIP_TITLE_RE = re.compile(r"^(分类|模板|文件|帮助|Widget|模块|MediaWiki|特殊)[:：]")
@@ -83,9 +85,22 @@ class Prts:
         self._mem_ts: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._chars: Optional[List[Dict[str, Any]]] = None
+        self._chars_ts: float = 0.0
         self._enemies: Optional[List[str]] = None
+        self._enemies_ts: float = 0.0
+        self._stale_hits: int = 0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+
+    def clear_memory(self) -> None:
+        """清空进程内 PRTS 缓存（用于配置重建或插件卸载时回收内存）。"""
+        with self._lock:
+            self._mem.clear()
+            self._mem_ts.clear()
+            self._chars = None
+            self._chars_ts = 0.0
+            self._enemies = None
+            self._enemies_ts = 0.0
 
     # ------------------------------------------------------------ 底层
     def _cache_path(self, key: str) -> Optional[str]:
@@ -94,50 +109,68 @@ class Prts:
         h = hashlib.sha1(key.encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, "prts", h[:2], h + ".json")
 
-    def _cache_read(self, key: str, allow_stale: bool = False) -> Any:
-        """读缓存。``allow_stale=True`` 时连过期项也返回（仅用于网络失败兜底）。
+    def _effective_ttl(self, max_age: Optional[float] = None) -> float:
+        if max_age is None:
+            return self.ttl
+        return min(self.ttl, max(0.0, float(max_age)))
 
-        注意：这里不能用同一个开关表达「强制刷新」。强制刷新意味着**跳过**缓存
-        直接走网络，而 ``allow_stale`` 意味着**接受**旧缓存；两者语义相反，
-        已拆成 :meth:`api` / :meth:`wikitext` 的 ``refresh`` 参数。
+    def _cache_read(
+        self,
+        key: str,
+        allow_stale: bool = False,
+        max_age: Optional[float] = None,
+    ) -> Any:
+        """读缓存。``allow_stale=True`` 时连过期项也返回（仅用于网络失败或禁网兜底）。
+
+        ``max_age`` 允许上层（如 30 分钟刷新的版本日历）按更短的新鲜度要求校验缓存，
+        避免被 PRTS 默认 7 天 TTL 架空。
         """
+        eff_ttl = self._effective_ttl(max_age)
+        now = time.time()
         with self._lock:
             ts = self._mem_ts.get(key)
-            if ts is not None and (allow_stale or time.time() - ts <= self.ttl):
+            if ts is not None and (allow_stale or now - ts <= eff_ttl):
                 return self._mem[key]
         path = self._cache_path(key)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
+                blob_ts = float(blob.get("ts", 0) or 0.0)
+                if allow_stale or now - blob_ts <= eff_ttl:
                     with self._lock:
                         self._mem[key] = blob["data"]
-                        self._mem_ts[key] = blob.get("ts", 0)
+                        self._mem_ts[key] = blob_ts
                     return blob["data"]
             except Exception:
                 pass
         return None
 
     def _cache_write(self, key: str, data: Any) -> None:
+        now = time.time()
         with self._lock:
             self._mem[key] = data
-            self._mem_ts[key] = time.time()
+            self._mem_ts[key] = now
         path = self._cache_path(key)
         if not path:
             return
         try:
-            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
+            net.atomic_write_text(path, json.dumps({"ts": now, "data": data}, ensure_ascii=False))
         except Exception:
             pass
 
-    def api(self, params: Dict[str, Any], cache_key: Optional[str] = None,
-            refresh: bool = False) -> Dict[str, Any]:
+    def api(
+        self,
+        params: Dict[str, Any],
+        cache_key: Optional[str] = None,
+        refresh: bool = False,
+        max_age: Optional[float] = None,
+    ) -> Dict[str, Any]:
         params = dict(params)
         params.setdefault("format", "json")
         key = cache_key or (API + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False))
         if not refresh:
-            hit = self._cache_read(key)
+            hit = self._cache_read(key, max_age=max_age)
             if hit is not None:
                 return hit
         try:
@@ -145,6 +178,8 @@ class Prts:
         except Exception as exc:
             stale = self._cache_read(key, allow_stale=True)
             if stale is not None:
+                self._stale_hits += 1
+                _LOG.warning("PRTS API 请求失败（key=%s），降级使用旧缓存：%s", key[:60], exc)
                 return stale
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
         self._cache_write(key, data)
@@ -184,10 +219,15 @@ class Prts:
         return None
 
     # ------------------------------------------------------------ wikitext
-    def wikitext(self, page: str, refresh: bool = False) -> str:
+    def wikitext(
+        self,
+        page: str,
+        refresh: bool = False,
+        max_age: Optional[float] = None,
+    ) -> str:
         key = f"wikitext:{page}"
         if not refresh:
-            hit = self._cache_read(key)
+            hit = self._cache_read(key, max_age=max_age)
             if isinstance(hit, str) and hit:
                 return hit
         params = {
@@ -202,6 +242,8 @@ class Prts:
         except Exception as exc:
             stale = self._cache_read(key, allow_stale=True)
             if isinstance(stale, str) and stale:
+                self._stale_hits += 1
+                _LOG.warning("PRTS 页面 %s 拉取失败，降级使用旧缓存：%s", page, exc)
                 return stale
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
         if "error" in data:
@@ -214,7 +256,8 @@ class Prts:
 
     # ------------------------------------------------------------ Cargo
     def cargo(self, tables: str, fields: str, where: str = "", limit: int = 50,
-              order_by: str = "", group_by: str = "", refresh: bool = False) -> List[Dict[str, Any]]:
+              order_by: str = "", group_by: str = "", refresh: bool = False,
+              max_age: Optional[float] = None) -> List[Dict[str, Any]]:
         params = {
             "action": "cargoquery",
             "tables": tables,
@@ -227,7 +270,7 @@ class Prts:
             params["order_by"] = order_by
         if group_by:
             params["group_by"] = group_by
-        data = self.api(params, refresh=refresh)
+        data = self.api(params, refresh=refresh, max_age=max_age)
         if "error" in data:
             raise PrtsError(f"PRTS Cargo 查询失败：{data['error'].get('info')}")
         return [row.get("title", {}) for row in data.get("cargoquery", []) or []]
@@ -235,9 +278,10 @@ class Prts:
     # ------------------------------------------------------------ 干员
     def all_chars(self, refresh: bool = False) -> List[Dict[str, Any]]:
         """全部干员索引（Cargo chara 表），用于绰号/模糊匹配。"""
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._chars is not None:
+                if self._chars is not None and now - self._chars_ts <= self.ttl:
                     return self._chars
         try:
             rows = self.cargo(
@@ -251,6 +295,7 @@ class Prts:
         with self._lock:
             if rows:
                 self._chars = rows
+                self._chars_ts = time.time()
             return self._chars or []
 
     def find_char(self, query: str, threshold: float = 0.62) -> Optional[str]:
@@ -285,7 +330,7 @@ class Prts:
     def operator(self, query: str) -> Operator:
         """按名字（支持绰号）取干员完整数据。"""
         tried: List[str] = []
-        for title in self._candidate_titles(query):
+        for title in self._iter_candidate_titles(query):
             if title in tried:
                 continue
             tried.append(title)
@@ -301,28 +346,54 @@ class Prts:
             raise PrtsError(f"没找到干员「{query}」，可以试试全名或常用绰号。")
         raise PrtsError(f"没找到干员「{query}」的数据（试过：{'、'.join(tried[:3])}）。")
 
-    def _candidate_titles(self, query: str) -> List[str]:
-        """把用户输入拆成一串「可能就是干员页」的候选标题。"""
+    def _iter_candidate_titles(self, query: str):
+        """惰性生成候选干员标题。
+
+        若输入已精确命中 ``all_chars()`` 中的官方代号（中/英/日），先直接返回并跳过
+        ``resolve()`` 重定向网络请求（冷缓存可省 3~5 秒）；仅当直达失败时才继续走
+        ``resolve()`` 与模糊匹配兜底。
+        """
         query = (query or "").strip()
         if not query:
-            return []
-        out: List[str] = []
+            return
+        chars = self.all_chars() or []
+        ql = query.lower()
+        exact_cn: Optional[str] = None
+        for row in chars:
+            cn = (row.get("cn") or "").strip()
+            if not cn:
+                continue
+            if (
+                cn == query
+                or cn.lower() == ql
+                or (row.get("en") or "").strip().lower() == ql
+                or (row.get("jp") or "").strip().lower() == ql
+            ):
+                exact_cn = cn
+                yield cn
+                break
+
+        seen = {exact_cn} if exact_cn else set()
         title = self.resolve(query)
-        if title:
-            out.append(title)
+        if title and title not in seen:
+            seen.add(title)
+            yield title
         hit = self.find_char(query)
-        if hit:
-            out.append(hit)
+        if hit and hit not in seen:
+            seen.add(hit)
+            yield hit
         # 「帮我看看逻各斯的数值」这类整句：按已知干员名做最长子串匹配
-        chars = self.all_chars()
         best = ""
-        for row in chars or []:
+        for row in chars:
             cn = (row.get("cn") or "").strip()
             if len(cn) >= 2 and cn in query and len(cn) > len(best):
                 best = cn
-        if best:
-            out.append(best)
-        return out
+        if best and best not in seen:
+            yield best
+
+    def _candidate_titles(self, query: str) -> List[str]:
+        """把用户输入拆成一串「可能就是干员页」的候选标题。"""
+        return list(self._iter_candidate_titles(query))
 
     def suggest(self, query: str, limit: int = 3) -> List[str]:
         """给「找不到干员」兜个相似名字，方便用户重试。"""
@@ -341,19 +412,32 @@ class Prts:
         return [name for _score, name in scored[:limit]]
 
     # ------------------------------------------------------------ 敌人
-    def all_enemies(self, refresh: bool = False) -> List[str]:
-        """全部敌人名称索引（分类:敌人），分页拉取并缓存在本地。"""
+    def all_enemies(self, refresh: bool = False, *, allow_network: bool = True) -> List[str]:
+        """全部敌人名称索引（分类:敌人），分页拉取并缓存在本地。
+
+        ``allow_network=False`` 用于主事件循环解析期：只读内存或本地已有磁盘缓存（含过期兜底），
+        绝不发起任何同步 HTTP 请求。
+        """
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._enemies is not None:
+                if self._enemies is not None and (not allow_network or now - self._enemies_ts <= self.ttl):
                     return self._enemies
         key = "prts:all_enemies:v1"
         if not refresh:
-            hit = self._cache_read(key)
+            hit = self._cache_read(key, allow_stale=not allow_network)
             if isinstance(hit, list) and hit:
                 with self._lock:
                     self._enemies = hit
+                    if allow_network:
+                        self._enemies_ts = now
+                    elif self._enemies_ts <= 0.0:
+                        # 仅从过期缓存兜底加载时保留 0 时间戳，下次在后台工作线程访问仍会按期更新
+                        self._enemies_ts = 0.0
                 return hit
+        if not allow_network:
+            with self._lock:
+                return list(self._enemies) if self._enemies else []
         titles: List[str] = []
         cmcontinue = ""
         complete = False
@@ -378,23 +462,33 @@ class Prts:
                 if not cmcontinue:
                     complete = True
                     break
-        except Exception:
+        except Exception as exc:
             stale = self._cache_read(key, allow_stale=True)
             if isinstance(stale, list) and stale:
+                self._stale_hits += 1
+                _LOG.warning("PRTS 敌人列表拉取失败，降级使用旧缓存：%s", exc)
                 with self._lock:
                     self._enemies = stale
+                    self._enemies_ts = time.time()
                 return stale
         if complete and titles:
             self._cache_write(key, titles)
             with self._lock:
                 self._enemies = titles
+                self._enemies_ts = time.time()
             return titles
         if titles:
             # 半截分页结果只做当次内存兜底，绝不写入 7 天磁盘缓存
             return titles
         return self._enemies or []
 
-    def find_enemy(self, query: str, threshold: float = 0.65) -> Optional[str]:
+    def find_enemy(
+        self,
+        query: str,
+        threshold: float = 0.65,
+        *,
+        allow_network: bool = True,
+    ) -> Optional[str]:
         """在全部敌人名中精确/简称/分段/子串/模糊匹配，返回 PRTS 页面标题。"""
         q = (query or "").strip()
         if not q:
@@ -402,7 +496,7 @@ class Prts:
         q_clean = _ENEMY_ROLE_SUFFIX_RE.sub("", q.strip("“”\"'《》「」")).strip()
         if not q_clean:
             return None
-        names = self.all_enemies()
+        names = self.all_enemies(allow_network=allow_network)
         if not names:
             return None
         name_set = set(names)
@@ -424,14 +518,19 @@ class Prts:
             if base.lower() == ql:
                 return n
 
-        # 4) 分段匹配 / 去定语前缀匹配 / 子串包含 / 模糊相似度打分
+        # 4) 分段匹配 / 去定语前缀匹配 / 子串包含 / 模糊相似度打分（廉价预筛后再跑 difflib）
         best: Tuple[float, Optional[str]] = (0.0, None)
         ask_variant = bool(_ENEMY_VARIANT_RE.search(q))
+        q_chars = set(ql)
+        q_len = len(ql)
         for n in names:
             nc = _ENEMY_ROLE_SUFFIX_RE.sub("", n.strip("“”\"'")).strip()
             if not nc:
                 continue
             ncl = nc.lower()
+            # 无公共字符时直接跳过（快速过滤 ~90% 无关敌人，避免主循环/检索期全表跑 difflib）
+            if not (q_chars & set(ncl)):
+                continue
             penalty = 0.08 if (not ask_variant and _ENEMY_VARIANT_RE.search(n)) else 0.0
 
             # 逗号/中点/引号切出的独立片段（如「奎隆，摩诃萨埵权化」→「奎隆」；「“最后的蒸汽骑士”」去定语 →「蒸汽骑士」）
@@ -440,11 +539,13 @@ class Prts:
             if len(stripped_adj) >= 2 and stripped_adj != nc:
                 segs.append(stripped_adj)
 
-            score = max(_similarity(ql, ncl), difflib.SequenceMatcher(None, ql, ncl).ratio() * 0.88)
+            score = 0.0
             if any(ql == seg.lower() for seg in segs):
-                score = max(score, 0.96)
-            elif len(ql) >= 2 and ql in ncl:
-                score = max(score, 0.86 + 0.09 * (len(ql) / max(1, len(ncl))))
+                score = 0.96
+            elif q_len >= 2 and ql in ncl:
+                score = 0.86 + 0.09 * (q_len / max(1, len(ncl)))
+            elif abs(len(ncl) - q_len) <= max(4, q_len):
+                score = max(_similarity(ql, ncl), difflib.SequenceMatcher(None, ql, ncl).ratio() * 0.88)
             score -= penalty
             if score > best[0]:
                 best = (score, n)

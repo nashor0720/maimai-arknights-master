@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -23,6 +24,7 @@ from . import net
 from .data import item_alias
 
 BASE = "https://penguin-stats.cn/PenguinStats/api/v2"
+_LOG = logging.getLogger(__name__)
 
 # 关卡类型里不适合作为"刷材料推荐"的
 _EXCLUDE_STAGE_TYPES = {"TOWER", "CAMPAIGN", "CLOSED", "PERMANENT"}
@@ -37,9 +39,14 @@ class Penguin:
         self.ttl = ttl
         self._lock = threading.Lock()
         self._stages: Optional[List[Dict[str, Any]]] = None
+        self._stages_ts: float = 0.0
         self._matrix: Optional[List[Dict[str, Any]]] = None
+        self._matrix_ts: float = 0.0
         self._items: Optional[List[Dict[str, Any]]] = None
+        self._items_ts: float = 0.0
         self._by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._inflight: Dict[str, threading.Event] = {}
+        self._stale_hits: int = 0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
@@ -75,11 +82,43 @@ class Penguin:
             hit = self._read(name)
             if hit is not None:
                 return hit
+        # Single-flight：缓存过期瞬间并发只放行一个线程去拉大 JSON，其余等待复用结果
+        wait_ev: Optional[threading.Event] = None
+        owner_ev: Optional[threading.Event] = None
+        with self._lock:
+            existing = self._inflight.get(name)
+            if existing is not None:
+                wait_ev = existing
+            else:
+                owner_ev = threading.Event()
+                self._inflight[name] = owner_ev
+        if wait_ev is not None:
+            wait_ev.wait(timeout=35.0)
+            hit = self._read(name, allow_stale=True)
+            if hit is not None:
+                return hit
+            # 前一个请求失败，兜底自行拉一次
+            return self._get_direct(name, url)
         try:
-            data = net.fetch_json(url, timeout=90)
-        except Exception:
+            if not refresh:
+                hit = self._read(name)
+                if hit is not None:
+                    return hit
+            return self._get_direct(name, url)
+        finally:
+            with self._lock:
+                self._inflight.pop(name, None)
+            if owner_ev is not None:
+                owner_ev.set()
+
+    def _get_direct(self, name: str, url: str) -> Any:
+        try:
+            data = net.fetch_json(url, timeout=30)
+        except Exception as exc:
             stale = self._read(name, allow_stale=True)
             if stale is not None:
+                self._stale_hits += 1
+                _LOG.warning("企鹅物流 %s 拉取失败，降级使用旧缓存：%s", name, exc)
                 return stale
             raise
         self._write(name, data)
@@ -87,21 +126,24 @@ class Penguin:
 
     # ------------------------------------------------------------ 数据
     def stages(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._stages is not None:
+                if self._stages is not None and now - self._stages_ts <= self.ttl:
                     return self._stages
         data = self._get(
             f"stages_{server}", f"{BASE}/stages?server={server}", refresh
         )
         with self._lock:
             self._stages = data if isinstance(data, list) else []
+            self._stages_ts = time.time()
             return self._stages
 
     def matrix(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._matrix is not None:
+                if self._matrix is not None and now - self._matrix_ts <= self.ttl:
                     return self._matrix
         data = self._get(
             f"matrix_{server}",
@@ -113,18 +155,21 @@ class Penguin:
             data = data.get("matrix") or data.get("data") or []
         with self._lock:
             self._matrix = data if isinstance(data, list) else []
+            self._matrix_ts = time.time()
             # 倒排索引依赖 _matrix，重拉后必须失效，否则推荐停留在旧快照
             self._by_key = {}
             return self._matrix
 
     def items(self, refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._items is not None:
+                if self._items is not None and now - self._items_ts <= self.ttl:
                     return self._items
         data = self._get("items", f"{BASE}/items", refresh)
         with self._lock:
             self._items = data if isinstance(data, list) else []
+            self._items_ts = time.time()
             return self._items
 
     # ------------------------------------------------------------ 索引
@@ -156,8 +201,10 @@ class Penguin:
                     vals = [vals]
                 if q in (vals or []):
                     return it
-        # 3) 名称包含，取最短的（"固源岩" 优先于 "固源岩组"）
-        cands = [it for it in items if q and q in (it.get("name") or "")]
+        # 3) 名称包含（仅对 ≥2 字查询词生效，单字只走精确匹配与别名，防止错配其他材料）
+        if len(q) < 2:
+            return None
+        cands = [it for it in items if q in (it.get("name") or "")]
         if cands:
             cands.sort(key=lambda it: len(it.get("name") or ""))
             return cands[0]
@@ -249,7 +296,11 @@ class Penguin:
             code = s.get("code") or ""
             if not sid or _PSEUDO_STAGE_RE.match(sid) or _PSEUDO_STAGE_RE.match(code):
                 continue
-            if (s.get("stageType") or "").upper() in _EXCLUDE_STAGE_TYPES:
+            stype = (s.get("stageType") or "").upper()
+            if stype in _EXCLUDE_STAGE_TYPES:
+                continue
+            # 过滤已结束的活动关与常驻插曲/别传混合样本，与 best_stages 口径保持一致
+            if stype == "ACTIVITY" and not self.current_event(s, server):
                 continue
             if not s.get("apCost"):
                 continue

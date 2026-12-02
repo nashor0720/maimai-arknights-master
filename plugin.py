@@ -37,7 +37,24 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:  # 保证 arkmaster 包可导入
     sys.path.insert(0, str(_HERE))
 
-# 热重载兼容：宿主重载 plugin.py 时同步按依赖序刷新已驻留内存的 arkmaster 子模块，确保渲染/数据改动即时生效
+# 热重载兼容：宿主重载 plugin.py 时先释放旧 AssetStore 线程池与 HTTP 连接池，再按依赖序刷新子模块
+if "arkmaster.net" in sys.modules:
+    try:
+        _old_net = sys.modules["arkmaster.net"]
+        if hasattr(_old_net, "close_http_pool"):
+            _old_net.close_http_pool()
+    except Exception:
+        pass
+if "arkmaster.assets" in sys.modules:
+    try:
+        _old_assets = sys.modules["arkmaster.assets"]
+        if hasattr(_old_assets, "close_all_stores"):
+            _old_assets.close_all_stores()
+        else:
+            for _st in list(getattr(_old_assets, "_ASSET_CACHE", {}).values()):
+                _st.close()
+    except Exception:
+        pass
 if "arkmaster.service" in sys.modules:
     for _submod in (
         "net", "theme", "textutil", "wikitext", "data", "model",
@@ -52,13 +69,15 @@ if "arkmaster.service" in sys.modules:
             except Exception:
                 pass
 
+from arkmaster.assets import close_all_stores as _close_all_stores  # noqa: E402
 from arkmaster.net import atomic_write_text as _atomic_write_text  # noqa: E402
+from arkmaster.net import close_http_pool as _close_http_pool  # noqa: E402
 from arkmaster.prts import ENEMY_NICKNAMES  # noqa: E402
 from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.5"
+CONFIG_VERSION = "2.6.6"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -797,6 +816,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _names_tried_at: float
     _served: Dict[str, float]
     _suppress_reply_until: Dict[str, float]
+    _session_ctx: Dict[str, Dict[str, Any]]
     _keyword_last_at: Dict[str, float]
     _keyword_last_msg: Dict[str, str]
     _self_ids: set
@@ -816,6 +836,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._last_chat_id = ""
         self._served = {}
         self._suppress_reply_until = {}
+        self._session_ctx = {}
+        self._service_lock = threading.Lock()
+        self._broadcast_backoff: Dict[str, Tuple[int, float]] = {}
         self._known_sessions = {}
         self._announced = {}
         self._keyword_last_at = {}
@@ -823,28 +846,36 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._self_ids = set()
 
     # ------------------------------------------------------------ 生命周期
+    def _ensure_background_tasks(self) -> None:
+        """按当前配置确保预热、自动同步与活动播报协程处于运行态（支持热开启）。"""
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.plugin.enabled:
+            return
+        if self._warmup_task is None or self._warmup_task.done():
+            if not (self._op_names and self._enemy_names):
+                self._warmup_task = asyncio.create_task(self._warmup())
+        if self._sync_task is None or self._sync_task.done():
+            self._sync_task = asyncio.create_task(self._auto_sync_loop())
+        if self._broadcast_task is None or self._broadcast_task.done():
+            self._broadcast_task = asyncio.create_task(self._broadcast_loop())
+
     async def on_load(self) -> None:
         cfg = cast(ArknightsConfig, self.config)
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="arkmaster")
+        self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="arkmaster")
         await self._refresh_self_ids()
+        self._load_broadcast_state()
         self.ctx.logger.info(
             "憧憬成为明日方舟糕手 已加载：缓存 %s，关键词回复=%s，发送延迟=%.1fs",
             self._cache_dir(), "开" if cfg.keyword.enabled else "关",
             float(cfg.delay.send_delay_seconds),
         )
         if cfg.plugin.enabled:
-            # 后台预热最常用的轻量索引，失败不影响使用
-            self._warmup_task = asyncio.create_task(self._warmup())
-            # 后台定时更新数据
-            self._sync_task = asyncio.create_task(self._auto_sync_loop())
+            self._ensure_background_tasks()
             self.ctx.logger.info(
                 "自动更新：%s，间隔 %d 小时",
                 "开启" if cfg.sync.enabled else "关闭",
                 int(cfg.sync.interval_hours),
             )
-            # 活动到期提醒
-            self._load_broadcast_state()
-            self._broadcast_task = asyncio.create_task(self._broadcast_loop())
             self.ctx.logger.info(
                 "活动提醒：%s，播报群 %s，结束前一天 %d:00 后推送",
                 "开启" if cfg.broadcast.enabled else "关闭",
@@ -874,6 +905,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             except (asyncio.CancelledError, Exception):  # noqa: B014 - 卸载时尽量不抛
                 pass
             self._sync_task = None
+        with self._service_lock:
+            old_svc = self._service
+            self._service = None
+        if old_svc is not None:
+            try:
+                old_svc.close()
+            except Exception:
+                pass
+        _close_all_stores()
+        _close_http_pool()
         if self._executor:
             self._executor.shutdown(wait=False)
             self._executor = None
@@ -881,10 +922,18 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         self.ctx.logger.info("配置已更新: scope=%s version=%s", scope, version)
-        self._service = None  # 参数变了，重建 service
+        with self._service_lock:
+            old_svc = self._service
+            self._service = None  # 参数变了，重建 service
+        if old_svc is not None:
+            try:
+                old_svc.close()
+            except Exception:
+                pass
+        self._load_broadcast_state()  # 若修改了 cache_dir，同步切到新路径下的播报/群会话状态
         if scope == "bot":
             await self._refresh_self_ids()  # 换号后更新防自触发名单
-        # 间隔/开关跟着新配置走：循环每轮都会重读配置，无需重启任务
+        self._ensure_background_tasks()  # 若从禁用切为启用，立即拉起后台同步与播报协程
 
     async def _refresh_self_ids(self) -> None:
         """读宿主 bot 配置里的自身账号，用于关键词回复防自问自答。"""
@@ -917,26 +966,30 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     @property
     def svc(self) -> ArkService:
-        if self._service is None:
-            cfg = cast(ArknightsConfig, self.config)
-            self._service = ArkService(
-                ServiceConfig(
-                    cache_dir=self._cache_dir(),
-                    prts_ttl=cfg.data.prts_ttl_hours * 3600,
-                    drops_ttl=cfg.data.drops_ttl_hours * 3600,
-                    yituliu_ttl=cfg.data.yituliu_ttl_hours * 3600,
-                    sample_size=max(50, cfg.data.sample_size),
-                    min_samples=max(1, cfg.data.min_samples),
-                    include_event_stages=cfg.data.include_event_stages,
+        cur = self._service
+        if cur is not None:
+            return cur
+        with self._service_lock:
+            if self._service is None:
+                cfg = cast(ArknightsConfig, self.config)
+                self._service = ArkService(
+                    ServiceConfig(
+                        cache_dir=self._cache_dir(),
+                        prts_ttl=cfg.data.prts_ttl_hours * 3600,
+                        drops_ttl=cfg.data.drops_ttl_hours * 3600,
+                        yituliu_ttl=cfg.data.yituliu_ttl_hours * 3600,
+                        sample_size=max(50, cfg.data.sample_size),
+                        min_samples=max(1, cfg.data.min_samples),
+                        include_event_stages=cfg.data.include_event_stages,
+                    )
                 )
-            )
-        return self._service
+            return self._service
 
     async def _run(self, fn, *args, **kwargs):
         """把阻塞的抓取/渲染丢进线程池，避免卡住事件循环。"""
         loop = asyncio.get_running_loop()
         if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="arkmaster")
+            self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="arkmaster")
         return await loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs))
 
     async def _warmup(self) -> None:
@@ -993,6 +1046,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self.ctx.logger.info("后台更新明日方舟数据…")
         try:
             text = await asyncio.wait_for(self._run(self.svc.sync, False), timeout=1800)
+            try:
+                await self._run(self._cache_names)
+            except Exception as name_exc:
+                self.ctx.logger.debug("同步后刷新内存名称索引失败：%s", name_exc)
             self._write_last_sync(time.time())
             self.ctx.logger.info(
                 "后台更新完成（%.1fs）：%s",
@@ -1007,7 +1064,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         while True:
             try:
                 cfg = cast(ArknightsConfig, self.config)
-                if not cfg.sync.enabled:
+                if not cfg.plugin.enabled or not cfg.sync.enabled:
                     await asyncio.sleep(_AUTO_SYNC_TICK)
                     continue
                 interval = max(1, int(cfg.sync.interval_hours)) * 3600
@@ -1082,8 +1139,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return
         if self._known_sessions.get(chat_id) == stream_id:
             return
-        self._known_sessions[chat_id] = stream_id
-        self._write_json_state("group_sessions.json", dict(self._known_sessions))
+        updated = {**self._known_sessions, chat_id: stream_id}
+        self._known_sessions = updated
+        self._write_json_state("group_sessions.json", updated)
 
     @staticmethod
     def _guess_stream(platform: str, group_id: str) -> str:
@@ -1130,11 +1188,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 continue
             key = f"{row.get('type')}:{row.get('name')}:{int(end)}"
             if not missed:
-                # 结束前一天的 at_hour 之后才允许播报；活动不到一天了也算到点
+                # 结束前 N 天的 at_hour 之后才允许播报（随 hours_before 自适应天数；默认 24h = 提前 1 天）
                 end_dt = datetime.fromtimestamp(end, _CN_TZ)
+                days_ahead = max(1, (max(1, int(cfg.broadcast.hours_before)) + 23) // 24)
                 trigger = datetime(
                     end_dt.year, end_dt.month, end_dt.day, cfg.broadcast.at_hour, 0, tzinfo=_CN_TZ
-                ) - timedelta(days=1)
+                ) - timedelta(days=days_ahead)
                 if stamp < trigger.timestamp():
                     continue
             rows.append({**row, "key": key, "missed": missed})
@@ -1335,6 +1394,27 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if dry_run:
             return start_rows + rows
         stamp = time.time() if now is None else float(now)
+        # 过滤尚在失败退避期内的目标群，避免无效群会话导致每 60 秒重渲染一次日历图
+        active_targets: List[Tuple[str, str]] = []
+        for gid, stream in targets:
+            if not force:
+                _fails, next_try = self._broadcast_backoff.get(stream, (0, 0.0))
+                if next_try > stamp:
+                    continue
+            active_targets.append((gid, stream))
+        if not active_targets:
+            return []
+
+        def _record_bcast_fail(stream: str) -> None:
+            if force:
+                return
+            fails, _prev = self._broadcast_backoff.get(stream, (0, 0.0))
+            fails += 1
+            # 第 1 次失败（如开机适配器未就绪）放行下一轮 60s 立即补发；连续失败则指数退避（5m/15m/30m/60m）
+            delays = (0.0, 300.0, 900.0, 1800.0, 3600.0)
+            wait_s = delays[min(fails - 1, len(delays) - 1)]
+            self._broadcast_backoff[stream] = (fails, stamp + wait_s)
+
         names = "、".join(str(r.get("name") or "") for r in (start_rows + rows)[:4])
         try:
             image, _summary = await asyncio.wait_for(
@@ -1345,7 +1425,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self.ctx.logger.warning("活动提醒图渲染失败：%s", exc)
             image = None
         delivered = 0
-        for gid, stream in targets:
+        for gid, stream in active_targets:
             if force:
                 pending = list(rows)
                 pending_start = list(start_rows)
@@ -1365,6 +1445,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         # 关键保护：MaiBot 刚启动时 QQ/OneBot 适配器或聊天流可能尚未就绪，
                         # ctx.send.image 会返回 False 而不抛异常；此时绝不能写入 broadcast_state.json，
                         # 否则该活动会被误标为“已播报”而永久跳过后续补发。
+                        _record_bcast_fail(stream)
                         self.ctx.logger.warning(
                             "活动提醒图片发送未成功（目标群 %s / stream=%s 尚未就绪或适配器未连接），将在后续轮询自动重试",
                             gid,
@@ -1384,6 +1465,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         )
                 sent_any = img_ok or txt_ok
             except Exception as exc:
+                _record_bcast_fail(stream)
                 self.ctx.logger.warning(
                     "活动提醒播报失败（%s）：%s —— 若目标群没发过指令，先在那个群发一次「/ark 状态」让插件记住会话号",
                     gid,
@@ -1391,7 +1473,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 )
                 continue
             if not sent_any:
+                _record_bcast_fail(stream)
                 continue
+            self._broadcast_backoff.pop(stream, None)
             delivered += 1
             if not force:
                 for row in pending + pending_start:
@@ -1475,7 +1559,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         while True:
             try:
                 cfg = cast(ArknightsConfig, self.config)
-                if not cfg.broadcast.enabled or not self._broadcast_targets():
+                if not cfg.plugin.enabled or not cfg.broadcast.enabled or not self._broadcast_targets():
                     await asyncio.sleep(_BROADCAST_TICK)
                     continue
                 await self._broadcast_once()
@@ -1585,8 +1669,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
                 try:
                     sk_map, mod_map = self.svc.cached_skill_module_index()
-                    self._skill_names.update(sk_map)
-                    self._module_names.update(mod_map)
+                    if sk_map:
+                        self._skill_names = dict(sk_map)
+                    if mod_map:
+                        self._module_names = dict(mod_map)
                 except Exception:
                     pass
             finally:
@@ -1608,9 +1694,20 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         except RuntimeError:
             self._cache_names()
 
-    async def _ensure_names(self) -> None:
-        """异步预备名表索引（冷启动或断网冷却过后丢入线程池加载，绝不阻塞事件循环）。"""
+    async def _ensure_names(self, *, block: bool = False) -> None:
+        """异步预备名表索引。
+
+        默认非阻塞后台点火（避免企鹅/PRTS 单点故障时每 60 秒卡住群聊热路径），
+        仅当显式传 ``block=True`` 且名表为空时才等待本轮加载。
+        """
         if self._op_names and self._enemy_names and self._item_names:
+            return
+        if not block:
+            if self._names_lock.locked() or time.time() - self._names_tried_at < 180.0:
+                return
+            if self._warmup_task is None or self._warmup_task.done():
+                self._names_tried_at = time.time()
+                self._warmup_task = asyncio.create_task(self._run(self._cache_names))
             return
         if self._names_lock.locked():
             await self._run(self._wait_names_lock)
@@ -1789,6 +1886,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         message = kwargs.get("message") if isinstance(kwargs.get("message"), dict) else {}
         stream = (
             kwargs.get("stream_id")
+            or kwargs.get("session_id")
             or (message or {}).get("session_id")
             or self._last_stream_id
             or ""
@@ -1807,11 +1905,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 return bool(res["success"])
         return True
 
-    async def _send_image(self, data: bytes, stream_id: str) -> bool:
+    async def _send_image(
+        self,
+        data: bytes,
+        stream_id: str,
+        *,
+        started_at: Optional[float] = None,
+    ) -> bool:
         if not data or not stream_id:
             return False
         try:
             delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
+            if started_at is not None and delay > 0:
+                delay = max(0.0, delay - (time.monotonic() - started_at))
             if delay > 0:
                 await asyncio.sleep(delay)
             res = await self.ctx.send.image(base64.b64encode(data).decode("ascii"), stream_id)
@@ -1849,10 +1955,21 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             name = (params.get("name") or "").strip()
             if not name:
                 return "要查哪位干员？把名字或绰号告诉我就行，比如「逻各斯」「小羊」。", None
+            op_obj = None
             try:
-                text = await self._run(svc.operator_summary, name)
+                if hasattr(svc, "operator_with_summary"):
+                    op_obj, text = await self._run(svc.operator_with_summary, name)
+                else:
+                    text = await self._run(svc.operator_summary, name)
             except Exception as exc:
                 self.ctx.logger.info("干员查询未命中 name=%s: %s", name, exc)
+                if params.get("allow_enemy_fallback"):
+                    try:
+                        fuzzy_enemy = await self._run(svc.prts.find_enemy, name, 0.72)
+                    except Exception:
+                        fuzzy_enemy = None
+                    if fuzzy_enemy:
+                        return await self._answer("enemy", {"name": fuzzy_enemy})
                 if params.get("quiet"):
                     # 自然语言问的、又查不到：静默，绝不回「没找到干员…」
                     return "", None
@@ -1860,13 +1977,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             image: Optional[bytes] = None
             if cfg.render.send_image:
                 try:
-                    image = await asyncio.wait_for(
-                        self._run(svc.operator_card, name, 2, cfg.render.max_width),
-                        timeout=cfg.render.timeout_sec,
-                    )
+                    if op_obj is not None and hasattr(svc, "render_operator_bytes"):
+                        image = await asyncio.wait_for(
+                            self._run(svc.render_operator_bytes, op_obj, cfg.render.max_width),
+                            timeout=cfg.render.timeout_sec,
+                        )
+                    else:
+                        image = await asyncio.wait_for(
+                            self._run(svc.operator_card, name, 2, cfg.render.max_width),
+                            timeout=cfg.render.timeout_sec,
+                        )
                 except Exception as exc:
                     self.ctx.logger.warning("干员卡片渲染失败：%s", exc)
-            if image is None and not cfg.render.text_fallback:
+            if cfg.render.send_image and image is None and not cfg.render.text_fallback:
                 text = f"{name} 的数据卡渲染失败，请稍后再试。"
             return text, image
         if kind == "enemy":
@@ -1919,12 +2042,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 if params.get("quiet") and not op_name:
                     return "", None
                 return summary, None
-            # 顺手记住已命中的技能名，后续直接提技能名也能 0ms 识别
+            # 顺手记住已命中的技能名，后续直接提技能名也能 0ms 识别（Copy-on-Write 避免跨协程/线程迭代竞态）
             if selector and not selector.isdigit() and summary and "·" in summary:
                 hit_op = summary.split("·", 1)[0].strip()
-                if hit_op and len(selector) >= 2:
-                    self._skill_names[selector] = hit_op
-            return (summary if not cfg.render.send_image else summary), (image if cfg.render.send_image else None)
+                if hit_op and len(selector) >= 2 and self._skill_names.get(selector) != hit_op:
+                    self._skill_names = {**self._skill_names, selector: hit_op}
+            return summary, (image if cfg.render.send_image else None)
         if kind == "module":
             op_name = (params.get("op") or "").strip()
             selector = (params.get("selector") or "").strip()
@@ -1950,7 +2073,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             item = (params.get("item") or "").strip()
             if not item:
                 return "要查哪个材料？比如「固源岩」「异铁组」「聚酸酯」。", None
-            limit = int(params.get("limit") or 8)
+            try:
+                limit = max(1, min(20, int(float(params.get("limit") or 8))))
+            except (TypeError, ValueError):
+                limit = 8
             include_event = bool(params.get("include_event", cfg.data.include_event_stages))
             if cfg.render.send_image:
                 image = summary = None
@@ -1975,15 +2101,20 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             refresh = bool(params.get("refresh"))
             image: Optional[bytes] = None
             summary = ""
-            try:
-                image, summary = await asyncio.wait_for(
-                    self._run(svc.calendar_card, cfg.render.max_width, refresh),
-                    timeout=max(30.0, cfg.render.timeout_sec * 3),
-                )
-            except Exception as exc:
-                self.ctx.logger.warning("版本日历渲染失败：%s", exc)
-            if image:
-                return "", image
+            if cfg.render.send_image:
+                try:
+                    image, summary = await asyncio.wait_for(
+                        self._run(svc.calendar_card, cfg.render.max_width, refresh),
+                        timeout=max(30.0, cfg.render.timeout_sec * 3),
+                    )
+                except Exception as exc:
+                    self.ctx.logger.warning("版本日历渲染失败：%s", exc)
+                if image:
+                    return "", image
+                if not cfg.render.text_fallback:
+                    return "版本日历卡片渲染失败，请稍后再试。", None
+            if summary:
+                return summary, None
             try:
                 summary = await self._run(svc.calendar_summary)
             except Exception as exc:
@@ -2080,19 +2211,35 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return "\n".join(lines), None
         return "还不支持这种查询。", None
 
-    async def _reply(self, kwargs: Dict[str, Any], text: str, image: Optional[bytes]) -> None:
+    async def _reply(
+        self,
+        kwargs: Dict[str, Any],
+        text: str,
+        image: Optional[bytes],
+        *,
+        started_at: Optional[float] = None,
+    ) -> None:
+        cfg = cast(ArknightsConfig, self.config)
         stream_id = self._resolve_stream(kwargs)
         if image and stream_id:
-            ok = await self._send_image(image, stream_id)
-            if not ok and text:
-                await self.ctx.send.text(text, stream_id)
+            ok = await self._send_image(image, stream_id, started_at=started_at)
+            if not ok and text and cfg.render.text_fallback:
+                await self._send_text_delayed(text, stream_id, started_at=started_at)
             return
         if text and stream_id:
-            await self._send_text_delayed(text, stream_id)
+            await self._send_text_delayed(text, stream_id, started_at=started_at)
 
-    async def _send_text_delayed(self, text: str, stream_id: str) -> bool:
-        """按配置延迟后发送文本，避免秒回。"""
+    async def _send_text_delayed(
+        self,
+        text: str,
+        stream_id: str,
+        *,
+        started_at: Optional[float] = None,
+    ) -> bool:
+        """按配置延迟后发送文本，避免秒回（若传入 started_at 则自动扣除渲染/查询已耗时间）。"""
         delay = max(0.0, float(cast(ArknightsConfig, self.config).delay.send_delay_seconds))
+        if started_at is not None and delay > 0:
+            delay = max(0.0, delay - (time.monotonic() - started_at))
         if delay > 0:
             await asyncio.sleep(delay)
         res = await self.ctx.send.text(text, stream_id)
@@ -2217,7 +2364,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             "is_group": is_group,
             "platform": platform,
             "chat_id": chat_id,
+            "ts": time.time(),
         }
+        if stream_id:
+            self._session_ctx[stream_id] = req_ctx
+            if len(self._session_ctx) > 256:
+                cutoff_ctx = time.time() - 3600.0
+                self._session_ctx = {
+                    k: v for k, v in self._session_ctx.items() if float(v.get("ts", 0.0)) >= cutoff_ctx
+                }
         if is_group and chat_id and stream_id:
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
             self._remember_session(chat_id, stream_id)
@@ -2247,9 +2402,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self._clear_followup_suppression(stream_id)
             return None
 
-        await self._ensure_names()
-
-        # 1) 前缀指令：确定性路径，群聊私聊同样可靠
+        # 1) 前缀指令优先：/ark 帮助、/ark 状态、/ark 日历等零名表依赖指令绝不被名表预热阻塞
         matched = self._match_prefix(text)
         if matched:
             prefix, body = matched
@@ -2265,6 +2418,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     self._help_text(prefix, chat_id=chat_id, is_group=is_group), stream_id
                 )
                 return _ABORT
+            await self._ensure_names(block=False)
             kind, params = self._parse_command(body)
             params["_ctx"] = req_ctx
             await self._dispatch(kwargs, kind, params, stream_id)
@@ -2277,6 +2431,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not cfg.basic.group_auto_reply:
             self._clear_followup_suppression(stream_id)
             return None
+        await self._ensure_names(block=False)
         parsed = self._parse_natural(text)
         if parsed is None:
             self._clear_followup_suppression(stream_id)
@@ -2417,6 +2572,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self, kwargs: Dict[str, Any], kind: str, params: Dict[str, Any], stream_id: str
     ) -> bool:
         """执行一次查询并回复；真的发出了内容返回 True，被静默掉的返回 False。"""
+        started_at = time.monotonic()
         cfg = cast(ArknightsConfig, self.config)
         req_ctx = params.get("_ctx") or {}
         params.setdefault("user_id", req_ctx.get("user_id", self._last_user_id))
@@ -2427,12 +2583,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         except Exception as exc:
             self.ctx.logger.error("查询失败 kind=%s: %s", kind, exc)
             if not params.get("quiet"):
-                await self._send_text_delayed(f"查询失败了：{exc}", stream_id)
+                await self._send_text_delayed(
+                    "查询暂时失败了（可能是数据源网络波动），请稍后再试。",
+                    stream_id,
+                    started_at=started_at,
+                )
             return False
         if not answer and not image:
             return False
         self._mark_served(kind, params, stream_id)
-        await self._reply(kwargs, answer, image)
+        await self._reply(kwargs, answer, image, started_at=started_at)
         return True
 
     # ------------------------------------------------------------ 去重
@@ -2516,7 +2676,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         lowered = body.lower()
         if lowered in ("帮助", "help", "指令", "命令", "?", "？", "菜单", "用法"):
             return "help", {}
-        if lowered.startswith("状态") or lowered.startswith("debug"):
+        if lowered in ("状态", "debug") or lowered.startswith(("状态 ", "状态：", "状态:", "debug ")):
             return "debug", {}
         if lowered.startswith("播报") or lowered.startswith("提醒"):
             rest = body[2:].strip().lower()
@@ -2524,23 +2684,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return "broadcast", {"action": action}
         if lowered.startswith("日历") or lowered.startswith("版本") or lowered.startswith("活动"):
             # 只能由指令触发：不参与自然语言判定
-            head = body[:2]
             refresh = "刷新" in body or "更新" in body
-            return "calendar", {"refresh": refresh, "head": head}
-        if lowered.startswith("掉率"):
-            return "drop", {"item": body[2:].strip()}
-        if lowered.startswith("刷"):
-            return "drop", {"item": body[1:].strip()}
-        if lowered.startswith(("敌人", "敌方", "机制")):
-            rest = body[2:].strip()
+            return "calendar", {"refresh": refresh}
+        m_drop = re.match(r"^(?:掉率|掉落|刷材料|刷取|刷)\s*(.*)$", body)
+        if m_drop:
+            return "drop", {"item": m_drop.group(1).strip()}
+        m_enemy = re.match(r"^(?:敌人卡|敌方单位|敌方档案|敌人|敌方|机制|boss)\s*(.*)$", body, re.I)
+        if m_enemy:
+            rest = m_enemy.group(1).strip()
             enemy_name, enemy_known = self._extract_enemy_name(rest)
             return "enemy", {"name": enemy_name if enemy_known else rest}
-        if lowered.startswith("boss"):
-            rest = body[4:].strip()
-            enemy_name, enemy_known = self._extract_enemy_name(rest)
-            return "enemy", {"name": enemy_name if enemy_known else rest}
-        if lowered.startswith("技能"):
-            rest = body[2:].strip()
+        m_skill = re.match(r"^(?:技能卡|技能)\s*(.*)$", body)
+        if m_skill:
+            rest = m_skill.group(1).strip()
             parts = rest.split(None, 1)
             if len(parts) == 2:
                 return "skill", {"op": parts[0], "selector": parts[1]}
@@ -2552,8 +2708,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if name and known:
                 return "skill", {"op": name, "selector": ""}
             return "skill", {"op": "", "selector": rest}
-        if lowered.startswith("模组"):
-            rest = body[2:].strip()
+        m_mod = re.match(r"^(?:模组卡|模组)\s*(.*)$", body)
+        if m_mod:
+            rest = m_mod.group(1).strip()
             parts = rest.split(None, 1)
             if len(parts) == 2:
                 return "module", {"op": parts[0], "selector": parts[1]}
@@ -2578,11 +2735,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if enemy_known:
                 return "enemy", {"name": enemy_name}
             try:
-                fuzzy_enemy = self.svc.prts.find_enemy(name or body, threshold=0.72)
+                # 解析阶段严格禁网（只读内存或已有本地缓存），冷启动未命中时交给异步 _answer 线程池回退查敌人
+                fuzzy_enemy = self.svc.prts.find_enemy(name or body, threshold=0.72, allow_network=False)
             except Exception:
                 fuzzy_enemy = None
             if fuzzy_enemy:
                 return "enemy", {"name": fuzzy_enemy}
+            return "operator", {"name": name or body, "allow_enemy_fallback": True}
         return "operator", {"name": name or body}
 
     def _extract_operator_name(self, text: str) -> Tuple[str, bool]:
@@ -2638,13 +2797,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if allow_bare or exact_bare or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？")):
                 return {"op": name, "selector": "", "quiet": True}
         # 2) 本地已缓存技能名精确/包含命中（例如直接发「爆裂黎明」或「爆裂黎明是什么」）
+        skill_map = self._skill_names
         best_sk = ""
-        for sk_name in self._skill_names:
+        for sk_name in skill_map:
             if sk_name in raw and len(sk_name) > len(best_sk):
                 best_sk = sk_name
         if best_sk:
             if allow_bare or raw == best_sk or len(raw) <= len(best_sk) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
-                return {"op": self._skill_names[best_sk], "selector": best_sk, "quiet": True}
+                return {"op": skill_map[best_sk], "selector": best_sk, "quiet": True}
         # 3) 未在本地索引但明确在问某个技能名（如「爆裂黎明是什么」「查一下爆裂黎明数值」）
         if (
             not known
@@ -2679,13 +2839,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     return None
             return {"op": name, "selector": sel, "quiet": True}
         # 2) 本地已缓存模组名命中（如直接发「语义范式百科」「来自河谷的笔盒」）
+        module_map = self._module_names
         best_mod = ""
-        for mod_name in self._module_names:
+        for mod_name in module_map:
             if mod_name in raw and len(mod_name) > len(best_mod):
                 best_mod = mod_name
         if best_mod:
             if allow_bare or raw == best_mod or len(raw) <= len(best_mod) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
-                return {"op": self._module_names[best_mod], "selector": best_mod, "quiet": True}
+                return {"op": module_map[best_mod], "selector": best_mod, "quiet": True}
         return None
 
     def _extract_enemy_name(self, text: str) -> Tuple[str, bool]:
@@ -2721,7 +2882,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             subj = re.sub(r"[\s，。！？、,.!?：:；;\"'“”‘’()（）【】\[\]《》「」]+", "", subj)
             if 2 <= len(subj) <= 12 and subj not in _NON_ARK_SUBJECTS and not any(bad in subj for bad in _NON_ARK_SUBJECTS):
                 try:
-                    hit = self.svc.prts.find_enemy(subj, threshold=0.78)
+                    # 自然语言解析在事件循环线程运行，严格禁网（allow_network=False），彻底杜绝 HTTP 超时卡死
+                    hit = self.svc.prts.find_enemy(subj, threshold=0.78, allow_network=False)
                 except Exception:
                     hit = None
                 if hit:
@@ -2815,6 +2977,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         raw = re.sub(r"\s+", "", str(text or ""))
         if len(raw) < 3 or not self._item_names:
             return ""
+        raw_chars = set(raw)
         best_name, best_score = "", 0.0
         for name in self._item_names:
             length = len(name)
@@ -2822,8 +2985,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 continue
             if name in raw:
                 return name
+            # 廉价预筛：至少共享 2 个字符才跑滑窗 SequenceMatcher
+            if len(raw_chars & set(name)) < 2:
+                continue
             for start in range(0, len(raw) - length + 1):
                 window = raw[start : start + length]
+                if len(set(window) & set(name)) < 2:
+                    continue
                 score = difflib.SequenceMatcher(None, window, name).ratio()
                 if score > best_score:
                     best_score, best_name = score, name
@@ -2852,14 +3020,22 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return {"name": name, "content": "明日方舟插件已被管理员停用。"}
         kw = kwargs or {}
         message = kw.get("message") if isinstance(kw.get("message"), dict) else None
+        explicit_stream = str(kw.get("stream_id") or kw.get("session_id") or "")
         if message:
-            stream_id = str(kw.get("stream_id") or message.get("session_id") or self._last_stream_id or "")
+            stream_id = str(explicit_stream or message.get("session_id") or self._last_stream_id or "")
             uinfo = (message.get("message_info") or {}).get("user_info") or {}
-            user_id = str(uinfo.get("user_id") or self._last_user_id or "")
+            user_id = str(uinfo.get("user_id") or kw.get("user_id") or self._last_user_id or "")
             _plat, is_group, chat_id = self._chat_context(message)
+        elif explicit_stream and explicit_stream in self._session_ctx:
+            # 按会话号精确取回该会话自身的上下文，防止多群并发说话时被其他群覆盖串台
+            sctx = self._session_ctx[explicit_stream]
+            stream_id = explicit_stream
+            user_id = str(kw.get("user_id") or sctx.get("user_id") or "")
+            is_group = bool(sctx.get("is_group", False))
+            chat_id = str(sctx.get("chat_id") or "")
         else:
-            stream_id = str(kw.get("stream_id") or self._last_stream_id or "")
-            user_id = self._last_user_id
+            stream_id = str(explicit_stream or self._last_stream_id or "")
+            user_id = str(kw.get("user_id") or self._last_user_id or "")
             is_group = self._last_is_group
             chat_id = self._last_chat_id
         block = self._access_block(
@@ -2874,10 +3050,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         # 不要把内部拦截原因（如「你在全局黑名单里」）喂给大模型——会泄漏管理策略。
         # 与钩子路径一致：有 refused_hint 就用它，否则只给一句无原因的通用拒答。
         hint = (cfg.access.refused_hint or "").strip()
-        message = hint if hint else "这个功能当前不可用。"
+        refused_msg = hint if hint else "这个功能当前不可用。"
         return {
             "name": name,
-            "content": f"{message}请直接这样告诉用户并停止，不要重试，也不要追问原因。",
+            "content": f"{refused_msg}请直接这样告诉用户并停止，不要重试，也不要追问原因。",
         }
 
     @Tool(
@@ -2899,6 +3075,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         ],
     )
     async def tool_operator(self, name: str = "", **kwargs: Any) -> Dict[str, Any]:
+        started_at = time.monotonic()
         blocked = self._tool_block("arknights_operator_values", kwargs)
         if blocked:
             return blocked
@@ -2921,10 +3098,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             }
         if image:
             if stream_id:
-                self._mark_served("operator", {"name": name}, stream_id)
-                # 等发送结果再决定话术：发成功时立即拦截同轮文字回复；发失败时让大模型用数值摘要兜底
-                sent = await self._send_image(image, stream_id)
+                # 先等实际发送结果再写去重标记，避免发图失败时误拦后续 8 秒内的正常重试
+                sent = await self._send_image(image, stream_id, started_at=started_at)
                 if sent:
+                    self._mark_served("operator", {"name": name}, stream_id)
                     self._suppress_followup_reply(stream_id)
                     return {
                         "name": "arknights_operator_values",
@@ -2963,6 +3140,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         ],
     )
     async def tool_drop(self, item: str = "", limit: int = 8, **kwargs: Any) -> Dict[str, Any]:
+        started_at = time.monotonic()
         blocked = self._tool_block("arknights_material_drop", kwargs)
         if blocked:
             return blocked
@@ -2977,12 +3155,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         try:
             text, image = await self._answer("drop", {"item": item, "limit": limit})
         except Exception as exc:
-            return {"name": "arknights_material_drop", "content": f"查询「{item}」掉率失败：{exc}"}
+            self.ctx.logger.error("工具掉率查询失败 item=%s: %s", item, exc)
+            return {
+                "name": "arknights_material_drop",
+                "content": f"查询「{item}」掉率失败，请直接告诉用户稍后再试，不要猜测数据。",
+            }
         if image:
-            if stream_id:
-                self._mark_served("drop", {"item": item}, stream_id)
-            sent = await self._send_image(image, stream_id) if stream_id else False
+            sent = await self._send_image(image, stream_id, started_at=started_at) if stream_id else False
             if sent:
+                self._mark_served("drop", {"item": item}, stream_id)
                 self._suppress_followup_reply(stream_id)
                 return {
                     "name": "arknights_material_drop",

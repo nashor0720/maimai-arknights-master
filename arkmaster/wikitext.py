@@ -11,15 +11,15 @@ from typing import Dict, List, Optional, Tuple
 
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _BR_RE = re.compile(r"<br\s*/?>", re.I)
-_TAG_RE = re.compile(r"</?(?:color|span|div|center|big|small|b|i|u|s|font|sup|sub|p|ruby|rt|rp)\b[^>]*>", re.I)
+_TAG_RE = re.compile(
+    r"</?(?:color|span|div|center|big|small|b|i|u|s|del|ins|font|sup|sub|p|ruby|rt|rp|"
+    r"section|code|poem|pre|nowiki|ref|hr|strong|em|mark|abbr|kbd|tt)\b[^>]*>",
+    re.I,
+)
 
-# 这些模板的“展示文本”是最后一个位置参数
-_DISPLAY_LAST = {
-    "color", "colour", "术语", "变动数值lite", "变动数值", "+", "-", "异常效果",
-    "特殊机制", "技能释义", "干员技能", "链接", "popup-text", "划掉", "高亮",
-}
 # 这些模板整体丢弃（不产生可见文本）
 _DROP = {"材料消耗", "popup", "ads/normal", "ads/mobile", "pathnav2", "干员页面名", "板块", "图标", "icon", "fa", "fas", "far", "fab"}
+_CHANGE_DIRS = {"+", "-", "up", "down", "↑", "↓", "上升", "下降", "增", "减"}
 
 
 def strip_comments(text: str) -> str:
@@ -27,12 +27,13 @@ def strip_comments(text: str) -> str:
 
 
 def find_templates(
-    text: str, names: Optional[set] = None
+    text: str, names: Optional[set] = None, _depth: int = 0
 ) -> List[Tuple[str, str, int, int]]:
-    """扫描顶层模板调用。
+    """扫描模板调用。
 
     返回 ``(模板名, 模板体(不含外层花括号), 起始下标, 结束下标)``。
-    ``names`` 非空时只保留这些模板名（含嵌套层级内的同名模板）。
+    * ``names is None``：仅返回互不重叠的顶层模板（供 :func:`_render_wikitext` 原地切片替换）。
+    * ``names`` 非空：当外层模板不在目标集合中时，自动递归深入模板体查找嵌套目标（最大深度 16）。
     """
     out: List[Tuple[str, str, int, int]] = []
     i, n = 0, len(text)
@@ -60,6 +61,9 @@ def find_templates(
         name = _template_name(body)
         if names is None or name in names:
             out.append((name, body, start, j))
+        elif _depth < 16 and "{{" in body:
+            for sub_name, sub_body, s, e in find_templates(body, names, _depth + 1):
+                out.append((sub_name, sub_body, start + 2 + s, start + 2 + e))
         i = j
     return out
 
@@ -193,6 +197,10 @@ def _render_template(name: str, body: str) -> str:
         return "".join(_render_wikitext(p) for p in positional[:2])
     if name == "修正lite" and positional:
         return _render_wikitext(positional[0])
+    if name == "变动数值" and len(positional) >= 2:
+        # PRTS 常见写法为 {{变动数值|20001|+}} 或 {{变动数值|5%|-}}（值在前、方向在后）
+        if positional[-1].strip().lower() in _CHANGE_DIRS:
+            return _render_wikitext(positional[0])
     if positional:
         return _render_wikitext(positional[-1])
     for key in ("内容", "文本", "text", "1"):
@@ -244,8 +252,17 @@ def parse_materials(text: str) -> List[Tuple[str, str]]:
 def parse_int(value: str, default: int = 0) -> int:
     if not value:
         return default
-    m = re.search(r"-?\d+", value.replace(",", ""))
-    return int(m.group(0)) if m else default
+    clean = value.replace(",", "").strip()
+    m = re.search(r"(-?\d+(?:\.\d+)?)\s*([万wW亿])?", clean)
+    if not m:
+        return default
+    num = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit in ("万", "w"):
+        return int(round(num * 10000))
+    if unit == "亿":
+        return int(round(num * 100000000))
+    return int(num)
 
 
 def parse_float(value: str, default: float = 0.0) -> float:
@@ -256,12 +273,15 @@ def parse_float(value: str, default: float = 0.0) -> float:
 
 
 def section(wikitext: str, title: str, level: int = 2) -> str:
-    """取出 ``==title==`` 到下一个同级（或更高级）标题之间的内容。"""
-    marker = "=" * level + title + "=" * level
-    idx = wikitext.find(marker)
-    if idx < 0:
+    """取出 ``==title==``（兼容两侧空白 ``== title ==``）到下一个同级或更高级标题之间的内容。"""
+    hdr_re = re.compile(
+        r"^={" + str(level) + r"}\s*" + re.escape(title) + r"\s*={" + str(level) + r"}\s*$",
+        re.M,
+    )
+    hit = hdr_re.search(wikitext)
+    if not hit:
         return ""
-    start = idx + len(marker)
+    start = hit.end()
     pattern = re.compile(r"^={2,%d}[^=\n]+={2,%d}\s*$" % (level, level), re.M)
     m = pattern.search(wikitext, start)
     return wikitext[start : m.start()] if m else wikitext[start:]

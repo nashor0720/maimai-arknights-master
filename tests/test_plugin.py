@@ -1129,6 +1129,211 @@ async def test_single_char_and_followup_suppression(p) -> None:
     print("  ✓ @Tool 发图后拦截同轮多余文字回复，新普通消息自动恢复")
 
 
+async def test_v266_audit_regressions(p) -> None:
+    """验证 v2.6.6 全量代码审查修复项：敌人多级继承链、ISO时间、日历穿透与并存卡池、禁网解析、并发会话隔离等。"""
+    from pathlib import Path
+    from arkmaster.calendar import Banner, Calendar, _to_ts
+    from arkmaster.model import parse_enemy
+    from arkmaster.prts import Prts
+    from arkmaster.service import ArkService, ServiceConfig
+    from arkmaster import net as ark_net
+
+    # 1. 敌人 3 级链式继承（Lv.1 改过的攻击力与抗性必须在 Lv.2 保留，不能退回 Lv.0）
+    wikitext_3lv = (
+        "{{敌人信息/common2|id=E1|名称=测试首领|地位级别=领袖}}\n"
+        "{{敌人信息/levelcontent|index=0|最大生命值=10000|攻击力=500|防御力=300|法术抗性=20|眩晕抗性=无}}\n"
+        "{{敌人信息/levelcontent|index=1|攻击力=800|眩晕抗性=有|天赋=第一阶段强化}}\n"
+        "{{敌人信息/levelcontent|index=2|最大生命值=25000}}\n"
+    )
+    en = parse_enemy(wikitext_3lv, "测试首领")
+    assert len(en.levels) == 3
+    assert en.levels[2].hp == "25000"
+    assert en.levels[2].atk == "800", f"Lv.2 攻击力回退到了 Lv.0：{en.levels[2].atk}"
+    assert "眩晕" in en.levels[2].immunities, f"Lv.2 眩晕免疫丢失：{en.levels[2].immunities}"
+    assert en.levels[2].talent == "第一阶段强化"
+    print("  ✓ 敌人多等级（Lv.0 → Lv.1 → Lv.2）逐级链式继承正确")
+
+    # 2. 日历 _to_ts 支持 ISO-8601 T 分隔符、秒数与 Z/+08:00/+09:00 时区
+    ts_plain = _to_ts("2026-11-01 16:00")
+    ts_iso_naive = _to_ts("2026-11-01T16:00:00")
+    ts_iso_cn = _to_ts("2026-11-01T16:00:00+08:00")
+    ts_iso_utc = _to_ts("2026-11-01T08:00:00Z")
+    ts_iso_jp = _to_ts("2026-11-01T17:00:00+09:00")
+    assert ts_plain is not None and ts_plain == ts_iso_naive == ts_iso_cn == ts_iso_utc == ts_iso_jp
+    print("  ✓ 日历时间解析完整兼容 ISO-8601 T 分隔符与各时区偏移")
+
+    # 3. 日历 30 分钟 max_age 穿透 PRTS 7 天旧缓存 + 同时间窗双卡池不互相覆盖
+    tmp_cal = tempfile.mkdtemp(prefix="ark-v266-")
+    try:
+        prts_tmp = Prts(tmp_cal, ttl=7 * 86400)
+        cal_tmp = Calendar(prts_tmp, os.path.join(tmp_cal, "calendar"), ttl=1800)
+        # 预置一份 2 小时前的 PRTS wikitext 缓存（对 7 天 TTL 未过期，但对日历 30 分钟 TTL 已过期）
+        key_b1 = "wikitext:卡池一览/限时寻访"
+        prts_tmp._cache_write(key_b1, "OLD_WIKITEXT")
+        prts_tmp._mem_ts[key_b1] = time.time() - 7200
+        p_disk = prts_tmp._cache_path(key_b1)
+        if p_disk and os.path.exists(p_disk):
+            blob = json.loads(Path(p_disk).read_text(encoding="utf-8"))
+            blob["ts"] = time.time() - 7200
+            Path(p_disk).write_text(json.dumps(blob), encoding="utf-8")
+        assert prts_tmp._cache_read(key_b1) == "OLD_WIKITEXT"
+        assert prts_tmp._cache_read(key_b1, max_age=1800) is None, "max_age 未穿透 7 天旧缓存"
+
+        # 同期同起止时间的限定池 + 联合行动池必须同时保留，而公告空壳池自动归并
+        b_lim = Banner(name="将雪投火", page="将雪投火", series="限定寻访·庆典", start=1000, end=2000, six=["塔露拉", "冻河"])
+        b_joint = Banner(name="联合行动24", page="联合行动24", series="", start=1000, end=2000, six=["林", "焰影苇草"])
+        b_shell = Banner(name="将雪投火寻访", page="", series="特殊寻访", start=1000, end=2000, six=[], section="某活动")
+        orig_wt = prts_tmp.wikitext
+        prts_tmp.wikitext = lambda page, refresh=False, max_age=None: ""  # type: ignore[assignment]
+        from arkmaster import calendar as cal_mod
+        orig_pb, orig_pr = cal_mod.parse_banners, cal_mod.parse_rotating_banners
+        cal_mod.parse_banners = lambda _t: [b_lim, b_joint, b_shell]  # type: ignore[assignment]
+        cal_mod.parse_rotating_banners = lambda _t: []  # type: ignore[assignment]
+        try:
+            merged_bans = cal_tmp.banners(activities=[])
+            names_kept = {b.name for b in merged_bans}
+            assert names_kept == {"将雪投火", "联合行动24"}, f"同期双卡池被误覆盖：{names_kept}"
+        finally:
+            cal_mod.parse_banners, cal_mod.parse_rotating_banners = orig_pb, orig_pr
+            prts_tmp.wikitext = orig_wt  # type: ignore[assignment]
+        print("  ✓ 日历缓存 max_age 穿透生效，且同期并存多卡池不再互相覆盖")
+
+        # 4. 解析期 allow_network=False 严禁触发任何网络请求
+        orig_fetch = ark_net.fetch_json
+        net_called = 0
+
+        def _forbid_net(*_a, **_kw):
+            nonlocal net_called
+            net_called += 1
+            raise AssertionError("解析期不应发起同步 HTTP 请求")
+
+        ark_net.fetch_json = _forbid_net  # type: ignore[assignment]
+        try:
+            empty_prts = Prts(os.path.join(tmp_cal, "empty_prts"), ttl=60)
+            assert empty_prts.find_enemy("未知怪物", allow_network=False) is None
+            assert net_called == 0
+        finally:
+            ark_net.fetch_json = orig_fetch  # type: ignore[assignment]
+        print("  ✓ 解析期 find_enemy(allow_network=False) 零网络阻塞验证通过")
+
+        # 5. 单字材料「糖/碳」不会错配未知新材料
+        svc_tmp = ArkService(ServiceConfig(cache_dir=os.path.join(tmp_cal, "svc")))
+        svc_tmp.yituliu_values = lambda: {  # type: ignore[assignment]
+            "糖": {"itemValue": 2.0, "itemValueAp": 5.7, "rarity": 1},
+            "碳": {"itemValue": 1.0, "itemValueAp": 2.1, "rarity": 1},
+            "固源岩": {"itemValue": 1.5, "itemValueAp": 4.8, "rarity": 1},
+        }
+        assert svc_tmp.item_sanity_value("未知焦糖结晶") == 0.0
+        assert svc_tmp.item_sanity_value("高纯碳纤维板") == 0.0
+        assert svc_tmp.item_sanity_value("糖") == 5.7
+        svc_tmp.close()
+        print("  ✓ 一图流估值兜底不再将未知材料错配为单字「糖/碳」")
+    finally:
+        shutil.rmtree(tmp_cal, ignore_errors=True)
+
+    # 6. 前缀指令切词修复（/ark 刷取、/ark 刷材料、/ark 敌人卡、/ark 技能卡、/ark 模组卡）
+    assert p._parse_command("刷取 固源岩") == ("drop", {"item": "固源岩"})
+    assert p._parse_command("刷材料 异铁组") == ("drop", {"item": "异铁组"})
+    assert p._parse_command("敌人卡 爱国者")[0] == "enemy" and "卡 " not in p._parse_command("敌人卡 爱国者")[1]["name"]
+    assert p._parse_command("技能卡 逻各斯 2") == ("skill", {"op": "逻各斯", "selector": "2"})
+    assert p._parse_command("模组卡 空弦 y") == ("module", {"op": "空弦", "selector": "y"})
+    print("  ✓ 前缀指令动词切词（刷取/刷材料/敌人卡/技能卡/模组卡）无残留字")
+
+    # 7. 多群并发会话隔离：其他群管理员插话不能让非白名单群的 @Tool 绕过黑白名单
+    orig_mode = p.config.access.mode
+    orig_wl = list(p.config.access.group_whitelist)
+    orig_admins = list(p.config.permission.admin_users)
+    try:
+        p.config.access.mode = "whitelist"
+        p.config.access.group_whitelist = ["726536549"]
+        p.config.permission.admin_users = ["2363561268"]
+        # 非白名单群 999999999 普通用户先发消息
+        await call_hook(p, "今天天气不错", user_id="10001", group_id="999999999", session="sess-unauth")
+        # 紧接着白名单群管理员发消息（覆盖了全局 _last_*）
+        await call_hook(p, "晚上好", user_id="2363561268", group_id="726536549", session="sess-admin")
+        # 此时大模型异步回调 sess-unauth 的工具调用：必须按 sess-unauth 拦截，绝不能借用管理员放行
+        blk = p._tool_block("arknights_operator_values", {"stream_id": "sess-unauth"})
+        assert blk is not None and "不可用" in blk["content"], f"并发会话串台导致越权放行：{blk}"
+        allow_adm = p._tool_block("arknights_operator_values", {"stream_id": "sess-admin"})
+        assert allow_adm is None, f"白名单会话被误拦：{allow_adm}"
+        print("  ✓ 多会话并发 @Tool 权限校验严格按 stream_id 隔离")
+    finally:
+        p.config.access.mode = orig_mode
+        p.config.access.group_whitelist = orig_wl
+        p.config.permission.admin_users = orig_admins
+
+    # 8. AUDIT.md 复核修复回归：变动数值 / 嵌套模板 / 人员档案 / 带空格小节 / 中文单位
+    import io
+    from arkmaster import wikitext as wt
+    from arkmaster.model import parse_operator
+    from arkmaster.calendar import Activity, parse_announce_banners, parse_timeline, _split_sections
+    from arkmaster.drops import Penguin
+    from arkmaster.yituliu import Yituliu
+    from arkmaster import render as op_render
+    from arkmaster import recruit_render, recruit_scan
+    from arkmaster.recruit import RecruitOp
+    from PIL import Image as _PILImage
+
+    assert wt.strip_markup("造成相当于攻击力{{变动数值|5%|-}}的真实溅射伤害") == "造成相当于攻击力5%的真实溅射伤害"
+    assert wt.strip_markup("可吸收{{变动数值|20001|+}}法术伤害") == "可吸收20001法术伤害"
+    assert wt.strip_markup("{{变动数值lite|up|蓝|115%}}伤害") == "115%伤害"
+    assert wt.strip_markup("保留<del>删掉</del><section begin=a/>正文") == "保留删掉正文"
+    nested = wt.find_templates("{{outer|a={{inner|x=1}}}}{{inner|y=2}}", {"inner"})
+    assert len(nested) == 2 and "x=1" in nested[0][1] and "y=2" in nested[1][1], nested
+    assert wt.parse_int("3w") == 30000 and wt.parse_int("1.2万") == 12000
+    assert "内容" in wt.section("== 模组 ==\n内容\n== 其他 ==", "模组", 2)
+    op_prof = parse_operator("{{CharinfoV2|干员名=测试干员}}\n== 干员档案 ==\n{{人员档案|基础档案=基础|档案1文本=第一份档案}}", "测试干员")
+    assert op_prof.profile.get("基础档案") == "基础" and op_prof.profile.get("档案1") == "第一份档案", op_prof.profile
+    print("  ✓ 变动数值/嵌套模板/空格标题/中文单位/人员档案 解析回归通过")
+
+    # 9. AUDIT.md 日历深度回归：无空格区间不误判 -2026 时区 / 公告六星括号说明 / 未来常驻 / 时间轴 / 末尾标题 / 同名不同号卡池
+    assert _to_ts("2026-11-01 16:00-2026-11-15 03:59") == _to_ts("2026-11-01 16:00"), "日期区间误把 -2026 当成时区偏移"
+    assert _split_sections("AAAA\n== 末尾 ==")[-1] == ("末尾", "")
+    ann_text = (
+        "== 【卫戍寻访】限时开启 ==\n"
+        "活动时间：11月08日 16:00 - 11月22日 03:59\n"
+        "★★★★★★（6★出率：2%）：Mon3tr / 烛煌 / 真言\n"
+        "★★★★★（5★出率：8%）：拉普兰德 / 德克萨斯\n"
+    )
+    ann_bans = parse_announce_banners(ann_text, year_hint=_to_ts("2026-11-01 00:00"))
+    assert len(ann_bans) == 1 and ann_bans[0].six == ["Mon3tr", "烛煌", "真言"] and ann_bans[0].page == "", ann_bans
+    now_oct = _to_ts("2026-10-01 20:00")
+    future_perm = Activity(name="卫戍协议", start=_to_ts("2026-11-08 16:00"), end=_to_ts("2027-11-07 03:59"))
+    assert Calendar(Prts())._permanent_rows([future_perm], now_oct) == [], "未来常驻玩法不应出现在近期常驻更新"
+    tl_phases = parse_timeline("{{活动时间轴\n|t1=2026-11-08 16:00;;序列Ⅰ更新\n}}", future_perm)
+    assert len(tl_phases) == 1 and tl_phases[0].end is None, tl_phases
+    print("  ✓ 日历无空格区间时区、公告六星括号正则、未来常驻与时间轴回归通过")
+
+    # 10. 一图流严格 itemValueAp / 企鹅过期活动关过滤与单字禁子串 / render.to_png_bytes 缩放 / 公招卡防自循环识图
+    assert Yituliu._ap_val({"itemValue": 1.0, "itemValueAp": 0.0}) == 0.0
+    peng = Penguin()
+    peng._items = [{"itemId": "1", "name": "异铁", "alias": {}}, {"itemId": "2", "name": "糖", "alias": {}}]
+    peng._items_ts = time.time()
+    assert peng.find_item("铁") is None and (peng.find_item("糖") or {}).get("name") == "糖"
+    peng._stages = [
+        {"stageId": "main_01-07", "code": "1-7", "stageType": "MAIN", "apCost": 6},
+        {"stageId": "act_old_01", "code": "OLD-1", "stageType": "ACTIVITY", "apCost": 18,
+         "existence": {"CN": {"exist": True, "openTime": 1000, "closeTime": 2000}}},
+    ]
+    peng._stages_ts = time.time()
+    assert [s["stageId"] for s in peng.usable_stages()] == ["main_01-07"]
+    scaled_png = op_render.to_png_bytes(_PILImage.new("RGB", (1080, 540), (20, 24, 30)), 400)
+    with _PILImage.open(io.BytesIO(scaled_png)) as im_check:
+        assert im_check.width == 400
+    # 插件自己渲染的白底公招结果卡绝不能再被 has_recruit_ui 误认成游戏截图
+    sample_combo = recruit_render.Combo(
+        tags=("费用回复", "新手"),
+        matches=[RecruitOp(name="夜刀", tags=["先锋", "新手"], rarity=2)],
+    )
+    rendered_card = recruit_render.render_recruit(["费用回复", "新手", "近卫", "狙击", "术师"], [sample_combo])
+    assert recruit_scan.has_recruit_ui(rendered_card) is False, "插件自己画的公招卡被误判成了游戏截图"
+    for fx in ("tools/fixtures/recruit_sample.png", "tools/fixtures/recruit_sample_gold.png"):
+        fx_path = Path(ROOT) / fx
+        if fx_path.exists():
+            assert recruit_scan.has_recruit_ui(str(fx_path)) is True, f"真实截图未通过版式校验：{fx}"
+    print("  ✓ 估值口径、过期活动关过滤、PNG 统一缩放与公招卡防自循环识图回归通过")
+
+
 async def main(argv) -> int:
     quick = "quick" in argv
     p = make_plugin()
@@ -1137,8 +1342,8 @@ async def main(argv) -> int:
     cases = [test_config, test_tools_registered, test_usage_help, test_removed_features,
              test_prefix_and_group, test_access, test_schema_labels, test_keyword_reply,
              test_auto_sync, test_fuzzy_item, test_natural_language,
-             test_single_char_and_followup_suppression, test_riic_removed,
-             test_broadcast]
+             test_single_char_and_followup_suppression, test_v266_audit_regressions,
+             test_riic_removed, test_broadcast]
     if not quick:
         cases += [test_operator, test_no_double_send, test_drop, test_drop_rules,
                   test_recruit_scan, test_recruit_scan_gold, test_recruit_scan_gold5,

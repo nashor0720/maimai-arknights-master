@@ -108,12 +108,18 @@ def build() -> int:
 
 
 def _carry_over_personal_config() -> str | None:
-    """把已安装目录里 config.toml 的 admin_users 等个人设置抄到 dist 的 config.toml。"""
+    """把已安装目录里 config.toml 的 admin_users 等个人设置抄到安装目录，并同步最新 config_version。"""
+    import json
+
     src = INSTALLED / "config.toml"
     if not src.exists():
         return None
     # utf-8-sig 会把可能存在的 BOM 吃掉，避免它被原样搬回去
-    return src.read_text(encoding="utf-8-sig")
+    text = src.read_text(encoding="utf-8-sig")
+    ver = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8")).get("version", "")
+    if ver:
+        text = re.sub(r'(config_version\s*=\s*)"[^"]*"', rf'\1"{ver}"', text, count=1)
+    return text
 
 
 def install() -> int:

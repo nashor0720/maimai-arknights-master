@@ -12,7 +12,10 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageChops, ImageDraw
@@ -71,7 +74,7 @@ _NUM_TOKEN_RE = re.compile(r"[+\-]?\d+(?:\.\d+)?%?")
 class Assets:
     """资源提供者：返回 PIL 图片或 None（此时渲染占位图形）。"""
 
-    def portrait(self, char_id: str, name: str = "") -> Optional[Image.Image]:
+    def portrait(self, char_id: str, name: str = "", has_e2: Optional[bool] = None) -> Optional[Image.Image]:
         return None
 
     def bust_e2(self, char_id: str, name: str = "") -> Optional[Image.Image]:
@@ -248,110 +251,262 @@ def _skill_progression(sk) -> List[str]:
 # ------------------------------------------------------------------ 1. Hero 顶栏
 
 
-_FOCUS_CACHE: Dict[str, Tuple[float, float, float]] = {}
+_FOCUS_CACHE: Dict[str, Tuple[float, float, float, float]] = {}
+_FOCUS_DISK_LOCK = threading.Lock()
+_FOCUS_DISK_LOADED: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {}
+
+
+def _load_focus_disk(cache_dir: str) -> Dict[str, Tuple[float, float, float, float]]:
+    if cache_dir in _FOCUS_DISK_LOADED:
+        return _FOCUS_DISK_LOADED[cache_dir]
+    data: Dict[str, Tuple[float, float, float, float]] = {}
+    path = os.path.join(cache_dir, "e2_focus_v2.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, list) and len(v) == 4:
+                    data[str(k)] = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+    except Exception:
+        pass
+    _FOCUS_DISK_LOADED[cache_dir] = data
+    return data
+
+
+def _save_focus_disk(cache_dir: str, key: str, val: Tuple[float, float, float, float]) -> None:
+    try:
+        with _FOCUS_DISK_LOCK:
+            data = _load_focus_disk(cache_dir)
+            if len(data) > 1024:
+                data.clear()
+            data[key] = val
+            os.makedirs(cache_dir, exist_ok=True)
+            path = os.path.join(cache_dir, "e2_focus_v2.json")
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({k: [round(x, 5) for x in v] for k, v in data.items()}, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _locate_e2_focus_fft(
+    splash: Image.Image,
+    bust: Image.Image,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Alpha 掩码多尺度归一化互相关（ZNCC + FFT）定位官方半身像在精二立绘中的精确区域。"""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        from scipy import fft as _fft  # type: ignore[import-not-found]
+        _next_len = _fft.next_fast_len
+    except ImportError:
+        _fft = np.fft
+        _next_len = lambda n: 1 << max(1, (int(n) - 1)).bit_length()
+
+    bw_orig, bh_orig = bust.size
+    sw_orig, sh_orig = splash.size
+    bu_crop = bust.convert("RGBA").crop((0, 0, bw_orig, max(16, int(bh_orig * 0.85))))
+    crop_aspect = bu_crop.height / float(bu_crop.width)
+
+    def _run_zncc(
+        I_rgb, I_a, I_sq, F_I, F_I2, F_Ia, H: int, W: int, PH: int, PW: int,
+        tw: int, th: int,
+    ) -> Tuple[float, int, int]:
+        t_arr = np.asarray(bu_crop.resize((tw, th), Image.BILINEAR), dtype=np.float32)
+        M = (t_arr[:, :, 3] > 200).astype(np.float32)
+        N = float(M.sum())
+        if N < 18.0:
+            return (-1.0, 0, 0)
+        T_rgb = t_arr[:, :, :3] * (1.0 / 255.0)
+        T0 = np.empty_like(T_rgb)
+        for c in range(3):
+            mu = float((T_rgb[:, :, c] * M).sum()) / N
+            T0[:, :, c] = (T_rgb[:, :, c] - mu) * M
+        norm_T = float(np.sqrt(np.sum(T0 * T0)))
+        if norm_T < 1e-4:
+            return (-1.0, 0, 0)
+        vy, vx = H - th + 1, W - tw + 1
+        FM = np.conj(_fft.rfft2(M, s=(PH, PW)))
+        num = np.zeros((vy, vx), dtype=np.float32)
+        sIm = np.zeros((vy, vx), dtype=np.float32)
+        for c in range(3):
+            FTc = np.conj(_fft.rfft2(T0[:, :, c], s=(PH, PW)))
+            num += _fft.irfft2(F_I[c] * FTc, s=(PH, PW))[:vy, :vx]
+            sI = _fft.irfft2(F_I[c] * FM, s=(PH, PW))[:vy, :vx]
+            sIm += sI * sI
+        sI2 = _fft.irfft2(F_I2 * FM, s=(PH, PW))[:vy, :vx]
+        var_I = np.maximum(1e-5, sI2 - sIm / N)
+        zncc = num / (norm_T * np.sqrt(var_I))
+        cov = _fft.irfft2(F_Ia * FM, s=(PH, PW))[:vy, :vx] / N
+        zncc = np.where(cov >= 0.78, zncc, -1.0)
+        idx = int(np.argmax(zncc))
+        sc = float(zncc.flat[idx])
+        yy, xx = divmod(idx, vx)
+        return (sc, xx, yy)
+
+    # 第一级：160px 全图多尺度稠密搜索（覆盖 4.8% ~ 44% 宽度的所有半身像尺度）
+    W = 160
+    H = max(1, int(round(sh_orig * W / float(sw_orig))))
+    sp_arr = np.asarray(splash.convert("RGBA").resize((W, H), Image.BILINEAR), dtype=np.float32)
+    I_rgb = sp_arr[:, :, :3] * (1.0 / 255.0)
+    I_a = (sp_arr[:, :, 3] > 128).astype(np.float32)
+    I_sq = np.sum(I_rgb * I_rgb, axis=2)
+
+    scales: List[float] = []
+    s = 0.048
+    while s <= 0.44:
+        scales.append(s)
+        s *= 1.12
+
+    max_tw = min(W - 1, int(round(W * max(scales))))
+    max_th = min(H - 1, int(round(max_tw * crop_aspect)))
+    PH = int(_next_len(H + max_th - 1))
+    PW = int(_next_len(W + max_tw - 1))
+    F_I = [_fft.rfft2(I_rgb[:, :, c], s=(PH, PW)) for c in range(3)]
+    F_I2 = _fft.rfft2(I_sq, s=(PH, PW))
+    F_Ia = _fft.rfft2(I_a, s=(PH, PW))
+
+    best = (-1.0, 0.0, 0.0, 0.14)
+    for bw_frac in scales:
+        tw = max(7, int(round(W * bw_frac)))
+        th = max(12, int(round(tw * crop_aspect)))
+        if tw >= W - 1 or th >= H - 1:
+            continue
+        sc, xx, yy = _run_zncc(I_rgb, I_a, I_sq, F_I, F_I2, F_Ia, H, W, PH, PW, tw, th)
+        if sc > best[0]:
+            best = (sc, xx / float(W), yy / float(H), tw / float(W))
+
+    # 第二级：384px 局部窗口精修坐标与尺度
+    sc_c, x0_f, y0_f, bwf_c = best
+    if sc_c >= 0.35:
+        W2 = 384
+        H2 = max(1, int(round(sh_orig * W2 / float(sw_orig))))
+        sp2_arr = np.asarray(splash.convert("RGBA").resize((W2, H2), Image.BILINEAR), dtype=np.float32)
+        I2_rgb = sp2_arr[:, :, :3] * (1.0 / 255.0)
+        I2_a = (sp2_arr[:, :, 3] > 128).astype(np.float32)
+        best2 = best
+        for mult in (0.93, 0.97, 1.0, 1.03, 1.07):
+            bw_frac = max(0.044, min(0.48, bwf_c * mult))
+            tw = max(10, int(round(W2 * bw_frac)))
+            th = max(16, int(round(tw * crop_aspect)))
+            if tw >= W2 or th >= H2:
+                continue
+            cx0, cy0 = int(round(x0_f * W2)), int(round(y0_f * H2))
+            pad = 14
+            rx0, ry0 = max(0, cx0 - pad), max(0, cy0 - pad)
+            rx1, ry1 = min(W2, cx0 + tw + pad), min(H2, cy0 + th + pad)
+            if rx1 - rx0 < tw or ry1 - ry0 < th:
+                continue
+            sub_rgb = I2_rgb[ry0:ry1, rx0:rx1]
+            sub_a = I2_a[ry0:ry1, rx0:rx1]
+            sub_sq = np.sum(sub_rgb * sub_rgb, axis=2)
+            sH, sW = sub_a.shape
+            pH = int(_next_len(sH + th - 1))
+            pW = int(_next_len(sW + tw - 1))
+            sFI = [_fft.rfft2(sub_rgb[:, :, c], s=(pH, pW)) for c in range(3)]
+            sFI2 = _fft.rfft2(sub_sq, s=(pH, pW))
+            sFIa = _fft.rfft2(sub_a, s=(pH, pW))
+            sc, xx, yy = _run_zncc(sub_rgb, sub_a, sub_sq, sFI, sFI2, sFIa, sH, sW, pH, pW, tw, th)
+            if sc > best2[0]:
+                best2 = (sc, (rx0 + xx) / float(W2), (ry0 + yy) / float(H2), tw / float(W2))
+        best = best2
+
+    sc_final, x0_f, y0_f, bw_f = best
+    if sc_final < 0.48:
+        return None
+    bh_f = bw_f * (bh_orig / float(bw_orig)) * (sw_orig / float(sh_orig))
+    return (x0_f, y0_f, bw_f, bh_f)
 
 
 def _locate_e2_focus(
     splash: Image.Image,
     bust: Image.Image,
     cache_key: str = "",
-) -> Optional[Tuple[float, float, float]]:
-    """利用官方精二半身像（180×360）在精二立绘大图中的像素匹配，定位角色脸部/上身精确坐标。
+    cache_dir: Optional[str] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """利用官方精二半身像（180×360）在精二立绘大图中的匹配，定位官方半身像精确边界。
 
-    返回 ``(focus_x, focus_y, bust_width_fraction)``，采用粗搜（180px）+ 精修（360px）两级采样，
-    单次耗时约 35ms，并缓存在进程内。
+    返回 ``(x0_frac, y0_frac, bw_frac, bh_frac)``：
+    优先使用 Alpha 掩码多尺度 ZNCC（约 70ms，极境/黑键/塔露拉等大背景图互相关 >0.93），
+    并持久化缓存至磁盘（命中 0ms）；缺 numpy 时回退纯 Python 采样匹配。
     """
-    if cache_key and cache_key in _FOCUS_CACHE:
-        return _FOCUS_CACHE[cache_key]
-
     bw, bh = bust.size
     if bw < 32 or bh < 32 or splash.width < 64 or splash.height < 64:
         return None
 
-    b_rgba = bust.convert("RGBA")
-    b_px = b_rgba.load()
-    samples: List[Tuple[float, float, int, int, int]] = []
-    for gy in range(7):
-        v = 0.10 + gy * (0.56 / 6.0)
-        py = int(bh * v)
-        for gx in range(6):
-            u = 0.22 + gx * (0.56 / 5.0)
-            px = int(bw * u)
-            r, g, b, a = b_px[px, py]
-            if a > 230:
-                samples.append((u, v, r, g, b))
-    if len(samples) < 10:
-        return None
+    full_key = f"v2:{cache_key}:{splash.width}x{splash.height}" if cache_key else ""
+    if full_key and full_key in _FOCUS_CACHE:
+        return _FOCUS_CACHE[full_key]
+    if full_key and cache_dir:
+        with _FOCUS_DISK_LOCK:
+            disk_hit = _load_focus_disk(cache_dir).get(full_key)
+        if disk_hit is not None:
+            _FOCUS_CACHE[full_key] = disk_hit
+            return disk_hit
 
-    bust_aspect = bh / float(bw)
-    sp_rgb = splash.convert("RGB")
-    n_s = len(samples)
+    result = _locate_e2_focus_fft(splash, bust)
+    if result is None:
+        # 兜底：无 numpy 环境时退回纯 Python Alpha 门控稀疏匹配
+        b_rgba = bust.convert("RGBA")
+        b_px = b_rgba.load()
+        samples: List[Tuple[float, float, int, int, int]] = []
+        for gy in range(7):
+            v = 0.10 + gy * (0.56 / 6.0)
+            py = int(bh * v)
+            for gx in range(6):
+                u = 0.22 + gx * (0.56 / 5.0)
+                px = int(bw * u)
+                r, g, b, a = b_px[px, py]
+                if a > 230:
+                    samples.append((u, v, r, g, b))
+        if len(samples) >= 10:
+            bust_aspect = bh / float(bw)
+            cw = 180
+            ch = max(1, int(splash.height * cw / float(splash.width)))
+            c_raw = splash.convert("RGBA").resize((cw, ch), Image.BILINEAR).tobytes()
+            n_s = len(samples)
+            best_coarse = (999.0, 0.5, 0.35, 0.14)
+            for bw_frac in (0.152, 0.19, 0.122, 0.24, 0.098, 0.30, 0.078, 0.38, 0.062):
+                tw = cw * bw_frac
+                th = tw * bust_aspect
+                if tw >= cw - 2 or th >= ch - 2:
+                    continue
+                offsets = [(int(tw * u), int(th * v), r, g, b) for (u, v, r, g, b) in samples]
+                max_x, max_y = int(cw - tw), int(ch - th)
+                best_err = best_coarse[0] * 3.0 * n_s
+                step = 2 if bw_frac < 0.14 else 3
+                for y in range(0, max_y, step):
+                    row_base = y * cw
+                    for x in range(0, max_x, step):
+                        err = 0
+                        opaque = 0
+                        for ox, oy, tr, tg, tb in offsets:
+                            idx = ((row_base + oy * cw) + (x + ox)) * 4
+                            if c_raw[idx + 3] > 128:
+                                opaque += 1
+                            err += abs(c_raw[idx] - tr) + abs(c_raw[idx + 1] - tg) + abs(c_raw[idx + 2] - tb)
+                            if err >= best_err:
+                                break
+                        else:
+                            if opaque >= n_s * 0.8:
+                                best_err = err
+                                best_coarse = (err / (3.0 * n_s), x / float(cw), y / float(ch), bw_frac)
+            if best_coarse[0] < 45.0:
+                _, x0_f, y0_f, bw_f = best_coarse
+                bh_f = bw_f * bust_aspect * (splash.width / float(splash.height))
+                result = (x0_f, y0_f, bw_f, bh_f)
 
-    # 第一级：180px 宽粗搜
-    cw = 180
-    ch = max(1, int(splash.height * cw / float(splash.width)))
-    c_raw = sp_rgb.resize((cw, ch), Image.BILINEAR).tobytes()
-    best_coarse = (999.0, 0.5, 0.35, 0.14)
-    for bw_frac in (0.062, 0.078, 0.098, 0.122, 0.152, 0.19, 0.24, 0.30, 0.38):
-        tw = cw * bw_frac
-        th = tw * bust_aspect
-        if tw >= cw - 2 or th >= ch - 2:
-            continue
-        offsets = [(int(tw * u), int(th * v), r, g, b) for (u, v, r, g, b) in samples]
-        max_x, max_y = int(cw - tw), int(ch - th)
-        best_err = best_coarse[0] * 3.0 * n_s
-        step = 2 if bw_frac < 0.14 else 3
-        for y in range(0, max_y, step):
-            row_base = y * cw
-            for x in range(0, max_x, step):
-                err = 0
-                for ox, oy, tr, tg, tb in offsets:
-                    idx = ((row_base + oy * cw) + (x + ox)) * 3
-                    err += abs(c_raw[idx] - tr) + abs(c_raw[idx + 1] - tg) + abs(c_raw[idx + 2] - tb)
-                    if err >= best_err:
-                        break
-                else:
-                    best_err = err
-                    best_coarse = (err / (3.0 * n_s), x / float(cw), y / float(ch), bw_frac)
-
-    # 第二级：360px 宽局部精修（在粗搜命中点附近细化坐标与尺度）
-    fw = 360
-    fh = max(1, int(splash.height * fw / float(splash.width)))
-    f_raw = sp_rgb.resize((fw, fh), Image.BILINEAR).tobytes()
-    _, c_x0, c_y0, c_frac = best_coarse
-    best_final: Optional[Tuple[float, float, float]] = None
-    best_f_score = 999.0
-    for mult in (0.88, 1.0, 1.14):
-        bw_frac = max(0.055, min(0.45, c_frac * mult))
-        tw = fw * bw_frac
-        th = tw * bust_aspect
-        if tw >= fw - 2 or th >= fh - 2:
-            continue
-        offsets = [(int(tw * u), int(th * v), r, g, b) for (u, v, r, g, b) in samples]
-        x_start = max(0, int(c_x0 * fw) - 10)
-        x_end = min(int(fw - tw), int(c_x0 * fw) + 12)
-        y_start = max(0, int(c_y0 * fh) - 10)
-        y_end = min(int(fh - th), int(c_y0 * fh) + 12)
-        best_err = best_f_score * 3.0 * n_s
-        for y in range(y_start, max(y_start + 1, y_end)):
-            row_base = y * fw
-            for x in range(x_start, max(x_start + 1, x_end)):
-                err = 0
-                for ox, oy, tr, tg, tb in offsets:
-                    idx = ((row_base + oy * fw) + (x + ox)) * 3
-                    err += abs(f_raw[idx] - tr) + abs(f_raw[idx + 1] - tg) + abs(f_raw[idx + 2] - tb)
-                    if err >= best_err:
-                        break
-                else:
-                    best_err = err
-                    best_f_score = err / (3.0 * n_s)
-                    best_final = ((x + tw * 0.5) / fw, (y + th * 0.30) / fh, bw_frac)
-
-    if best_final is not None and cache_key:
+    if result is not None and full_key:
         if len(_FOCUS_CACHE) > 512:
             _FOCUS_CACHE.clear()
-        _FOCUS_CACHE[cache_key] = best_final
-    return best_final
+        _FOCUS_CACHE[full_key] = result
+        if cache_dir:
+            _save_focus_disk(cache_dir, full_key, result)
+    return result
 
 
 def _prepare_hero_portrait(
@@ -365,8 +520,9 @@ def _prepare_hero_portrait(
 ) -> Image.Image:
     """裁切并渐隐 Hero 右侧立绘。
 
-    - 有精二立绘（4★~6★）：结合官方精二半身像自动定位角色主体焦点（解决塔露拉等大背景精二立绘中
-      人物偏下、过小的问题），将角色面部与上半身稳定锚定在右侧黄金视觉区，同时保留背景气势；
+    - 有精二立绘（4★~6★）：通过官方精二半身像在精二立绘中的精确区域 ``(x0, y0, bw, bh)``，
+      按官方半身像的取景角度与头肩比例将角色稳定锚定在右侧黄金视觉区（保头顶/双角/耳朵不裁切），
+      同时完整呈现周围精二背景气势；
     - 无精二立绘（1★~3★ 等）：原图为紧贴头顶裁切的角色全身立绘/小车图，镜头上移留出头顶呼吸空间，
       避免切掉头顶、兔耳或帽檐。
     """
@@ -374,21 +530,37 @@ def _prepare_hero_portrait(
     has_e2 = "e2" in (getattr(op, "elite", None) or {})
 
     if has_e2:
-        base_scale = max(art_w / max(1, src.width), (h * (1.45 if compact else 1.18)) / max(1, src.height))
+        base_scale = max(art_w / max(1, src.width), (h * (1.35 if compact else 1.12)) / max(1, src.height))
         bust = assets.bust_e2(op.char_id, op.name) if (assets is not None and hasattr(assets, "bust_e2")) else None
-        focus = _locate_e2_focus(src, bust, cache_key=op.char_id or op.name) if bust is not None else None
+        cache_dir = getattr(assets, "cache_dir", None) if assets is not None else None
+        focus = (
+            _locate_e2_focus(src, bust, cache_key=op.char_id or op.name, cache_dir=cache_dir)
+            if bust is not None
+            else None
+        )
         if focus is not None:
-            fx, fy, bw_frac = focus
-            min_bust_px = 92.0 if compact else 116.0
-            want_scale = min_bust_px / max(1.0, src.width * bw_frac)
-            scale = min(base_scale * 1.85, max(base_scale, want_scale))
-            nw = max(art_w, int(src.width * scale))
-            nh = max(h, int(src.height * scale))
+            x0, y0, bw_frac, bh_frac = focus
+            # 让官方半身像在 Hero 右栏占据 ~75% 高度（大卡约 128×256，紧凑卡约 88×176），
+            # 既保证极境/黑键/塔露拉等大背景干员清晰突出，又保留周围背景气场，上限 1.65x 防止过度放大发虚
+            target_bust_w = 88.0 if compact else 128.0
+            want_scale = target_bust_w / max(1.0, src.width * bw_frac)
+            scale = min(1.65, max(base_scale, want_scale))
+            nw = max(art_w, int(round(src.width * scale)))
+            nh = max(h, int(round(src.height * scale)))
             resized = src.resize((nw, nh), Image.LANCZOS)
-            target_x = art_w * 0.55
-            target_y = h * (0.34 if compact else 0.30)
-            cx = min(nw - art_w, max(0, int(nw * fx - target_x)))
-            cy = min(nh - h, max(0, int(nh * fy - target_y)))
+
+            bust_cx = nw * (x0 + bw_frac * 0.5)
+            bust_top = nh * y0
+            bust_h_px = nh * bh_frac
+
+            target_cx = art_w * 0.58
+            target_top = (
+                max(4.0, min(16.0, (h - bust_h_px) * 0.18))
+                if compact
+                else max(6.0, min(28.0, (h - bust_h_px) * 0.24))
+            )
+            cx = min(nw - art_w, max(0, int(round(bust_cx - target_cx))))
+            cy = min(nh - h, max(0, int(round(bust_top - target_top))))
             layer = resized.crop((cx, cy, cx + art_w, cy + h))
         else:
             nw, nh = max(art_w, int(src.width * base_scale)), max(h, int(src.height * base_scale))
@@ -425,9 +597,12 @@ def _prepare_hero_portrait(
         v = int(255 * (x / float(fade_w)) ** 1.5)
         fd.line((x, 0, x, h), fill=v)
     if not compact:
+        fade_b = Image.new("L", (art_w, h), 255)
+        fdb = ImageDraw.Draw(fade_b)
         for yy in range(h - 28, h):
             v = int(255 * (1.0 - (yy - (h - 28)) / 36.0))
-            fd.line((0, yy, art_w, yy), fill=min(255, max(0, v)))
+            fdb.line((0, yy, art_w, yy), fill=min(255, max(0, v)))
+        fade = ImageChops.multiply(fade, fade_b)
     layer.putalpha(ImageChops.multiply(alpha, fade))
     return layer
 
@@ -453,7 +628,11 @@ def _render_hero(op, assets: Assets) -> Image.Image:
 
     # 右侧立绘（半身展示 + 左/底渐隐融合；自动适配有无精二立绘）
     art_w = 500
-    portrait = assets.portrait(op.char_id, op.name)
+    has_e2 = "e2" in (getattr(op, "elite", None) or {})
+    try:
+        portrait = assets.portrait(op.char_id, op.name, has_e2=has_e2)
+    except TypeError:
+        portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
         cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=False)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
@@ -536,11 +715,15 @@ def _render_hero(op, assets: Assets) -> Image.Image:
         d.text((cx + cell_w / 2, y + 38), ellipsize(v, f_kv, cell_w - 12), font=f_kv, fill=HERO_TEXT, anchor="mm")
     y += bar_h + 12
 
-    # 特性
+    # 特性（超过 2 行时在第二行末尾加省略号，避免静默截断）
     if op.trait:
         f_tr = T.fonts().regular(13)
         runs = [("特性  ", accent)] + highlight_numbers(op.trait, HERO_SUB, (130, 188, 255))
         lines = wrap_runs(runs, f_tr, bar_w)
+        if len(lines) > 2:
+            second_txt = "".join(t for t, _ in lines[1])
+            clipped = ellipsize(second_txt + "…", f_tr, bar_w)
+            lines = [lines[0], highlight_numbers(clipped, HERO_SUB, (130, 188, 255))]
         draw_lines(d, lx, y, lines[:2], f_tr, 20)
 
     return _roundify(hero, CARD_RADIUS)
@@ -556,7 +739,7 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
     top_key = elite_keys[-1] if elite_keys else ""
     has_trust = any(op.trust.values())
     pot_rows = (len(op.potentials) + 1) // 2 if op.potentials else 0
-    row_step = 34 + (extra_h // max(2, len(elite_keys) + 2) if extra_h > 0 else 0)
+    row_step = min(40, 34 + (extra_h // max(2, len(elite_keys) + 2) if extra_h > 0 else 0))
     base_h = (
         CARD_PAD
         + 36
@@ -566,7 +749,13 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
         + (18 + pot_rows * 30 if pot_rows else 0)
         + CARD_PAD
     )
-    total_h = base_h + max(0, extra_h)
+    # 无潜能区时仅按实际消耗的行距增量扩高，避免底部多出未使用的空白
+    used_extra = (
+        max(0, extra_h)
+        if pot_rows
+        else (len(elite_keys) * (row_step - 34) + (4 if extra_h >= 16 else 0))
+    )
+    total_h = base_h + used_extra
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -812,6 +1001,77 @@ def _render_base_skill_card(op, width: int, assets: Assets, *, extra_h: int = 0)
     return img
 
 
+def _render_base_skill_card_wide(op, width: int, assets: Assets) -> Image.Image:
+    """全宽双列后勤技能卡：用于 5★/4★ 双技能等场景，将后勤技能横向并排以彻底消除双栏高度差与右侧留白。"""
+    accent = _accent_for(op)
+    inner = width - CARD_PAD * 2
+    col_gap = 14
+    col_w = (inner - col_gap) // 2
+    fn = T.fonts().bold(14)
+    fc = T.fonts().regular(11)
+    fd = T.fonts().regular(13)
+    lh = 20
+
+    skills = list(op.base_skills or [])
+    if not skills:
+        total_h = CARD_PAD + 36 + 26 + CARD_PAD
+        img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+        y = CARD_PAD + _card_header(d, CARD_PAD, CARD_PAD, "后勤技能", accent)
+        d.text((CARD_PAD, y), "暂无后勤技能", font=fd, fill=T.TEXT_FAINT, anchor="la")
+        return img
+
+    def _measure(bs, box_w: int) -> Tuple[object, List, int, int]:
+        runs = highlight_numbers(clean_desc(bs.desc), T.TEXT, T.BLUE)
+        lines = wrap_runs(runs, fd, box_w - 70)
+        ch = max(38, 22 + len(lines) * lh)
+        bh = ch + 20
+        return (bs, lines, box_w, bh)
+
+    n = len(skills)
+    pair_end = (n // 2) * 2
+    row_specs: List[List[Tuple[object, List, int, int]]] = []
+    for i in range(0, pair_end, 2):
+        items = [_measure(bs, col_w) for bs in skills[i : i + 2]]
+        rh = max(it[3] for it in items)
+        row_specs.append([(it[0], it[1], it[2], rh) for it in items])
+    if n % 2 == 1:
+        it = _measure(skills[-1], inner)
+        row_specs.append([it])
+
+    rows_total = sum(r[0][3] for r in row_specs) + 10 * max(0, len(row_specs) - 1)
+    total_h = CARD_PAD + 36 + rows_total + CARD_PAD
+
+    img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+    y = CARD_PAD
+    y += _card_header(d, CARD_PAD, y, "后勤技能", accent, f"共 {n} 项基建技能")
+
+    for row in row_specs:
+        rh = row[0][3]
+        for ci, (bs, lines, bw, _) in enumerate(row):
+            bx = CARD_PAD + ci * (col_w + col_gap)
+            d.rounded_rectangle((bx, y, bx + bw, y + rh), radius=10, fill=SUB_BG, outline=T.DIVIDER, width=1)
+            content_h = max(38, 22 + len(lines) * lh)
+            oy = y + max(10, (rh - content_h) // 2)
+            icon = assets.icon("build_skill", bs.icon_id)
+            if icon is not None:
+                img.alpha_composite(_roundify(_fit(icon.convert("RGBA"), 36, 36), 8), (bx + 12, oy + 1))
+            else:
+                d.rounded_rectangle((bx + 12, oy + 1, bx + 48, oy + 37), radius=8, fill=(232, 236, 245))
+            tx = bx + 58
+            badge = " · ".join(x for x in (bs.room, bs.stage) if x)
+            badge_w = (fc.getlength(badge) + 24) if badge else 0
+            d.text((tx, oy), ellipsize(bs.name, fn, max(80, bw - 72 - int(badge_w))), font=fn, fill=T.TEXT_STRONG, anchor="la")
+            if badge:
+                _draw_pill_right(d, bx + bw - 10, oy - 1, badge, (232, 236, 245), T.TEXT_DIM, fc, px=8, h=20)
+            draw_lines(d, tx, oy + 22, lines, fd, lh)
+        y += rh + 10
+    return img
+
+
 # ------------------------------------------------------------------ 3. 右栏技能组
 
 
@@ -950,7 +1210,7 @@ def _render_skills_card(op, width: int, assets: Assets, *, extra_h: int = 0) -> 
                 anchor="mm",
             )
 
-        dy = my + 54 + (inc // 3 if inc >= 9 else 0)
+        dy = my + 54 + ((inc // 2 if not prog_lines else inc // 3) if inc >= 8 else 0)
         if lines:
             draw_lines(d, bx + 12, dy, lines, fd, lh)
         dy += max(24, len(lines) * lh)
@@ -1194,7 +1454,11 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
             lab, mats = elite_rows[0]
             d.text((CARD_PAD + 4, y + 24), f"精英化 · {lab}", font=T.fonts().bold(13), fill=T.TEXT_DIM, anchor="lm")
             _draw_mat_icons(img, d, CARD_PAD + 98, y + 2, [(m.name, m.qty) for m in mats], assets, size=46, gap=8, per_row=8)
-            note_txt = "该稀有度上限为精英1满级 · 无精英2与专精消耗"
+            note_txt = (
+                "该稀有度上限为精英1满级 · 无精英2与专精消耗"
+                if _rarity_stars(op) <= 3
+                else "暂无技能专精材料记录"
+            )
             _draw_pill_right(d, width - CARD_PAD, y + 12, note_txt, SUB_BG, T.TEXT_FAINT, T.fonts().regular(12), px=12, h=26)
         else:
             half = (inner - 24) // 2
@@ -1210,9 +1474,17 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
     right_x = CARD_PAD + left_w + 20
     right_w = inner - left_w - 20
 
+    def _skill_col_h(sk) -> int:
+        h_sum = 28
+        for st in sk.mastery_materials:
+            if not st:
+                continue
+            rows = (len(st) + 3) // 4
+            h_sum += max(48, rows * 50 + 2)
+        return h_sum
+
     elite_h = len(elite_rows) * 58 + 26 if elite_rows else 0
-    max_stages = max(len([st for st in s.mastery_materials if st]) for s in skill_cols)
-    skill_h = 28 + max_stages * 48
+    skill_h = max((_skill_col_h(s) for s in skill_cols), default=60)
     body_h = max(elite_h, skill_h, 60)
     total_h = CARD_PAD + 36 + body_h + CARD_PAD
 
@@ -1243,14 +1515,17 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
     fl = T.fonts().medium(11)
     for ci, sk in enumerate(skill_cols):
         sx = right_x + ci * col_w
-        d.text((sx + col_w / 2 - 4, y + 8), ellipsize(sk.name, fs, col_w - 14), font=fs, fill=T.TEXT_STRONG, anchor="mm")
+        max_icons = max((min(4, len(st)) for st in sk.mastery_materials if st), default=3)
+        content_w = 28 + max_icons * 40 + max(0, max_icons - 1) * 6
+        base_x = sx + max(4, (col_w - content_w) // 2)
+        d.text((sx + col_w / 2, y + 8), ellipsize(sk.name, fs, col_w - 14), font=fs, fill=T.TEXT_STRONG, anchor="mm")
         sy = y + 26
         for si, st in enumerate(sk.mastery_materials):
             if not st:
                 continue
-            d.text((sx + 2, sy + 20), f"专{si + 1}", font=fl, fill=T.TEXT_FAINT, anchor="lm")
-            _draw_mat_icons(img, d, sx + 28, sy, [(m.name, m.qty) for m in st], assets, size=40, gap=6, per_row=4)
-            sy += 48
+            d.text((base_x, sy + 20), f"专{si + 1}", font=fl, fill=T.TEXT_FAINT, anchor="lm")
+            used_h = _draw_mat_icons(img, d, base_x + 28, sy, [(m.name, m.qty) for m in st], assets, size=40, gap=6, per_row=4)
+            sy += max(48, used_h + 2)
         if ci < n - 1:
             d.line((sx + col_w - 6, y + 6, sx + col_w - 6, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
     return img
@@ -1270,6 +1545,7 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
     hero = _render_hero(op, assets)
     core_talents, special_talents = _split_talents(op.talents)
 
+    base_wide_card: Optional[Image.Image] = None
     if not op.skills:
         # 1★~2★ 无主动技能干员：双等宽栏（左基础面板 / 右天赋+后勤），彻底避免右侧出现空技能占位大留白
         left_col_w = (INNER_W - COL_GAP) // 2
@@ -1296,21 +1572,59 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
         base_l = _render_base_skill_card(op, left_col_w, assets)
         sk_c = _render_skills_card(op, right_col_w, assets)
 
-        left_cards = [stat_c, tal_c, base_l]
-        right_cards = [sk_c]
-        lh0 = _col_height(left_cards)
-        rh0 = _col_height(right_cards)
+        # 比较三种「后勤技能」排布：
+        #   left   —— 留在左栏（经典 6★ 三技能，左右天然齐平）
+        #   bottom —— 抽为中部下方的全宽双列横卡（5★/4★ 双技能黄金解：[基础面板+天赋] 与 [双技能] 高度近乎一致）
+        #   right  —— 移入右栏（3★ 单技能，左栏远高于单技能右栏时补齐右栏）
+        lh_left = _col_height([stat_c, tal_c, base_l])
+        rh_left = _col_height([sk_c])
+        gap_left = abs(lh_left - rh_left)
 
-        # 当技能较少（如 3★~4★ 仅 1~2 技能）导致左栏显著高于右栏时，将后勤技能流式移入右栏平衡双栏高度
-        moved_base = False
-        if lh0 - rh0 > 150:
-            base_r = _render_base_skill_card(op, right_col_w, assets)
-            alt_lh = _col_height([stat_c, tal_c])
-            alt_rh = _col_height([sk_c, base_r])
-            if abs(alt_lh - alt_rh) + 20 < abs(lh0 - rh0):
-                left_cards = [stat_c, tal_c]
-                right_cards = [sk_c, base_r]
-                moved_base = True
+        lh_no_base = _col_height([stat_c, tal_c])
+        gap_bottom = abs(lh_no_base - rh_left)
+
+        base_pos = "left"
+        best_gap = gap_left
+        base_r: Optional[Image.Image] = None
+
+        if gap_left > 80:
+            candidates: List[Tuple[int, int, str]] = [(gap_left, 0, "left")]
+            # bottom 比 right 更少压缩正文宽，同等差值优先 bottom
+            if gap_bottom + 20 < gap_left:
+                candidates.append((gap_bottom, 1, "bottom"))
+            if lh_left - rh_left > 140:
+                base_r = _render_base_skill_card(op, right_col_w, assets)
+                gap_right = abs(lh_no_base - _col_height([sk_c, base_r]))
+                if gap_right + 20 < gap_left:
+                    candidates.append((gap_right, 2, "right"))
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            best_gap, _pri, base_pos = candidates[0]
+
+        # 若三技能文本极长导致右栏仍大幅高于左栏，稍微加宽右栏（396 / 624）减少技能折行、同时拉高左栏
+        if base_pos == "left" and (rh_left - lh_left) > 140:
+            alt_lw = 396
+            alt_rw = INNER_W - alt_lw - COL_GAP
+            alt_stat = _render_stat_card(op, alt_lw)
+            alt_tal = _render_talent_card(op, alt_lw, talents=core_talents)
+            alt_base = _render_base_skill_card(op, alt_lw, assets)
+            alt_sk = _render_skills_card(op, alt_rw, assets)
+            alt_gap = abs(_col_height([alt_stat, alt_tal, alt_base]) - _col_height([alt_sk]))
+            if alt_gap + 24 < best_gap:
+                left_col_w, right_col_w = alt_lw, alt_rw
+                stat_c, tal_c, base_l, sk_c = alt_stat, alt_tal, alt_base, alt_sk
+
+        if base_pos == "left":
+            left_cards = [stat_c, tal_c, base_l]
+            right_cards = [sk_c]
+        elif base_pos == "right":
+            if base_r is None:
+                base_r = _render_base_skill_card(op, right_col_w, assets)
+            left_cards = [stat_c, tal_c]
+            right_cards = [sk_c, base_r]
+        else:
+            left_cards = [stat_c, tal_c]
+            right_cards = [sk_c]
+            base_wide_card = _render_base_skill_card_wide(op, INNER_W, assets)
 
         # 微差底边齐平（Bento 网格对齐：将 <= 52px/卡 的余量均匀融入较短栏的内部子块间距中）
         cur_lh = _col_height(left_cards)
@@ -1318,7 +1632,7 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
         delta = cur_rh - cur_lh
         if delta > 0:
             inc = min(delta, 48 * len(left_cards))
-            if moved_base:
+            if base_pos != "left":
                 i_stat = inc // 3
                 i_tal = inc - i_stat
                 left_cards = [
@@ -1337,7 +1651,7 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
         elif delta < 0:
             max_r_inc = 52 * max(len(op.skills), len(right_cards))
             inc = min(-delta, max_r_inc)
-            if moved_base:
+            if base_pos == "right":
                 i_sk = (inc * 2) // 3
                 i_base = inc - i_sk
                 right_cards = [
@@ -1352,6 +1666,8 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
     mid_h = max(mid_left_h, mid_right_h)
 
     bottom_cards: List[Image.Image] = []
+    if base_wide_card is not None:
+        bottom_cards.append(base_wide_card)
     spec_card = _render_special_talents_card(op, special_talents, INNER_W)
     if spec_card is not None:
         bottom_cards.append(spec_card)
@@ -1413,9 +1729,14 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
     return canvas.convert("RGB")
 
 
-def to_png_bytes(img: Image.Image, quality: int = 92) -> bytes:
+def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
+    """统一 PNG 导出接口：支持按 max_width 等比缩放，使用快压缩等级加速导出。"""
+    out = img
+    if max_width and out.width > int(max_width):
+        ratio = int(max_width) / float(out.width)
+        out = out.resize((int(max_width), max(1, int(out.height * ratio))), Image.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
 
 
@@ -1448,7 +1769,11 @@ def _render_compact_hero(
 
     # 右侧立绘（自动适配精二大图与 1~3★ 无精二全身立绘）
     art_w = 420
-    portrait = assets.portrait(op.char_id, op.name)
+    has_e2 = "e2" in (getattr(op, "elite", None) or {})
+    try:
+        portrait = assets.portrait(op.char_id, op.name, has_e2=has_e2)
+    except TypeError:
+        portrait = assets.portrait(op.char_id, op.name)
     if portrait is not None:
         cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=True)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))

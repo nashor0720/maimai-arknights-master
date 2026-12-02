@@ -44,28 +44,47 @@ MAX_EVENT_DAYS = 120
 # 常驻玩法「近期有更新」的判定窗口（天）
 PERMANENT_RECENT_DAYS = 150
 
-# 这些分类是维基维护标记，不代表活动本身（「有活动信息的页面」是所有条目共有的伞分类，不算）
+# 这些分类是维基维护/解析器标记或伞分类，不代表具体活动类型
 _MAINTENANCE_CATS = {
+    "有活动信息的页面",
     "编辑中的页面",
     "对原文有修正的页面",
     "使用Tabber解析器标签的页面",
+    "使用DynamicPageList3解析器函数的页面",
+    "含有受损文件链接的页面",
     "需要翻译的页面",
     "需要扩充的页面",
     "需要更新的页面",
     "失效链接的页面",
 }
 
-_TIME_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})")
+_NON_CONTENT_NS_RE = re.compile(r"^(?:用户|User|模板|Template|模块|Module|帮助|Help|分类|Category|文件|File|沙盒)[:：/]", re.I)
+
+_TIME_RE = re.compile(
+    r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?"
+    r"(?:\s*(Z|[+-](?:0\d|1[0-4]):?[0-5]\d(?![0-9-])))?",
+    re.I,
+)
 
 
 def _to_ts(text: str) -> Optional[int]:
-    """把 ``2026-11-01 12:00`` 解析成东八区时间戳。"""
+    """解析时间串为 Unix 时间戳（支持空白或 ISO-8601 ``T`` 分隔、秒数及合法时区偏移；无时区默认东八区）。"""
     match = _TIME_RE.search(text or "")
     if not match:
         return None
-    year, month, day, hour, minute = (int(part) for part in match.groups())
+    year, month, day, hour, minute = (int(part) for part in match.groups()[:5])
+    sec = int(match.group(6)) if match.group(6) else 0
+    tz_raw = (match.group(7) or "").strip()
+    tz: timezone = CN_TZ
     try:
-        return int(datetime(year, month, day, hour, minute, tzinfo=CN_TZ).timestamp())
+        if tz_raw:
+            if tz_raw.upper() == "Z":
+                tz = timezone.utc
+            else:
+                sign = -1 if tz_raw.startswith("-") else 1
+                digits = tz_raw[1:].replace(":", "")
+                tz = timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4])))
+        return int(datetime(year, month, day, hour, minute, sec, tzinfo=tz).timestamp())
     except ValueError:
         return None
 
@@ -112,8 +131,20 @@ class Activity:
 
     @property
     def is_maintenance(self) -> bool:
-        """维基维护页（编辑中/待修原文/Tabber 标签等），不是真正的活动。"""
-        return any(cat in _MAINTENANCE_CATS for cat in self.categories)
+        """非主命名空间沙盒/模板页，或仅含维护分类且无有效活动类型与时间窗的占位页。
+
+        注意：正常进行中的新活动也常带有「编辑中的页面」「使用Tabber解析器标签的页面」等标记，
+        不能只要命中任意一条维护分类就误杀真活动。
+        """
+        if _NON_CONTENT_NS_RE.match(self.page or "") or _NON_CONTENT_NS_RE.match(self.name or ""):
+            return True
+        if self.kind and self.kind not in _MAINTENANCE_CATS:
+            return False
+        if self.start or self.end:
+            real_cats = [c for c in self.categories if c not in _MAINTENANCE_CATS]
+            if real_cats:
+                return False
+        return bool(self.categories) and all(cat in _MAINTENANCE_CATS for cat in self.categories)
 
     @property
     def span_days(self) -> float:
@@ -132,6 +163,8 @@ class Activity:
         if self.end and now >= self.end:
             return "ended"
         if self.end:
+            return "current"
+        if self.start and now - self.start <= MAX_EVENT_DAYS * 86400:
             return "current"
         return "unknown"
 
@@ -198,8 +231,8 @@ class Activity:
         return max(stamps) if stamps else None
 
     def keep(self, now: float) -> bool:
-        """是否算「版本活动」：常驻玩法单独成区，其余按时间状态判定。"""
-        if self.permanent:
+        """是否算「版本活动」：常驻玩法单独成区，维护占位页剔除，其余按时间状态判定。"""
+        if self.permanent or self.is_maintenance:
             return False
         return self.status(now) != "unknown"
 
@@ -397,12 +430,20 @@ def _table_rows(text: str) -> Iterable[List[str]]:
                 yield row
             row = []
             continue
+        if line.startswith("|+"):
+            continue
+        if row is None and line.startswith("|"):
+            row = []
         if row is None:
             continue
         if line.startswith("||"):
-            row.extend(part for part in line[2:].split("||"))
+            row.extend(_strip_attrs(part) for part in line[2:].split("||"))
         elif line.startswith("|"):
-            row.append(line[1:])
+            body_line = line[1:]
+            if "||" in body_line:
+                row.extend(_strip_attrs(part) for part in body_line.split("||"))
+            else:
+                row.append(_strip_attrs(body_line))
     if row:
         yield row
 
@@ -462,7 +503,8 @@ def _split_sections(text: str) -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     for i, (pos, title) in enumerate(marks):
         end = marks[i + 1][0] if i + 1 < len(marks) else len(text)
-        body = text[text.find("\n", pos) + 1:end]
+        nl = text.find("\n", pos)
+        body = "" if nl < 0 or nl >= end else text[nl + 1 : end]
         out.append((title, body))
     return out
 
@@ -494,6 +536,10 @@ def _rows_raw(text: str) -> Iterable[str]:
                 yield "\n".join(row)
             row = []
             continue
+        if line.startswith("|+"):
+            continue
+        if row is None and line.startswith("|"):
+            row = []
         if row is not None:
             row.append(line)
     if row:
@@ -516,8 +562,12 @@ def _row_cells(row: str) -> List[str]:
             continue
         if text.startswith("||"):
             cells.extend(_strip_attrs(part) for part in text[2:].split("||"))
-        elif text.startswith("|"):
-            cells.append(_strip_attrs(text[1:]))
+        elif text.startswith("|") and not text.startswith("|+"):
+            body_line = text[1:]
+            if "||" in body_line:
+                cells.extend(_strip_attrs(part) for part in body_line.split("||"))
+            else:
+                cells.append(_strip_attrs(body_line))
     return cells
 
 
@@ -743,7 +793,7 @@ class Phase:
             "end": fmt_ts(self.end, True),
             "note": self.note,
             "source": self.source,
-            "span": fmt_span(self.start, self.end),
+            "span": fmt_ts(self.start, False) if not self.end else fmt_span(self.start, self.end),
             "left": left,
             "start_ts": self.start,
         }
@@ -782,7 +832,7 @@ def parse_timeline(text: str, activity: Activity) -> List[Phase]:
                 activity=activity.title,
                 title=title,
                 start=stamp,
-                end=activity.end,
+                end=None,
                 note=note[:80],
                 source="时间轴",
             )
@@ -859,6 +909,8 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
         year2 = _year_for(int(span.group(5)), year_hint)
         end = _month_day_ts(int(span.group(5)), int(span.group(6)),
                             int(span.group(7)), int(span.group(8)), year2)
+        if not start or not end:
+            continue
         bracket = re.search(r"【([^】]+)】", plain_title)
         name = bracket.group(1) if bracket else plain_title
         if name.endswith("寻访"):
@@ -870,7 +922,8 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
         five: List[str] = []
         for line in body.splitlines():
             plain_line = _plain(line)
-            mark = re.search(r"(★{4,6})\s*[：:]\s*(.+)", plain_line)
+            # 兼容「★★★★★★（6★出率：2%）：Mon3tr / 烛煌 / ...」（跳过括号内自带冒号的出率说明）
+            mark = re.search(r"(★{4,6})(?:\s*[（(][^）)]*[）)])?\s*[：:]\s*(.+)", plain_line)
             if not mark:
                 continue
             names = [part.strip() for part in re.split(r"[\\/、,，]", mark.group(2)) if part.strip()]
@@ -884,10 +937,10 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
         out.append(
             Banner(
                 name=name,
-                page=name,
+                page="",
                 series="特殊寻访",
-                start=start or 0,
-                end=end or 0,
+                start=start,
+                end=end,
                 six=six[:6],
                 five=five[:6],
                 section=plain_title,
@@ -934,25 +987,55 @@ class Calendar:
             {"action": "ask", "query": query},
             cache_key=f"calendar:ask:v4:{since}",
             refresh=refresh,
+            max_age=self.ttl,
         )
+
+    @staticmethod
+    def _hydrate_activities(raw: Any) -> Optional[List[Activity]]:
+        if not isinstance(raw, list):
+            return None
+        out: List[Activity] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                return None
+            try:
+                out.append(Activity(**item))
+            except TypeError:
+                return None
+        return out
+
+    @staticmethod
+    def _hydrate_banners(raw: Any) -> Optional[List[Banner]]:
+        if not isinstance(raw, list):
+            return None
+        out: List[Banner] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                return None
+            try:
+                out.append(Banner(**item))
+            except TypeError:
+                return None
+        return out
 
     def activities(self, now: Optional[float] = None, refresh: bool = False) -> List[Activity]:
         now = time.time() if now is None else now
-        if not refresh:
-            cached = self._read_disk("activities", self.ttl)
-            if cached is not None:
-                return [Activity(**item) for item in cached]
-        try:
-            data = self._ask_query(now, refresh=refresh)
-        except (PrtsError, HttpError):
-            stale = self._read_disk("activities", None)
-            if stale is not None:
-                return [Activity(**item) for item in stale]
-            raise
-        items = parse_activity_ask(data)
-        self._attach_revisions(items, refresh=refresh)
-        self._write_disk("activities", [item.__dict__ for item in items])
-        return items
+        with self._lock:
+            if not refresh:
+                cached = self._hydrate_activities(self._read_disk("activities", self.ttl))
+                if cached is not None:
+                    return cached
+            try:
+                data = self._ask_query(now, refresh=refresh)
+            except (PrtsError, HttpError):
+                stale = self._hydrate_activities(self._read_disk("activities", None))
+                if stale is not None:
+                    return stale
+                raise
+            items = parse_activity_ask(data)
+            self._attach_revisions(items, refresh=refresh)
+            self._write_disk("activities", [item.__dict__ for item in items])
+            return items
 
     def _attach_revisions(self, items: Sequence[Activity], refresh: bool = False) -> None:
         """给常驻玩法补上「页面最后一次编辑时间」，用于判断近期是否有更新。
@@ -996,6 +1079,7 @@ class Calendar:
                     },
                     cache_key=f"calendar:revision:{page}",
                     refresh=refresh,
+                    max_age=self.ttl,
                 )
             except (PrtsError, HttpError):
                 continue
@@ -1018,73 +1102,112 @@ class Calendar:
         activities: Optional[Sequence[Activity]] = None,
     ) -> List[Banner]:
         if not refresh:
-            cached = self._read_disk("banners", self.ttl)
+            cached = self._hydrate_banners(self._read_disk("banners", self.ttl))
             if cached is not None:
-                return [Banner(**item) for item in cached]
+                return cached
 
-        items: List[Banner] = []
-        failed = False
-        try:
-            items.extend(parse_banners(self.prts.wikitext(BANNER_PAGE, refresh=refresh)))
-        except PrtsError:
-            failed = True
-        try:
-            items.extend(parse_rotating_banners(self.prts.wikitext(BANNER_PAGE_ALL, refresh=refresh)))
-        except PrtsError:
-            failed = True
-
-        # 公告里的专属寻访（卫戍寻访这类不进卡池一览的池子）
         if activities is None:
             try:
                 activities = self.activities()
             except PrtsError:
                 activities = []
-        for activity in activities:
-            if not activity.page:
-                continue
-            try:
-                page_text = self._page_text(activity.page, refresh=refresh)
-            except PrtsError:
-                continue
-            announce = activity.announce or _announce_of(page_text)
-            if not announce:
-                continue
-            page = announce.split("#")[0].strip()
-            if not page:
-                continue
-            try:
-                text = self._page_text(page, refresh=refresh)
-            except PrtsError:
-                continue
-            for banner in parse_announce_banners(text, activity.start):
-                banner.section = activity.title
-                items.append(banner)
 
-        if not items and failed:
-            stale = self._read_disk("banners", None)
-            if stale is not None:
-                return [Banner(**item) for item in stale]
-            raise PrtsError("卡池一览暂时读不出来")
+        with self._lock:
+            if not refresh:
+                cached = self._hydrate_banners(self._read_disk("banners", self.ttl))
+                if cached is not None:
+                    return cached
 
-        # 同一池子可能被卡池一览/活动公告两处各收一次。空壳公告版与真池的
-        # 起止时间完全相同（如「卫戍寻访」vs「卫戍寻访01」），只是名字少了编号、
-        # 没有 up 干员。按时间窗归并，保留带干员的那个，避免空壳占掉展示名额。
-        by_window: Dict[tuple, Banner] = {}
-        for item in items:
-            key = (item.start, item.end)
-            old = by_window.get(key)
-            if old is None:
-                by_window[key] = item
-                continue
-            # 优先留有 up 六星的；都没有则保留非「特殊寻访」的正式条目
-            if len(item.six) > len(old.six):
-                by_window[key] = item
-            elif len(item.six) == len(old.six) and old.series == "特殊寻访" and item.series != "特殊寻访":
-                by_window[key] = item
-        unique = list(by_window.values())
-        unique.sort(key=lambda item: -item.start)
-        self._write_disk("banners", [item.__dict__ for item in unique])
-        return unique
+            items: List[Banner] = []
+            partial_fail = False
+            try:
+                items.extend(parse_banners(self.prts.wikitext(BANNER_PAGE, refresh=refresh, max_age=self.ttl)))
+            except PrtsError:
+                partial_fail = True
+            try:
+                items.extend(parse_rotating_banners(self.prts.wikitext(BANNER_PAGE_ALL, refresh=refresh, max_age=self.ttl)))
+            except PrtsError:
+                partial_fail = True
+
+            # 公告里的专属寻访（卫戍寻访这类不进卡池一览的池子）
+            for activity in activities:
+                if not activity.page:
+                    continue
+                try:
+                    page_text = self._page_text(activity.page, refresh=refresh)
+                except PrtsError:
+                    continue
+                announce = activity.announce or _announce_of(page_text)
+                if not announce:
+                    continue
+                page = announce.split("#")[0].strip()
+                if not page:
+                    continue
+                try:
+                    text = self._page_text(page, refresh=refresh)
+                except PrtsError:
+                    continue
+                for banner in parse_announce_banners(text, activity.start):
+                    banner.section = activity.title
+                    items.append(banner)
+
+            if partial_fail:
+                stale = self._hydrate_banners(self._read_disk("banners", None))
+                if stale is not None:
+                    return stale
+                if not items:
+                    raise PrtsError("卡池一览暂时读不出来")
+
+            # 同一池子可能被卡池一览/活动公告两处各收一次（如公告版「卫戍寻访」vs 正式「卫戍寻访01」）。
+            # 同期并存的不同正式池（含不同编号的同类池如「联合行动24」vs「联合行动25」、限定池 + 联合行动）
+            # 绝不互相覆盖。
+            def _norm_bname(raw_name: str, strip_digits: bool = False) -> str:
+                s = (raw_name or "").strip()
+                if strip_digits:
+                    s = re.sub(r"[\s·・#0-9]+$", "", s)
+                s = re.sub(r"寻访$", "", s).strip()
+                return s or (raw_name or "").strip()
+
+            def _same_banner(a: Banner, b: Banner) -> bool:
+                if (a.start, a.end) != (b.start, b.end):
+                    return False
+                if a.is_rotating != b.is_rotating:
+                    return False
+                if a.is_rotating and b.is_rotating and (a.section or "") != (b.section or ""):
+                    return False
+                exact_a, exact_b = _norm_bname(a.name, False), _norm_bname(b.name, False)
+                if exact_a and exact_b and exact_a == exact_b:
+                    return True
+                # 仅当至少一方来自公告特殊寻访时，才放宽去尾号匹配（如「卫戍寻访」与「卫戍寻访01」）
+                if a.special or b.special:
+                    na, nb = _norm_bname(a.name, True), _norm_bname(b.name, True)
+                    if na and nb and (na == nb or na in nb or nb in na):
+                        return True
+                if a.six and b.six and (set(a.six) & set(b.six)):
+                    return True
+                return False
+
+            def _prefer_banner(new: Banner, old: Banner) -> Banner:
+                if len(new.six) != len(old.six):
+                    return new if len(new.six) > len(old.six) else old
+                if old.series == "特殊寻访" and new.series != "特殊寻访":
+                    return new
+                if new.series == "特殊寻访" and old.series != "特殊寻访":
+                    return old
+                return new if len(new.name or "") > len(old.name or "") else old
+
+            unique: List[Banner] = []
+            for item in items:
+                merged_idx = next((i for i, old in enumerate(unique) if _same_banner(item, old)), None)
+                if merged_idx is None:
+                    unique.append(item)
+                else:
+                    unique[merged_idx] = _prefer_banner(item, unique[merged_idx])
+            unique.sort(key=lambda item: (-item.start, item.name or ""))
+            # 部分页面抓取失败时不覆盖磁盘缓存，避免用残缺卡池列表污染后续 30 分钟
+            if not partial_fail:
+                self._write_disk("banners", [item.__dict__ for item in unique])
+            return unique
 
     # ------------------------------------------------------------ 磁盘缓存
     def _page_text(self, page: str, refresh: bool = False) -> str:
@@ -1094,7 +1217,7 @@ class Calendar:
             cached = self._read_disk(key, self.ttl)
             if isinstance(cached, str):
                 return cached
-        text = self.prts.wikitext(page, refresh=refresh)
+        text = self.prts.wikitext(page, refresh=refresh, max_age=self.ttl)
         self._write_disk(key, text)
         return text
 
@@ -1170,7 +1293,9 @@ class Calendar:
                 blob = json.load(fh)
         except Exception:
             return None
-        if ttl is not None and time.time() - blob.get("ts", 0) > ttl:
+        if not isinstance(blob, dict):
+            return None
+        if ttl is not None and time.time() - float(blob.get("ts", 0) or 0) > ttl:
             return None
         return blob.get("data")
 
@@ -1220,13 +1345,14 @@ class Calendar:
             if not item.permanent:
                 continue
             recent = item.recent_ts() or 0
-            if not recent or now - recent > PERMANENT_RECENT_DAYS * 86400:
+            # 排除尚未开放的未来常驻玩法（recent > now），避免被夹成「今天更新 / 新开放」
+            if not recent or recent > now or now - recent > PERMANENT_RECENT_DAYS * 86400:
                 continue
             row = item.to_dict(now)
             row["updated"] = fmt_ts(recent, True)
             row["days_ago"] = max(0, int((now - recent) // 86400))
-            # 「新开放」只给最近两周才开的玩法，避免老玩法被标成新赛季
-            row["new_season"] = bool(item.start and now - item.start <= 14 * 86400)
+            # 「新开放」只给已开启且在最近两周内的玩法
+            row["new_season"] = bool(item.start and item.start <= now and now - item.start <= 14 * 86400)
             rows.append(row)
         rows.sort(key=lambda row: row.get("days_ago", 999))
         return rows
@@ -1252,15 +1378,20 @@ class Calendar:
             return end <= deadline
 
         out: List[Dict[str, Any]] = []
-        for item in self.activities(now):
-            if not wanted(item.end):
+        acts = self.activities(now)
+        for item in acts:
+            if item.permanent or item.is_maintenance or not wanted(item.end):
                 continue
             row = item.to_dict(now)
             row["type"] = "activity"
             row["end_ts"] = item.end
             out.append(row)
-        for banner in self.banners():
-            if not wanted(banner.end):
+        try:
+            bans = self.banners(activities=acts)
+        except Exception:
+            bans = []
+        for banner in bans:
+            if banner.permanent or not wanted(banner.end):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"
@@ -1282,15 +1413,20 @@ class Calendar:
             return bool(start) and floor <= start <= now
 
         out: List[Dict[str, Any]] = []
-        for item in self.activities(now):
-            if item.permanent or not wanted(item.start):
+        acts = self.activities(now)
+        for item in acts:
+            if item.permanent or item.is_maintenance or not wanted(item.start):
                 continue
             row = item.to_dict(now)
             row["type"] = "activity"
             row["start_ts"] = item.start
             out.append(row)
-        for banner in self.banners():
-            if not wanted(banner.start):
+        try:
+            bans = self.banners(activities=acts)
+        except Exception:
+            bans = []
+        for banner in bans:
+            if banner.permanent or not wanted(banner.start):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"

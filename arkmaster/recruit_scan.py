@@ -16,16 +16,23 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 import threading
 from collections import OrderedDict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - 缺包保护：避免顶层硬导入拖垮整个插件加载
+    np = None  # type: ignore[assignment]
 from PIL import Image, ImageFilter
 
+from . import theme as T
 from .recruit import TAGS
-from .theme import FontLibrary
+
+_LOG = logging.getLogger(__name__)
+_WARNED_NO_NUMPY = False
 
 # 截图上的文案 -> 规范标签（游戏里职业类标签带「干员」后缀）
 UI_LABELS: Dict[str, str] = {
@@ -68,9 +75,8 @@ _MIN_SCORE = 0.45     # 最佳匹配的最低相关系数
 _MIN_MARGIN = 0.10    # 与次优的最小差距（区分标签主要靠这个，不靠绝对分）
 _WIDTH_TOL = 0.24     # 已废弃：改为按字数拉伸比对
 
-_LIB = FontLibrary()
 _SCAN_LOCK = threading.Lock()
-_TEMPLATES: Dict[str, np.ndarray] = {}
+_TEMPLATES: Dict[str, Any] = {}
 # 同一条消息会连着问两次「这是公招图吗」「读出了哪些标签」，缓存一下省一半时间
 _CACHE: "OrderedDict[str, List[str]]" = OrderedDict()
 _CACHE_MAX = 4
@@ -80,9 +86,13 @@ class ScanError(Exception):
     """图片读不出来 / 完全找不到按钮时抛出。"""
 
 
+class ScanUnavailable(ScanError):
+    """运行环境缺少可选依赖（如 numpy）导致公招识图不可用。"""
+
+
 def _font(size: int = 64):
-    # 游戏 UI 是中等偏粗的思源黑体，600 字重最接近
-    return _LIB.get(size, 600)
+    # 游戏 UI 是中等偏粗的思源黑体，600 字重最接近（复用 theme.fonts() 统一字体发现）
+    return T.fonts().get(size, 600)
 
 
 def _mask_from_text(text: str) -> np.ndarray:
@@ -355,29 +365,49 @@ def _cache_key(source: bytes | str | Image.Image) -> Optional[str]:
             stat = os.stat(source)
         except OSError:
             return None
-        return f"p:{source}:{int(stat.st_mtime)}:{stat.st_size}"
+        return f"p:{source}:{stat.st_mtime_ns}:{stat.st_size}"
     return None
 
 
-def read_tags(source: bytes | str | Image.Image, debug: bool = False) -> List[str]:
-    """从公招界面截图里读出已选标签（规范化后的 TAGS 名称）。"""
-    key = _cache_key(source)
+_DETAIL_CACHE: "OrderedDict[str, Tuple[List[str], List[str], bool]]" = OrderedDict()
+
+
+def read_tags_detail(
+    source: bytes | str | Image.Image, debug: bool = False
+) -> Tuple[List[str], List[str], bool]:
+    """返回 ``(已确认标签列表, 低置信度疑似标签列表, 是否符合公招按钮版式)``。"""
+    if np is None:
+        raise ScanUnavailable("当前 Python 环境未安装 numpy，无法进行公开招募截图识别。")
+    key = None if debug else _cache_key(source)
     if key is not None:
         with _SCAN_LOCK:
-            if key in _CACHE:
-                _CACHE.move_to_end(key)
-                return list(_CACHE[key])
-    tags = _read_tags_uncached(source, debug)
-    if key is not None and not debug:
+            if key in _DETAIL_CACHE:
+                _DETAIL_CACHE.move_to_end(key)
+                tags, uncertain, ui_ok = _DETAIL_CACHE[key]
+                return list(tags), list(uncertain), ui_ok
+    tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
+    if key is not None:
         with _SCAN_LOCK:
+            _DETAIL_CACHE[key] = (list(tags), list(uncertain), ui_ok)
+            _DETAIL_CACHE.move_to_end(key)
+            while len(_DETAIL_CACHE) > _CACHE_MAX:
+                _DETAIL_CACHE.popitem(last=False)
             _CACHE[key] = list(tags)
             _CACHE.move_to_end(key)
             while len(_CACHE) > _CACHE_MAX:
                 _CACHE.popitem(last=False)
+    return tags, uncertain, ui_ok
+
+
+def read_tags(source: bytes | str | Image.Image, debug: bool = False) -> List[str]:
+    """从公招界面截图里读出已选标签（规范化后的 TAGS 名称）。"""
+    tags, _uncertain, _ui_ok = read_tags_detail(source, debug=debug)
     return tags
 
 
-def _read_tags_uncached(source: bytes | str | Image.Image, debug: bool = False) -> List[str]:
+def _read_tags_uncached(
+    source: bytes | str | Image.Image, debug: bool = False
+) -> Tuple[List[str], List[str], bool]:
     try:
         if isinstance(source, Image.Image):
             im = source
@@ -400,6 +430,12 @@ def _read_tags_uncached(source: bytes | str | Image.Image, debug: bool = False) 
     height, width = raw.shape
     names = list(UI_LABELS)
     found: Dict[str, float] = {}
+    found_boxes: Dict[str, Tuple[int, int, int, int]] = {}
+    uncertain: Dict[str, float] = {}
+
+    # 版式初筛特征：插件自己渲染的浅色结果卡片（白/灰白底）高亮度像素占比 > 50%，
+    # 而明日方舟游戏内公开招募界面整体偏深灰（按钮为深灰/深蓝/黑金），据此可避免把自家卡片误当截图。
+    bright_ratio = float((raw > 225).mean())
 
     # 局部对比度二值化：比周围亮一截的像素算「字」，这样深底白字和
     # 深底灰字的按钮都能抠出来，也不受整体亮度影响。
@@ -420,7 +456,7 @@ def _read_tags_uncached(source: bytes | str | Image.Image, debug: bool = False) 
     gold = (red > 150) & (green > 110) & (blue < 120) & (red - blue > 60)
 
     if not plain.any() and not smooth.any() and not gold.any():
-        return []
+        return [], [], False
     detect = plain | smooth
     # 同一行的字粘成一个整体，按钮之间的空隙保持分离
     blobs = _dilate(detect, rx=max(4, int(width * 0.006)), ry=max(2, int(height * 0.004)))
@@ -501,16 +537,42 @@ def _read_tags_uncached(source: bytes | str | Image.Image, debug: bool = False) 
                     best_probe_ratio = probe_ratio
 
             if best_score < _MIN_SCORE or best_score - second < _MIN_MARGIN:
+                if best_name and best_score >= 0.36 and best_score - second >= 0.04:
+                    cand_tag = UI_LABELS[best_name]
+                    uncertain[cand_tag] = max(uncertain.get(cand_tag, 0.0), best_score)
                 if debug:
                     print(f"  [skip] {seg} r={best_probe_ratio:.2f} best={best_name}:{best_score:.3f} second={second:.3f}")
                 continue
             tag = UI_LABELS[best_name]
-            found[tag] = max(found.get(tag, 0.0), best_score)
+            if best_score >= found.get(tag, -1.0):
+                found[tag] = best_score
+                found_boxes[tag] = seg
             if debug:
                 print(f"  [hit ] {best_name} -> {tag}  score={best_score:.3f} margin={best_score - second:.3f} box={seg}")
 
     order = {t: i for i, t in enumerate(TAGS)}
-    return sorted(found, key=lambda t: order.get(t, 99))
+    tags_out = sorted(found, key=lambda t: order.get(t, 99))
+    uncertain_out = [
+        t for t in sorted(uncertain, key=lambda k: -uncertain[k]) if t not in found
+    ][:3]
+
+    # 版式校验：
+    # 1) 浅色背景卡片（如插件自己渲染的白底公招结果卡，bright_ratio > 0.48）绝不当作游戏内公招截图；
+    # 2) 至少命中 2 个标签，且若只有 2 个标签时它们必须处在相近高度与同一水平行（模拟真实按钮排列）且按钮底色偏暗。
+    ui_ok = False
+    if len(tags_out) >= 2 and bright_ratio <= 0.48:
+        boxes = [found_boxes[t] for t in tags_out if t in found_boxes]
+        if len(tags_out) >= 3:
+            ui_ok = True
+        elif len(boxes) == 2:
+            b1, b2 = boxes
+            h1, h2 = max(1, b1[3] - b1[1]), max(1, b2[3] - b2[1])
+            cy1, cy2 = (b1[1] + b1[3]) * 0.5, (b2[1] + b2[3]) * 0.5
+            same_row = abs(cy1 - cy2) <= max(h1, h2) * 0.8 and min(h1, h2) / max(h1, h2) >= 0.65
+            # 抽查按钮局部背景是否偏暗（排除白底文字误认）
+            bg_med = float(np.median(raw[b1[1]:b1[3], b1[0]:b1[2]]))
+            ui_ok = same_row and bg_med < 175.0
+    return tags_out, uncertain_out, ui_ok
 
 
 def _gold_segment(gold: np.ndarray, box: Tuple[int, int, int, int]) -> Optional[Tuple[int, int, int, int]]:
@@ -544,8 +606,15 @@ def _gold_segment(gold: np.ndarray, box: Tuple[int, int, int, int]) -> Optional[
 
 
 def has_recruit_ui(source: bytes | str | Image.Image) -> bool:
-    """粗判这张图是不是公招界面（识别到至少 2 个标签才算）。"""
+    """判定这张图是不是游戏内公开招募界面截图（含版式与深色界面校验，防误认自家结果卡）。"""
+    global _WARNED_NO_NUMPY
     try:
-        return len(read_tags(source)) >= 2
+        tags, _uncertain, ui_ok = read_tags_detail(source)
+        return ui_ok and len(tags) >= 2
+    except ScanUnavailable as exc:
+        if not _WARNED_NO_NUMPY:
+            _WARNED_NO_NUMPY = True
+            _LOG.warning("公招截图识别不可用：%s", exc)
+        return False
     except ScanError:
         return False

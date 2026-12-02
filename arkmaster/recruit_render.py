@@ -264,7 +264,39 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         ops_h = max(1, len(ops_layout(combo.matches))) * 42
         return max(chip_h, ops_h, 42) + 14
 
-    verdict_h = 112
+    # 先计算结论卡文字是否需折行，动态确定结论卡高度防超宽溢出
+    verdict_max_w = INNER_W - CARD_PAD * 2 - 12
+    verdict_lines: List[str] = []
+    if top is not None:
+        must_high = [c for c in combos if c.guarantee >= 4]
+        must_robot = [c for c in combos if c.is_robot]
+        if must_high:
+            best_g = max(c.guarantee for c in must_high)
+            label = f"必出 {best_g}★"
+            stars_disp = "★" * best_g
+            dur = "建议时长 9:00:00"
+            line1 = "必出高星组合：" + "  、  ".join("+".join(c.tags) for c in must_high[:3])
+            if must_robot:
+                line1 += f"（另有小车 3:50：{'+'.join(must_robot[0].tags)}）"
+        elif must_robot:
+            label = "可锁 1★ 小车"
+            stars_disp = "★"
+            dur = "建议时长 3:50:00"
+            line1 = "支援机械组合：" + "  、  ".join("+".join(c.tags) for c in must_robot[:3]) + "（切勿拉满 9 小时）"
+        else:
+            best_g = max((c.guarantee for c in combos), default=3)
+            label = f"保底 {best_g}★"
+            stars_disp = "★" * best_g
+            dur = "建议时长 7:30:00" if best_g == 2 else "建议时长 9:00:00"
+            line1 = "暂无必出 4★+ 组合，以下组合仍有高星候选"
+        from .textutil import ellipsize as _ell, wrap_plain as _wrap_p
+
+        wrapped = _wrap_p(line1, f_body, verdict_max_w)
+        if len(wrapped) > 2:
+            verdict_lines = [wrapped[0], _ell(wrapped[1] + "…", f_body, verdict_max_w)]
+        else:
+            verdict_lines = wrapped or [line1]
+    verdict_h = 112 + max(0, len(verdict_lines) - 1) * 22
     table_head = 40
     rows_h = sum(row_height(c) for c in combos) if combos else 48
     table_card_h = CARD_PAD + 34 + table_head + rows_h + CARD_PAD
@@ -287,28 +319,6 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         d.text((MARGIN + CARD_PAD + 6, y + 26), "没有可用组合", font=f_big, fill=T.TEXT_DIM, anchor="la")
         d.text((MARGIN + CARD_PAD + 6, y + 74), "所选标签在公招池里匹配不到任何干员。", font=f_body, fill=T.TEXT_FAINT, anchor="la")
     else:
-        must_high = [c for c in combos if c.guarantee >= 4]
-        must_robot = [c for c in combos if c.is_robot]
-        if must_high:
-            best_g = max(c.guarantee for c in must_high)
-            label = f"必出 {best_g}★"
-            stars_disp = "★" * best_g
-            dur = "建议时长 9:00:00"
-            line1 = "必出高星组合：" + "  、  ".join("+".join(c.tags) for c in must_high[:3])
-            if must_robot:
-                line1 += f"（另有小车 3:50：{'+'.join(must_robot[0].tags)}）"
-        elif must_robot:
-            label = "可锁 1★ 小车"
-            stars_disp = "★"
-            dur = "建议时长 3:50:00"
-            line1 = "支援机械组合：" + "  、  ".join("+".join(c.tags) for c in must_robot[:3]) + "（切勿拉满 9 小时）"
-        else:
-            best_g = max((c.guarantee for c in combos), default=3)
-            label = f"保底 {best_g}★"
-            stars_disp = "★" * best_g
-            dur = "建议时长 7:30:00" if best_g == 2 else "建议时长 9:00:00"
-            line1 = "暂无必出 4★+ 组合，以下组合仍有高星候选"
-
         d.text((MARGIN + CARD_PAD + 6, y + 16), label, font=f_big, fill=accent, anchor="la")
         lw = f_big.getlength(label)
         d.text((MARGIN + CARD_PAD + 6 + lw + 14, y + 28), stars_disp, font=lib.get(22, 700), fill=accent, anchor="la")
@@ -323,8 +333,11 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         )
         d.text((WIDTH - MARGIN - CARD_PAD - dw / 2, y + 36), dur, font=lib.get(18, 700), fill=T.BLUE, anchor="mm")
 
-        d.text((MARGIN + CARD_PAD + 6, y + 64), line1, font=f_body, fill=T.TEXT, anchor="la")
-        d.text((MARGIN + CARD_PAD + 6, y + 88), "提示：常规高星拉满 9:00:00；支援机械锁小车设 3:50:00；无高级资深最高可出 5★",
+        vy = y + 64
+        for vl in verdict_lines:
+            d.text((MARGIN + CARD_PAD + 6, vy), vl, font=f_body, fill=T.TEXT, anchor="la")
+            vy += 22
+        d.text((MARGIN + CARD_PAD + 6, vy + 2), "提示：常规高星拉满 9:00:00；支援机械锁小车设 3:50:00；无高级资深最高可出 5★",
                font=lib.get(12, 400), fill=T.TEXT_FAINT, anchor="la")
     y += verdict_h + CARD_GAP
 
@@ -341,6 +354,7 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     d.text((hx + chip_col_w + gauge_w, ty + 15), "可达干员", font=f_note, fill=T.TEXT_FAINT, anchor="lm")
     ty += table_head
 
+    av_memo: Dict[str, Optional[Image.Image]] = {}
     for idx, combo in enumerate(combos):
         rh = row_height(combo)
         if combo.must:
@@ -376,9 +390,15 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             cx = ox
             for op in line:
                 col = _rarity_color(op.rarity)
-                av = assets.avatar(op.name) if assets is not None else None
-                if av is not None:
-                    thumb = _roundify(av.convert("RGBA").resize((34, 34), Image.LANCZOS), 8)
+                if op.name not in av_memo:
+                    av = assets.avatar(op.name) if assets is not None else None
+                    av_memo[op.name] = (
+                        _roundify(av.convert("RGBA").resize((34, 34), Image.LANCZOS), 8)
+                        if av is not None
+                        else None
+                    )
+                thumb = av_memo[op.name]
+                if thumb is not None:
                     canvas.alpha_composite(thumb, (int(cx), int(op_y)))
                     d.rounded_rectangle((cx, op_y, cx + 33, op_y + 33), radius=8, outline=col, width=1)
                 else:
@@ -408,5 +428,5 @@ def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
         h = int(img.height * max_width / img.width)
         out = img.resize((max_width, h), Image.LANCZOS)
     buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True)
+    out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

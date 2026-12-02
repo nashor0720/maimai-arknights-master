@@ -72,6 +72,19 @@ def wrap_runs(
             cur, cur_w = [], 0.0
             continue
         w = font.getlength(tok) if measure else 0.0
+        # 单个超宽 token（如长 URL 或无空格数值串）按字符拆分，避免撑破窄列边界
+        if measure and len(tok) > 1 and w > max_width:
+            for ch in tok:
+                cw = font.getlength(ch)
+                if cur and cur_w + cw > max_width:
+                    lines.append(cur)
+                    cur, cur_w = [], 0.0
+                if cur and cur[-1][1] == color:
+                    cur[-1] = (cur[-1][0] + ch, color)
+                else:
+                    cur.append((ch, color))
+                cur_w += cw
+            continue
         if cur and cur_w + w > max_width:
             lines.append(cur)
             cur, cur_w = [], 0.0
@@ -155,8 +168,14 @@ def split_note_lines(text: str) -> List[Tuple[str, bool]]:
 
 
 def clean_desc(text: str) -> str:
-    """统一空白，去掉零宽字符。"""
-    text = text.replace("\u200b", "").replace("\xa0", " ")
+    """统一空白，去掉零宽字符，并兜底清理残留的 wiki 换行/链接/模板标记。"""
+    text = (text or "").replace("\u200b", "").replace("\xa0", " ")
+    if "<br" in text.lower():
+        text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    if "[[" in text:
+        text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
+    if "{{" in text:
+        text = re.sub(r"\{\{[^{}]*\}\}", "", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

@@ -389,5 +389,5 @@ def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
         h = int(img.height * max_width / img.width)
         out = img.resize((max_width, h), Image.LANCZOS)
     buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True)
+    out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

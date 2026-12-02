@@ -480,7 +480,7 @@ def render_calendar(
     cur_bans: List[Dict[str, Any]] = (bans.get("current") or [])[:max_banners]
     up_bans: List[Dict[str, Any]] = (bans.get("upcoming") or [])[:max_banners]
 
-    updated = snapshot.get("updated") or datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M")
+    updated = snapshot.get("updated") or "—"
     hero = _render_hero(
         updated,
         len(acts.get("current") or []),
@@ -488,22 +488,25 @@ def render_calendar(
         len(perm_acts),
     )
 
+    def _count_sub(shown: int, total_cnt: int) -> str:
+        return f"显示 {shown}/{total_cnt} 个" if shown < total_cnt else f"{total_cnt} 个"
+
     # (标题, 备注, 主题色, 行数据, 行高, 是否含缩略图, 是否常驻, 渲染器)
     blocks: List[Tuple[str, str, Color, List[Dict[str, Any]], int, bool, bool, str]] = []
     if cur_acts:
-        blocks.append(("进行中活动", f"{len(acts.get('current') or [])} 个", GOOD, cur_acts, EVENT_ROW_H, True, False, "event"))
+        blocks.append(("进行中活动", _count_sub(len(cur_acts), len(acts.get("current") or [])), GOOD, cur_acts, EVENT_ROW_H, True, False, "event"))
     if phases:
         blocks.append(("活动内容更新", "近期与未来一个月节点", UPCOMING, phases, PHASE_ROW_H, False, False, "phase"))
     if up_acts:
-        blocks.append(("即将开启", f"{len(acts.get('upcoming') or [])} 个", UPCOMING, up_acts, EVENT_ROW_H, True, False, "event"))
+        blocks.append(("即将开启", _count_sub(len(up_acts), len(acts.get("upcoming") or [])), UPCOMING, up_acts, EVENT_ROW_H, True, False, "event"))
     if end_acts:
         blocks.append(("刚结束", f"最近 {RECENT_END_DAYS} 天内", WEAK, end_acts, EVENT_ROW_H, True, False, "event"))
     if perm_acts:
-        blocks.append(("常驻玩法更新", f"{len(perm_acts)} 个", PURPLE, perm_acts, PERM_ROW_H, True, True, "event"))
+        blocks.append(("常驻玩法更新", _count_sub(len(perm_acts), len(snapshot.get("permanent") or [])), PURPLE, perm_acts, PERM_ROW_H, True, True, "event"))
     if cur_bans:
-        blocks.append(("当前卡池", f"{len(bans.get('current') or [])} 个", GOLD, cur_bans, BANNER_ROW_H, False, False, "banner"))
+        blocks.append(("当前卡池", _count_sub(len(cur_bans), len(bans.get("current") or [])), GOLD, cur_bans, BANNER_ROW_H, False, False, "banner"))
     if up_bans:
-        blocks.append(("即将开启的卡池", f"{len(bans.get('upcoming') or [])} 个", GOLD, up_bans, BANNER_ROW_H, False, False, "banner"))
+        blocks.append(("即将开启的卡池", _count_sub(len(up_bans), len(bans.get("upcoming") or [])), GOLD, up_bans, BANNER_ROW_H, False, False, "banner"))
 
     card_heights: List[int] = []
     for _, _, _, items, row_h, _wt, _pm, kind in blocks:
@@ -555,5 +558,5 @@ def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
         h = int(img.height * max_width / img.width)
         out = img.resize((max_width, h), Image.LANCZOS)
     buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True)
+    out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -121,6 +122,7 @@ class Recruit:
     def __init__(self, prts: Prts) -> None:
         self.prts = prts
         self._pool: Optional[Dict[str, RecruitOp]] = None
+        self._pool_ts: float = 0.0
         self._lock = threading.Lock()
 
     # ---------- 解析 ----------
@@ -132,22 +134,50 @@ class Recruit:
     @staticmethod
     def _cells(table: str) -> List[str]:
         cells: List[str] = []
+        attr_re = re.compile(r"^\s*(?:[a-zA-Z-]+\s*=\s*(?:\"[^\"]*\"|[^\s|]*)\s*)+\|")
         for chunk in re.split(r"\n\|-+[^\n]*\n", table):
             for line in chunk.splitlines():
-                if line.startswith("|") and not line.startswith("|}"):
-                    cells.append(line[1:].strip())
+                s = line.strip()
+                if not s.startswith("|") or s.startswith("|}") or s.startswith("|+"):
+                    continue
+                for part in s[1:].split("||"):
+                    cleaned = attr_re.sub("", part.strip()).strip()
+                    cells.append(cleaned)
         return cells
+
+    @staticmethod
+    def _infer_table_rarity(table: str, prefix: str) -> int:
+        """从表前小节标题或表内星级标记推断该矩阵表对应的干员稀有度。"""
+        tail = (prefix or "")[-220:]
+        for star, pats in (
+            (6, ("6★", "六星", "6星", "高级资深干员")),
+            (5, ("5★", "五星", "5星", "资深干员")),
+            (4, ("4★", "四星", "4星")),
+            (3, ("3★", "三星", "3星")),
+            (2, ("2★", "二星", "2星")),
+            (1, ("1★", "一星", "1星", "支援机械")),
+        ):
+            if any(p in tail for p in pats):
+                return star
+        if "高级资深干员" in table:
+            return 6
+        if "资深干员" in table:
+            return 5
+        return 0
 
     def _parse_page(self, text: str) -> Tuple[Dict[str, RecruitOp], set]:
         """返回 (矩阵表里的干员, 页面上出现过的所有干员名)。"""
         matrix: Dict[str, RecruitOp] = {}
         page_names = set(AVATAR_RE.findall(text))
-        for table in self._split_tables(text):
+        parts = re.split(r"\n\{\|", text)
+        for idx in range(1, len(parts)):
+            table = parts[idx].split("\n|}")[0]
             if "该干员所有TAG" not in table:
                 continue
+            table_rarity = self._infer_table_rarity(table, parts[idx - 1])
             group: List[str] = []
             for cell in self._cells(table):
-                if cell.startswith("!") or cell.startswith("|+"):
+                if cell.startswith("!"):
                     continue
                 group.append(cell)
                 if len(group) < 3:
@@ -163,15 +193,30 @@ class Recruit:
                     for part in re.split(r"<br\s*/?>", locked_raw)
                     if part.strip() and part.strip() != "/"
                 ]
+                op_rarity = table_rarity
+                if not op_rarity:
+                    if TOP_SENIOR in tags:
+                        op_rarity = 6
+                    elif SENIOR in tags:
+                        op_rarity = 5
+                    elif ROBOT in tags:
+                        op_rarity = 1
+                    elif NEWBIE in tags:
+                        op_rarity = 2
                 matrix[name_m.group(1).strip()] = RecruitOp(
-                    name=name_m.group(1).strip(), tags=tags, locked=locked
+                    name=name_m.group(1).strip(),
+                    tags=tags,
+                    rarity=op_rarity,
+                    locked=locked,
                 )
         return matrix, page_names
 
     def pool(self, refresh: bool = False) -> Dict[str, RecruitOp]:
+        ttl = float(getattr(self.prts, "ttl", 7 * 86400) or 7 * 86400)
+        now = time.time()
         if not refresh:
             with self._lock:
-                if self._pool is not None:
+                if self._pool is not None and now - self._pool_ts <= ttl:
                     return self._pool
         text = self.prts.wikitext("公开招募", refresh=refresh)
         matrix, page_names = self._parse_page(text)
@@ -237,6 +282,7 @@ class Recruit:
 
         with self._lock:
             self._pool = pool
+            self._pool_ts = time.time()
         return pool
 
     def known_tags(self, query: str) -> List[str]:

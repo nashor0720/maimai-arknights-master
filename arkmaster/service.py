@@ -18,7 +18,7 @@ import base64
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -76,8 +76,30 @@ class ArkService:
         self._recruit: Optional[Recruit] = None
         self._calendar: Optional[Calendar] = None
         self._stage_cache: Optional[List[Dict[str, Any]]] = None
+        self._stage_cache_ts: float = 0.0
+        self._stage_inflight: Optional[threading.Event] = None
+        self._sk_mod_sig: Tuple[int, int] = (-1, -1)
+        self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
         self._drop_min_times: int = config.min_samples
         self._lock = threading.Lock()
+
+    def close(self) -> None:
+        """释放底层图片下载线程池、PRTS 内存缓存及掉落计算缓存。"""
+        try:
+            self.store.close()
+        except Exception:
+            pass
+        try:
+            self.prts.clear_memory()
+        except Exception:
+            pass
+        with self._lock:
+            self._penguin = None
+            self._yituliu = None
+            self._recruit = None
+            self._calendar = None
+            self._stage_cache = None
+            self._stage_cache_ts = 0.0
 
     # ------------------------------------------------------------ 懒加载
     @property
@@ -116,25 +138,9 @@ class ArkService:
         return self._calendar
 
     # ------------------------------------------------------------ 干员
-    def operator_card(self, query: str, elite: int = 2, max_width: int = 0) -> bytes:
-        op = self.prts.operator(query)
-        try:
-            self.store.prefetch_operator(op)
-        except Exception:
-            pass
-        img = render_operator(op, assets=self.store)
-        if max_width and img.width > int(max_width):
-            from PIL import Image as _Image
-
-            ratio = int(max_width) / float(img.width)
-            img = img.resize(
-                (int(max_width), max(1, int(img.height * ratio))), _Image.LANCZOS
-            )
-        return to_png_bytes(img)
-
-    def operator_summary(self, query: str) -> str:
-        """纯文本版数值摘要（发不出图时的兜底）。"""
-        op = self.prts.operator(query)
+    @staticmethod
+    def _format_operator_summary(op: Any) -> str:
+        """把已解析的 Operator 对象格式化为纯文本摘要。"""
         stars = (op.rarity + 1) if op.rarity is not None else "?"
         job = "·".join(x for x in (op.profession, op.branch) if x)
         lines = [f"{op.name}（{stars}★ {job} {op.position or ''}）".replace(" ）", "）")]
@@ -182,6 +188,29 @@ class ArkService:
         for module in op.modules:
             lines.append(f"模组「{module.name}」（{module.type_label or ''}）：{module.trait or ''}")
         return "\n".join(lines)
+
+    def operator_with_summary(self, query: str) -> Tuple[Any, str]:
+        """单次解析干员并返回 ``(Operator, 纯文本摘要)``，避免出卡与摘要重复解析同一页面。"""
+        op = self.prts.operator(query)
+        return op, self._format_operator_summary(op)
+
+    def render_operator_bytes(self, op: Any, max_width: int = 0) -> bytes:
+        """从已解析的 ``Operator`` 预取素材并渲染为 PNG 字节。"""
+        try:
+            self.store.prefetch_operator(op)
+        except Exception:
+            pass
+        img = render_operator(op, assets=self.store)
+        return to_png_bytes(img, max_width)
+
+    def operator_card(self, query: str, elite: int = 2, max_width: int = 0) -> bytes:
+        op = self.prts.operator(query)
+        return self.render_operator_bytes(op, max_width=max_width)
+
+    def operator_summary(self, query: str) -> str:
+        """纯文本版数值摘要（发不出图时的兜底）。"""
+        op = self.prts.operator(query)
+        return self._format_operator_summary(op)
 
     def find_operator(self, query: str) -> Optional[str]:
         try:
@@ -427,17 +456,31 @@ class ArkService:
         return self._resize_png(img, max_width), summary
 
     def cached_skill_module_index(self) -> Tuple[Dict[str, str], Dict[str, str]]:
-        """扫描本地已缓存的 PRTS 干员 wikitext，构建 {技能名: 干员名} 与 {模组名: 干员名} 索引（零网络开销）。"""
+        """扫描本地已缓存的 PRTS 干员 wikitext，构建 {技能名: 干员名} 与 {模组名: 干员名} 索引（按文件签名缓存，避免反复全盘重扫）。"""
         import json as _json
         from pathlib import Path as _Path
         from .model import parse_operator
 
-        skills_map: Dict[str, str] = {}
-        mods_map: Dict[str, str] = {}
         prts_dir = _Path(self.config.cache_dir) / "prts"
         if not prts_dir.is_dir():
-            return skills_map, mods_map
-        for fp in prts_dir.rglob("*.json"):
+            return {}, {}
+        files = list(prts_dir.rglob("*.json"))
+        max_mtime = 0
+        for fp in files:
+            try:
+                mt = fp.stat().st_mtime_ns
+                if mt > max_mtime:
+                    max_mtime = mt
+            except OSError:
+                continue
+        sig = (len(files), max_mtime)
+        with self._lock:
+            if sig == self._sk_mod_sig and (self._sk_mod_cache[0] or self._sk_mod_cache[1]):
+                return dict(self._sk_mod_cache[0]), dict(self._sk_mod_cache[1])
+
+        skills_map: Dict[str, str] = {}
+        mods_map: Dict[str, str] = {}
+        for fp in files:
             try:
                 blob = _json.loads(fp.read_text(encoding="utf-8"))
                 data = blob.get("data")
@@ -455,6 +498,9 @@ class ArkService:
                         mods_map[clean_name] = op.name
             except Exception:
                 continue
+        with self._lock:
+            self._sk_mod_sig = sig
+            self._sk_mod_cache = (dict(skills_map), dict(mods_map))
         return skills_map, mods_map
 
     # ------------------------------------------------------------ 掉落
@@ -528,21 +574,29 @@ class ArkService:
         )
         return found, rows, value_ap
 
-    def item_sanity_value(self, name: str) -> float:
-        """材料按理智折算的价值（一图流 itemValueAp），找不到返回 0。"""
+    def _resolve_item_value_info(self, name: str) -> Dict[str, Any]:
+        """按材料名查找一图流估值记录；子串兜底严格要求双端 ≥2 字，防止单字「糖/碳」错配未知材料。"""
+        if not name:
+            return {}
         try:
             values = self.yituliu_values()
         except Exception:
-            return 0.0
+            return {}
         info = values.get(name)
-        if not info and name:
-            # 子串兜底：候选按名称长度升序取最短，避免「固源岩」误配到「固源岩组」
-            # 或反过来。只接受查询词与候选互相包含且不太离谱的情况。
-            cands = [(key, val) for key, val in values.items()
-                     if (name in key or key in name)]
+        if not info and len(name) >= 2:
+            cands = [
+                (key, val)
+                for key, val in values.items()
+                if len(key) >= 2 and (name in key or key in name)
+            ]
             if cands:
                 cands.sort(key=lambda pair: len(pair[0]))
                 info = cands[0][1]
+        return dict(info) if isinstance(info, dict) else {}
+
+    def item_sanity_value(self, name: str) -> float:
+        """材料按理智折算的价值（一图流 itemValueAp），找不到返回 0。"""
+        info = self._resolve_item_value_info(name)
         if not info:
             return 0.0
         try:
@@ -561,8 +615,7 @@ class ArkService:
         name = (found or {}).get("name") or item
         if not rows:
             return None, f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
-        values = self.yituliu_values() if value_ap else {}
-        info = values.get(name) or {}
+        info = self._resolve_item_value_info(name) if value_ap else {}
         img = render_drop(
             name,
             rows,
@@ -588,15 +641,36 @@ class ArkService:
             return {}
 
     def _stages_cached(self) -> List[Dict[str, Any]]:
-        """关卡综合效率表（算一次就缓存，``sync()`` 会清掉）。"""
+        """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，带 single-flight 防并发重复计算）。"""
+        ttl = min(float(self.config.drops_ttl or 21600), float(self.config.yituliu_ttl or 43200))
+        now = time.time()
+        wait_ev: Optional[threading.Event] = None
+        owner_ev: Optional[threading.Event] = None
         with self._lock:
-            cached = self._stage_cache
-        if cached is not None:
-            return cached
-        computed = self.stage_values()
-        with self._lock:
-            self._stage_cache = computed
-            return self._stage_cache
+            if self._stage_cache is not None and now - self._stage_cache_ts <= ttl:
+                return self._stage_cache
+            if self._stage_inflight is not None:
+                wait_ev = self._stage_inflight
+            else:
+                owner_ev = threading.Event()
+                self._stage_inflight = owner_ev
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            with self._lock:
+                if self._stage_cache is not None:
+                    return self._stage_cache
+            return self.stage_values()
+        try:
+            computed = self.stage_values()
+            with self._lock:
+                self._stage_cache = computed
+                self._stage_cache_ts = time.time()
+                return self._stage_cache
+        finally:
+            with self._lock:
+                self._stage_inflight = None
+            if owner_ev is not None:
+                owner_ev.set()
 
     # ------------------------------------------------------------ 性价比
     def stage_values(self) -> List[Dict[str, Any]]:
@@ -658,11 +732,15 @@ class ArkService:
     def recruit_scan_card(self, image: Any, max_width: int = 0,
                           limit: int = 12) -> Tuple[Optional[bytes], str]:
         """公招截图 → (png 字节, 文本摘要)。"""
-        from . import recruit_render
+        from . import recruit_render, recruit_scan
 
-        tags, err = self.recruit_scan(image, limit=limit)
-        if not tags or err:
-            return None, err or "没有识别到标签。"
+        uncertain: List[str] = []
+        try:
+            tags, uncertain, _ui_ok = recruit_scan.read_tags_detail(image)
+        except recruit_scan.ScanError as exc:
+            return None, f"图片解析失败：{exc}"
+        if len(tags) < 2:
+            return None, "没能从这张图里认出公招标签，请发一张「公开招募」界面的完整截图。"
         combos = recruit_render.build_combos(self.recruit, tags, limit=limit)
         if not combos:
             return None, f"识别到标签：{'、'.join(tags)}，但它们匹配不到任何干员。"
@@ -673,7 +751,12 @@ class ArkService:
                 assets.prefetch_avatars(names)
             except Exception:  # 头像拿不到不影响主体
                 pass
-        img = recruit_render.render_recruit(tags, combos, assets=assets)
+        note = ""
+        if uncertain:
+            note = f"识别到 {len(tags)} 个标签 · 另有疑似低置信度词条（{'/'.join(uncertain)}），建议核对原图"
+        elif len(tags) < 5:
+            note = f"本次识别到 {len(tags)}/5 个标签，若截图被遮挡或过糊请核对"
+        img = recruit_render.render_recruit(tags, combos, assets=assets, note=note)
         detail = recruit_render.to_png_bytes(img, max_width)
         top = combos[0]
         must_high = [c for c in combos if c.guarantee >= 4]
@@ -688,6 +771,8 @@ class ArkService:
         else:
             best = max(c.best for c in combos)
             head = f"识别到 {len(tags)} 个标签：{'、'.join(tags)}。保底 {top.guarantee}★，最高可出 {best}★"
+        if uncertain:
+            head += f"（另检测到疑似标签：{'/'.join(uncertain)}，请核对）"
         return detail, head
 
     # ------------------------------------------------------ 版本日历
@@ -737,7 +822,8 @@ class ArkService:
             if not image_name:
                 return ""
             try:
-                img = self.store.thumb(image_name, 320)
+                # 预取阶段已在共享超时内并发拉过，此处只读本地缓存避免 WebUI 串行阻塞
+                img = self.store.thumb(image_name, 320, allow_network=False)
                 if img is not None:
                     return _jpeg_data_url(img, max_chars=max_chars)
             except Exception:
@@ -748,7 +834,7 @@ class ArkService:
             if not op_name:
                 return ""
             try:
-                img = self.store.avatar(op_name)
+                img = self.store.avatar(op_name, allow_network=False)
                 if img is not None:
                     return _jpeg_data_url(img, max_chars=5000)
             except Exception:
@@ -843,14 +929,12 @@ class ArkService:
             for row in (snap.get("banners") or {}).get(bucket) or []:
                 ops.extend(row.get("six_list") or [])
                 ops.extend(row.get("five_list") or [])
-        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="ark-cal") as pool:
-            futures = [pool.submit(self.store.thumb, name, 320) for name in dict.fromkeys(names)]
-            futures.extend(pool.submit(self.store.avatar, name) for name in dict.fromkeys(ops))
-            for future in futures:
-                try:
-                    future.result(timeout=30)
-                except Exception:
-                    continue
+        if getattr(self.store, "_closed", False):
+            return
+        futs = [self.store._pool.submit(self.store.thumb, name, 320) for name in dict.fromkeys(names)]
+        futs.extend(self.store._pool.submit(self.store.avatar, name) for name in dict.fromkeys(ops))
+        if futs:
+            _futures_wait(futs, timeout=12.0)
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False) -> Tuple[Optional[bytes], str]:
         """版本日历图 → (png 字节, 文本摘要)。"""
@@ -865,11 +949,24 @@ class ArkService:
         """刷新/预热所有数据源缓存。"""
         steps: List[str] = []
 
+        def stale_total() -> int:
+            total = int(getattr(self.prts, "_stale_hits", 0))
+            if self._penguin is not None:
+                total += int(getattr(self._penguin, "_stale_hits", 0))
+            if self._yituliu is not None:
+                total += int(getattr(self._yituliu, "_stale_hits", 0))
+            return total
+
         def run(label: str, fn) -> None:
             t0 = time.time()
+            stale_before = stale_total()
             try:
                 fn()
-                steps.append(f"✓ {label}（{time.time() - t0:.1f}s）")
+                elapsed = time.time() - t0
+                if stale_total() > stale_before:
+                    steps.append(f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）")
+                else:
+                    steps.append(f"✓ {label}（{elapsed:.1f}s）")
             except Exception as exc:  # 单步失败不影响其它源
                 steps.append(f"✗ {label}：{exc}")
 

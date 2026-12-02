@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from typing import Dict, Iterable, Optional, Tuple
 
 from PIL import Image
@@ -73,16 +73,20 @@ class AssetStore(Assets):
     def __init__(
         self,
         cache_dir: str | os.PathLike | None = None,
-        workers: int = 8,
+        workers: int = 14,
         max_mem: int = 128,
+        max_pixels: int = 120_000_000,
     ) -> None:
         self.cache_dir = os.fspath(cache_dir) if cache_dir else None
         if self.cache_dir:
             os.makedirs(self.cache_dir, exist_ok=True)
         self._max_mem = max(16, int(max_mem))
+        self._max_pixels = max(20_000_000, int(max_pixels))
+        self._mem_pixels: int = 0
         self._mem: "OrderedDict[str, Image.Image]" = OrderedDict()
         self._lock = threading.Lock()
         self._missing: Dict[str, float] = {}
+        self._closed: bool = False
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ark-assets")
 
     # ------------------------------------------------------------ 磁盘缓存
@@ -121,9 +125,18 @@ class AssetStore(Assets):
             except OSError:
                 pass
 
-    def _get(self, key: str, urls: Iterable[str], width: Optional[int]) -> Optional[Image.Image]:
+    def _get(
+        self,
+        key: str,
+        urls: Iterable[str],
+        width: Optional[int],
+        *,
+        allow_network: bool = True,
+    ) -> Optional[Image.Image]:
         now = time.time()
         with self._lock:
+            if self._closed:
+                return None
             hit = self._mem.get(key)
             if hit is not None:
                 self._mem.move_to_end(key)
@@ -135,9 +148,20 @@ class AssetStore(Assets):
                 self._missing.pop(key, None)
         img = self._load_disk(key)
         if img is None:
-            for url in urls:
+            if not allow_network:
+                return None
+            url_list = list(urls)
+            # 单个资源总超时预算 14s，避免多候选 URL 累加卡死几十秒
+            deadline = time.monotonic() + 14.0
+            per_retries = 1 if len(url_list) > 1 else 2
+            for url in url_list:
+                if self._closed:
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 1.0:
+                    break
                 try:
-                    raw = net.fetch(url, timeout=40)
+                    raw = net.fetch(url, timeout=max(3, int(min(10.0, rem))), retries=per_retries)
                     img = Image.open(io.BytesIO(raw))
                     img.load()
                     img = img.convert("RGBA")
@@ -147,25 +171,48 @@ class AssetStore(Assets):
                     img = None
             if img is None:
                 with self._lock:
-                    self._missing[key] = time.time()
+                    if not self._closed:
+                        self._missing[key] = time.time()
                 return None
+        px = img.width * img.height
         with self._lock:
+            if self._closed:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+                return None
+            old = self._mem.pop(key, None)
+            if old is not None:
+                self._mem_pixels = max(0, self._mem_pixels - old.width * old.height)
             self._mem[key] = img
+            self._mem_pixels += px
             self._mem.move_to_end(key)
-            while len(self._mem) > self._max_mem:
-                self._mem.popitem(last=False)
+            while len(self._mem) > 1 and (
+                len(self._mem) > self._max_mem or self._mem_pixels > self._max_pixels
+            ):
+                _ek, evicted = self._mem.popitem(last=False)
+                self._mem_pixels = max(0, self._mem_pixels - evicted.width * evicted.height)
         return img
 
     # ------------------------------------------------------------ 公共接口
-    def portrait(self, char_id: str, name: str = "") -> Optional[Image.Image]:
+    def portrait(
+        self,
+        char_id: str,
+        name: str = "",
+        has_e2: Optional[bool] = None,
+    ) -> Optional[Image.Image]:
         n = name or char_id
         key = f"portrait:hd:{n}"
+        elites = ("1",) if has_e2 is False else ("2", "1")
         urls = []
-        for elite in ("2", "1"):
+        for elite in elites:
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 1280))
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 900))
-        if char_id:
+        if char_id and has_e2 is not False:
             urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
+        elif char_id:
+            urls.append(f"{TORAPPU}/char_portrait/{char_id}_1.png")
         img = self._get(key, urls, 1280)
         return _crop_alpha(img) if img is not None else None
 
@@ -180,11 +227,16 @@ class AssetStore(Assets):
             urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
         return self._get(key, urls, None)
 
-    def avatar(self, name: str) -> Optional[Image.Image]:
+    def avatar(self, name: str, *, allow_network: bool = True) -> Optional[Image.Image]:
         """公招结果用的方头像（``头像_<名>.png``）。"""
         if not name:
             return None
-        return self._get(f"avatar:{name}", [media_path(AVATAR_TEMPLATE.format(name=name), 96)], None)
+        return self._get(
+            f"avatar:{name}",
+            [media_path(AVATAR_TEMPLATE.format(name=name), 96)],
+            None,
+            allow_network=allow_network,
+        )
 
     def enemy_avatar(self, name: str) -> Optional[Image.Image]:
         """敌人头像（``头像_敌人_<名>.png``）。"""
@@ -200,17 +252,16 @@ class AssetStore(Assets):
         )
 
     def prefetch_enemy(self, enemy) -> None:
-        """并发预取敌人头像与可选剧情立绘。"""
+        """并发预取敌人头像与可选剧情立绘（共享总超时，绝不串行累加）。"""
+        if self._closed:
+            return
         futs = []
         if getattr(enemy, "name", ""):
             futs.append(self._pool.submit(self.enemy_avatar, enemy.name))
         if getattr(enemy, "portrait_file", ""):
             futs.append(self._pool.submit(self.thumb, enemy.portrait_file, 640))
-        for f in futs:
-            try:
-                f.result(timeout=30)
-            except Exception:
-                pass
+        if futs:
+            _futures_wait(futs, timeout=14.0)
 
     def icon(self, kind: str, name: str) -> Optional[Image.Image]:
         if not name:
@@ -242,7 +293,13 @@ class AssetStore(Assets):
             return None
         return self._get(key, urls, None)
 
-    def thumb(self, filename: str, width: int = 360) -> Optional[Image.Image]:
+    def thumb(
+        self,
+        filename: str,
+        width: int = 360,
+        *,
+        allow_network: bool = True,
+    ) -> Optional[Image.Image]:
         """按 wiki 文件名取图（自动走缩略图，原图过大时也能拿到）。"""
         if not filename:
             return None
@@ -251,13 +308,16 @@ class AssetStore(Assets):
             name = name[3:].strip()
         key = f"thumb:{width}:{name}"
         urls = [media_path(name, width), media_path(name, 240), media_path(name)]
-        return self._get(key, urls, None)
+        return self._get(key, urls, None, allow_network=allow_network)
 
     # ------------------------------------------------------------ 预热
     def prefetch_operator(self, op) -> None:
-        """并发预取渲染一张干员卡要用到的全部图片。"""
-        jobs: list[Tuple] = [("portrait", (op.char_id, op.name))]
-        if "e2" in (getattr(op, "elite", None) or {}):
+        """并发预取渲染一张干员卡要用到的全部图片（共享总超时预算）。"""
+        if self._closed:
+            return
+        has_e2 = "e2" in (getattr(op, "elite", None) or {})
+        jobs: list[Tuple] = [("portrait", (op.char_id, op.name, has_e2))]
+        if has_e2:
             jobs.append(("bust_e2", (op.char_id, op.name)))
         for sk in op.skills:
             jobs.append(("icon", ("skill", sk.name)))
@@ -270,7 +330,12 @@ class AssetStore(Assets):
             for stage in getattr(sk, "mastery_materials", []) or []:
                 for m in stage:
                     jobs.append(("icon", ("item", m.name)))
-        for mod in op.modules:
+        # 仅预取带升级数值的有效模组（跳过卡片不渲染的原始「XX证章」，避免每次白撞 3 次 404 耗时 4~7s）
+        valid_mods = [
+            m for m in (op.modules or [])
+            if getattr(m, "stage_stats", None) and any(any(v for v in s.values()) for s in m.stage_stats)
+        ]
+        for mod in valid_mods:
             if getattr(mod, "name", ""):
                 jobs.append(("icon", ("module", mod.name)))
             for group in mod.materials:
@@ -288,33 +353,29 @@ class AssetStore(Assets):
             seen.add(key)
             fn = getattr(self, meth, self.icon)
             futs.append(self._pool.submit(fn, *args))
-        for f in futs:
-            try:
-                f.result(timeout=60)
-            except Exception:
-                pass
+        if futs:
+            _futures_wait(futs, timeout=18.0)
 
     def prefetch_avatars(self, names: Iterable[str]) -> None:
-        """并发预取公招结果里的干员头像。"""
+        """并发预取公招结果里的干员头像（共享总超时预算）。"""
+        if self._closed:
+            return
         futs = [self._pool.submit(self.avatar, n) for n in dict.fromkeys(names) if n]
-        for f in futs:
-            try:
-                f.result(timeout=30)
-            except Exception:
-                pass
+        if futs:
+            _futures_wait(futs, timeout=12.0)
 
     def close(self) -> None:
-        self._pool.shutdown(wait=False)
-        # 立绘是 RGBA 大图，长驻进程不清会持续占内存
         with self._lock:
-            for img in self._mem.values():
-                if img is not None:
-                    try:
-                        img.close()
-                    except Exception:
-                        pass
+            if self._closed:
+                return
+            self._closed = True
             self._mem.clear()
+            self._mem_pixels = 0
             self._missing.clear()
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            self._pool.shutdown(wait=False)
 
 
 _ASSET_CACHE: Dict[str, AssetStore] = {}
@@ -325,7 +386,19 @@ def get_store(cache_dir: str | None = None) -> AssetStore:
     key = os.path.abspath(cache_dir) if cache_dir else "__default__"
     with _STORE_LOCK:
         store = _ASSET_CACHE.get(key)
-        if store is None:
+        if store is None or store._closed:
             store = AssetStore(cache_dir)
             _ASSET_CACHE[key] = store
         return store
+
+
+def close_all_stores() -> None:
+    """释放全部已缓存的 AssetStore 线程池与内存位图（供插件卸载或热重载前调用）。"""
+    with _STORE_LOCK:
+        stores = list(_ASSET_CACHE.values())
+        _ASSET_CACHE.clear()
+    for store in stores:
+        try:
+            store.close()
+        except Exception:
+            pass

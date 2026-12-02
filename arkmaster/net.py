@@ -19,6 +19,49 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+try:
+    import httpx as _httpx
+except ImportError:  # pragma: no cover - 无 httpx 时自动回落标准库 urllib
+    _httpx = None  # type: ignore[assignment]
+
+_HTTP_CLIENT: Any = None
+_HTTP_LOCK = threading.Lock()
+
+
+def _get_http_client() -> Any:
+    """线程安全的 HTTP Keep-Alive 连接池（优先使用 httpx，复用 TCP+TLS 握手）。"""
+    global _HTTP_CLIENT
+    if _httpx is None:
+        return None
+    cli = _HTTP_CLIENT
+    if cli is not None:
+        return cli
+    with _HTTP_LOCK:
+        if _HTTP_CLIENT is None:
+            _HTTP_CLIENT = _httpx.Client(
+                limits=_httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=60.0,
+                ),
+                follow_redirects=True,
+                trust_env=True,
+            )
+        return _HTTP_CLIENT
+
+
+def close_http_pool() -> None:
+    """释放全局 HTTP 连接池（供插件卸载或热重载前调用）。"""
+    global _HTTP_CLIENT
+    with _HTTP_LOCK:
+        cli = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if cli is not None:
+        try:
+            cli.close()
+        except Exception:
+            pass
+
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
@@ -77,14 +120,22 @@ def _decode(resp) -> bytes:
     return raw
 
 
+def _urlopen_fetch(
+    url: str, body: Optional[bytes], hdrs: Dict[str, str], timeout: int
+) -> bytes:
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _decode(resp)
+
+
 def fetch(
     url: str,
     params: Optional[Dict[str, Any]] = None,
     data: Optional[Any] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout: int = 40,
-    retries: int = 3,
-    backoff: float = 1.2,
+    timeout: int = 18,
+    retries: int = 2,
+    backoff: float = 1.0,
 ) -> bytes:
     """GET/POST 原始字节。``data`` 非空时用 POST（JSON body）。"""
     if params:
@@ -104,9 +155,33 @@ def fetch(
     last: Optional[Exception] = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return _decode(resp)
+            client = _get_http_client()
+            if client is not None:
+                try:
+                    resp = client.request(
+                        "POST" if body else "GET",
+                        url,
+                        content=body,
+                        headers=hdrs,
+                        timeout=float(timeout),
+                    )
+                except RuntimeError as rerr:
+                    # 卸载/热重载并发关闭连接池时，用单次 urllib 兜底当前请求，
+                    # 避免抛出 "client has been closed" 或误重建常驻池。
+                    if getattr(client, "is_closed", False) or "has been closed" in str(rerr):
+                        return _urlopen_fetch(url, body, hdrs, timeout)
+                    raise
+                if resp.status_code >= 400:
+                    payload = resp.content[:2000]
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                        last = HttpError(url, resp.status_code, payload)
+                        time.sleep(backoff * (attempt + 1))
+                        continue
+                    raise HttpError(url, resp.status_code, payload)
+                return resp.content
+            return _urlopen_fetch(url, body, hdrs, timeout)
+        except HttpError:
+            raise
         except urllib.error.HTTPError as exc:
             payload = b""
             try:

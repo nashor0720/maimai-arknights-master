@@ -321,23 +321,34 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
                 t = wt.strip_markup(p.get(f"天赋{lvl}", ""))
                 if t:
                     mod.talent_updates.append(t)
-            for lvl in ("", "2", "3"):
-                key = f"材料消耗{lvl}"
-                if p.get(key):
-                    mod.materials.append([Material(n, q) for n, q in wt.parse_materials(p[key])])
+            stage_mats = [
+                [Material(n, q) for n, q in wt.parse_materials(p[f"材料消耗{lvl}"])]
+                if p.get(f"材料消耗{lvl}")
+                else []
+                for lvl in ("", "2", "3")
+            ]
+            while stage_mats and not stage_mats[-1]:
+                stage_mats.pop()
+            mod.materials = stage_mats
             for i in (1, 2):
                 task = wt.strip_markup(p.get(f"任务{i}", ""))
                 if task:
                     mod.tasks.append(task)
             op.modules.append(mod)
 
-    # ---- 档案（可选，用于“介绍”类问答）----
-    prof_body = wt.section(src, "干员档案", 2)
-    for _name, body, _s, _e in wt.find_templates(prof_body, {"干员档案"}):
+    # ---- 档案（兼容 PRTS {{人员档案}} 模板与历史 {{干员档案}} 键名）----
+    prof_body = wt.section(src, "干员档案", 2) or wt.section(src, "人员档案", 2) or src
+    for _name, body, _s, _e in wt.find_templates(prof_body, {"人员档案", "干员档案"}):
         _n, p, _pos = wt.parse_template(body)
-        for key in ("档案1", "档案2", "档案3", "档案4", "基础档案"):
-            if p.get(key):
-                op.profile[key] = wt.strip_markup(p[key])
+        for key in (
+            "基础档案", "综合体检测试", "客观履历", "临床诊断分析", "晋升记录",
+            "档案1文本", "档案2文本", "档案3文本", "档案4文本",
+            "档案1", "档案2", "档案3", "档案4",
+        ):
+            val = wt.strip_markup(p.get(key, ""))
+            if val:
+                norm_key = key[:-2] if key.endswith("文本") else key
+                op.profile.setdefault(norm_key, val)
         break
     return op
 
@@ -449,17 +460,31 @@ def parse_enemy(wikitext: str, page_name: str = "") -> Enemy:
         for k, v in p.items():
             if v != "":
                 merged[k] = v
-        if not base_params:
-            base_params = dict(merged)
+        # 逐级链式继承（Lv.0 → Lv.1 → Lv.2），避免中间级改过的字段在后续等级回退为 Lv.0
+        base_params = dict(merged)
 
         lv_idx = wt.parse_int(p.get("index", str(len(enemy.levels))), len(enemy.levels))
         immunities: List[str] = []
         vulnerabilities: List[str] = []
+        seen_imm_keys = set()
         for field_key, label in _ENEMY_IMMUNITY_FIELDS:
+            seen_imm_keys.add(field_key)
             val = wt.strip_markup(merged.get(field_key, ""))
             if val == "有":
                 immunities.append(label)
             elif val == "无":
+                vulnerabilities.append(label)
+        # 动态兼容 PRTS 后续新增的其他「XX抗性」状态字段，避免硬编码静默遗漏
+        for field_key, raw_val in merged.items():
+            if field_key in seen_imm_keys or not field_key.endswith("抗性"):
+                continue
+            if field_key in ("法术抗性", "元素抗性"):
+                continue
+            label = field_key[:-2].strip()
+            val = wt.strip_markup(raw_val)
+            if label and val == "有":
+                immunities.append(label)
+            elif label and val == "无":
                 vulnerabilities.append(label)
 
         skills: List[EnemySkill] = []
