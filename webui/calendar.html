@@ -6,98 +6,190 @@
 <title>版本日历 · 憧憬成为明日方舟糕手</title>
 <style>
 :root {
-  --page-bg: #eef1f6;
-  --hero-bg: #161a22;
-  --hero-panel: #202631;
-  --hero-border: #343c4a;
-  --hero-text: #f4f6fa;
-  --hero-sub: #a8b2c2;
-  --hero-dim: #768091;
+  --page-bg: #eef2f7;
+  --page-dot: rgba(15, 23, 42, 0.045);
+
+  --hero-bg: #111621;
+  --hero-bg-2: #1a2333;
+  --hero-panel: rgba(255, 255, 255, 0.055);
+  --hero-border: rgba(148, 163, 184, 0.22);
+  --hero-text: #f8fafc;
+  --hero-sub: #cbd5e1;
+  --hero-dim: #8a99b0;
 
   --card-bg: #ffffff;
-  --card-border: #e0e5ee;
-  --sub-bg: #f6f8fc;
-  --divider: #eaedf2;
-  --footer-bg: #e4e8f0;
+  --card-elev: #ffffff;
+  --card-border: #dde3ee;
+  --card-hover: #c5d1e3;
+  --sub-bg: #f5f7fb;
+  --sub-bg-2: #ebf0f7;
+  --divider: #e7ecf4;
+  --footer-bg: #e4eaf3;
 
-  --title: #1a1f26;
-  --text: #262b34;
-  --text-dim: #6d7581;
-  --text-faint: #969ea9;
+  --title: #131926;
+  --text: #273041;
+  --text-dim: #5e6a7e;
+  --text-faint: #8a95a8;
 
-  --good: #229a72;
-  --good-bg: #eaf8f2;
-  --warn: #e87a2e;
-  --warn-bg: #fef0e8;
-  --blue: #3a7ad6;
-  --blue-bg: #ecf2fd;
-  --gold: #eba634;
-  --gold-tx: #9a6618;
-  --gold-bg: #fdf3e0;
-  --purple: #8a68d8;
-  --purple-bg: #f3effd;
-  --weak: #929aa8;
+  --accent: #0ea5e9;
+  --accent-strong: #0284c7;
+  --accent-bg: rgba(14, 165, 233, 0.12);
 
-  --radius: 14px;
+  --good: #10996d;
+  --good-bg: rgba(16, 153, 109, 0.12);
+  --warn: #ea6a1e;
+  --warn-bg: rgba(234, 106, 30, 0.13);
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.12);
+  --blue: #2563eb;
+  --blue-bg: rgba(37, 99, 235, 0.11);
+  --gold: #d98a16;
+  --gold-bright: #f59e0b;
+  --gold-tx: #8c5308;
+  --gold-bg: rgba(245, 158, 11, 0.14);
+  --purple: #7c58d6;
+  --purple-bg: rgba(124, 88, 214, 0.12);
+  --cyan: #0891b2;
+  --cyan-bg: rgba(8, 145, 178, 0.13);
+  --weak: #7c8799;
+
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.045);
+  --shadow-md: 0 10px 26px rgba(15, 23, 42, 0.085);
+  --shadow-lg: 0 24px 64px rgba(2, 6, 23, 0.38);
+  --radius: 16px;
+  --radius-sm: 11px;
+}
+
+:root.dark {
+  --page-bg: #0c1018;
+  --page-dot: rgba(148, 163, 184, 0.06);
+
+  --hero-bg: #111827;
+  --hero-bg-2: #172033;
+  --hero-panel: rgba(255, 255, 255, 0.05);
+  --hero-border: rgba(148, 163, 184, 0.18);
+  --hero-text: #f1f5f9;
+  --hero-sub: #cbd5e1;
+  --hero-dim: #7f8ea6;
+
+  --card-bg: #141a26;
+  --card-elev: #192131;
+  --card-border: #253045;
+  --card-hover: #384a6b;
+  --sub-bg: #1a2232;
+  --sub-bg-2: #222c40;
+  --divider: #222d42;
+  --footer-bg: #141b28;
+
+  --title: #f1f5f9;
+  --text: #dce4f0;
+  --text-dim: #9aa7bd;
+  --text-faint: #6f7e98;
+
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-bg: rgba(56, 189, 248, 0.15);
+
+  --good: #34d399;
+  --good-bg: rgba(52, 211, 153, 0.15);
+  --warn: #fb923c;
+  --warn-bg: rgba(251, 146, 60, 0.16);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.16);
+  --blue: #60a5fa;
+  --blue-bg: rgba(96, 165, 250, 0.16);
+  --gold: #f59e0b;
+  --gold-bright: #fbbf24;
+  --gold-tx: #fcd34d;
+  --gold-bg: rgba(245, 158, 11, 0.17);
+  --purple: #a78bfa;
+  --purple-bg: rgba(167, 139, 250, 0.16);
+  --cyan: #22d3ee;
+  --cyan-bg: rgba(34, 211, 238, 0.16);
+  --weak: #7c899f;
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.65);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
+html {
+  height: auto;
+}
+
 body {
-  background: var(--page-bg);
+  background-color: var(--page-bg);
+  background-image: radial-gradient(var(--page-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   line-height: 1.5;
-  padding: 20px;
+  padding: 20px 22px 24px;
   -webkit-font-smoothing: antialiased;
+  height: auto;
+  min-height: 0;
 }
 
 .wrap {
-  max-width: 1120px;
+  max-width: 1320px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
 }
 
-/* ── Hero 顶栏 ─────────────────────────────────────────────── */
+/* ── Rhodes Island Tactical Hero ───────────────────────────── */
 .hero {
   position: relative;
   overflow: hidden;
-  background: var(--hero-bg);
+  background: linear-gradient(135deg, var(--hero-bg) 0%, var(--hero-bg-2) 100%);
   color: var(--hero-text);
   border-radius: var(--radius);
-  padding: 24px 28px 22px;
-  border-top: 4px solid var(--blue);
+  padding: 24px 28px;
+  border: 1px solid var(--hero-border);
+  box-shadow: var(--shadow-md);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 22px;
   flex-wrap: wrap;
 }
 
 .hero::before {
   content: "";
   position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #0ea5e9 0%, #38bdf8 38%, #f59e0b 75%, transparent 100%);
+}
+
+.hero::after {
+  content: "";
+  position: absolute;
   inset: 0;
-  background-image: repeating-linear-gradient(
-    -45deg,
-    rgba(255, 255, 255, 0.035) 0px,
-    rgba(255, 255, 255, 0.035) 1px,
-    transparent 1px,
-    transparent 20px
-  );
+  background-image:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.028) 0px,
+      rgba(255, 255, 255, 0.028) 1px,
+      transparent 1px,
+      transparent 22px
+    );
   pointer-events: none;
 }
 
 .hero-wm {
   position: absolute;
-  left: 24px;
-  bottom: -10px;
-  font-size: 56px;
-  font-weight: 800;
-  letter-spacing: 3px;
-  color: rgba(255, 255, 255, 0.045);
+  right: 26px;
+  bottom: -14px;
+  font-size: 58px;
+  font-weight: 900;
+  letter-spacing: 5px;
+  color: rgba(255, 255, 255, 0.032);
   pointer-events: none;
   user-select: none;
   white-space: nowrap;
@@ -108,7 +200,26 @@ body {
   z-index: 1;
   display: flex;
   flex-direction: column;
+  gap: 9px;
+}
+
+.hero-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 2.2px;
+  text-transform: uppercase;
+  color: #38bdf8;
+  display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.hero-eyebrow::before {
+  content: "";
+  width: 14px;
+  height: 2px;
+  background: #38bdf8;
+  border-radius: 2px;
 }
 
 .hero-title-row {
@@ -121,76 +232,109 @@ body {
 .hero-title {
   font-size: 30px;
   font-weight: 800;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
   color: var(--hero-text);
+  line-height: 1.15;
 }
 
 .hero-pill {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--blue);
-  background: var(--hero-panel);
-  border: 1px solid var(--hero-border);
-  border-radius: 999px;
-  padding: 3px 11px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 6px;
+  padding: 3px 9px;
 }
 
-.hero-sub {
-  font-size: 13px;
+.hero-meta {
+  font-size: 12.5px;
   color: var(--hero-sub);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   flex-wrap: wrap;
+}
+
+.hero-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hero-sep {
+  width: 1px;
+  height: 11px;
+  background: rgba(148, 163, 184, 0.35);
 }
 
 .live-dot {
   display: inline-block;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--good);
-  box-shadow: 0 0 0 3px rgba(34, 154, 114, 0.25);
-  margin-right: 5px;
-  vertical-align: middle;
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.24);
+  flex: 0 0 auto;
 }
 
-.hero-right {
+.live-dot.busy {
+  background: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.25); opacity: 0.65; }
+}
+
+.hero-stats {
   position: relative;
   z-index: 1;
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(96px, 1fr));
   gap: 10px;
-  flex-wrap: wrap;
 }
 
 .stat-box {
-  min-width: 92px;
-  padding: 10px 14px;
+  padding: 11px 14px;
   background: var(--hero-panel);
   border: 1px solid var(--hero-border);
-  border-radius: 10px;
+  border-radius: 12px;
   text-align: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  backdrop-filter: blur(6px);
+}
+
+.stat-box:hover {
+  transform: translateY(-2px);
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(255, 255, 255, 0.085);
 }
 
 .stat-num {
-  font-size: 24px;
+  font-size: 26px;
   font-weight: 800;
-  line-height: 1.15;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
 }
 
 .stat-lab {
   font-size: 11px;
   color: var(--hero-dim);
-  margin-top: 3px;
+  margin-top: 4px;
+  white-space: nowrap;
 }
 
-.c-good { color: var(--good); }
-.c-gold { color: var(--gold); }
-.c-blue { color: var(--blue); }
-.c-purple { color: var(--purple); }
+.c-good { color: #34d399; }
+.c-gold { color: #fbbf24; }
+.c-blue { color: #38bdf8; }
+.c-purple { color: #c084fc; }
 
-/* ── 工具栏（筛选 Tab + 刷新按钮） ───────────────────────────── */
+/* ── 命令工具栏 ─────────────────────────────────────────────── */
 .toolbar {
   display: flex;
   align-items: center;
@@ -202,186 +346,382 @@ body {
 .tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: var(--card-bg);
   border: 1px solid var(--card-border);
-  border-radius: 11px;
-  padding: 4px;
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: var(--shadow-sm);
   flex-wrap: wrap;
 }
 
 .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: none;
   background: transparent;
   color: var(--text-dim);
   font-size: 13px;
   font-weight: 600;
-  padding: 6px 14px;
+  padding: 7px 14px;
   border-radius: 8px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: all 0.16s ease;
 }
 
-.tab:hover { color: var(--title); background: var(--sub-bg); }
-.tab.active { background: var(--hero-bg); color: var(--hero-text); }
+.tab:hover {
+  color: var(--title);
+  background: var(--sub-bg);
+}
 
-.btn-refresh {
+.tab.active {
+  background: var(--hero-bg);
+  color: #f8fafc;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+}
+
+:root.dark .tab.active {
+  background: var(--accent-strong);
+  color: #ffffff;
+}
+
+.tab-cnt {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--sub-bg-2);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.tab.active .tab-cnt {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.actions-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 9px 16px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: all 0.16s ease;
   border: 1px solid var(--card-border);
   background: var(--card-bg);
   color: var(--title);
-  font-size: 13px;
-  font-weight: 600;
-  padding: 8px 16px;
-  border-radius: 10px;
-  cursor: pointer;
-  transition: all 0.15s ease;
+  box-shadow: var(--shadow-sm);
+  white-space: nowrap;
 }
 
-.btn-refresh:hover { border-color: var(--blue); color: var(--blue); }
-.btn-refresh:disabled { opacity: 0.6; cursor: wait; }
-.spin { display: inline-block; animation: spin 0.9s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  transform: translateY(-1px);
+}
 
-/* ── 通用白卡容器 ───────────────────────────────────────────── */
-.card {
+.btn:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.btn:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #0284c7 0%, #0ea5e9 100%);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.28);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #0369a1 0%, #0284c7 100%);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(2, 132, 199, 0.36);
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.spin {
+  display: inline-block;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ── 后台同步 / 刷新实时进度条 ───────────────────────────────── */
+.progress-drawer {
+  display: none;
   background: var(--card-bg);
   border: 1px solid var(--card-border);
-  border-radius: var(--radius);
-  padding: 20px 22px;
+  border-left: 4px solid var(--accent);
+  border-radius: 12px;
+  padding: 14px 18px;
+  box-shadow: var(--shadow-sm);
+  flex-direction: column;
+  gap: 10px;
 }
 
-.card-head {
+.progress-drawer.open { display: flex; }
+.progress-drawer.ok { border-left-color: var(--good); }
+.progress-drawer.warn { border-left-color: var(--warn); }
+.progress-drawer.error { border-left-color: var(--danger); }
+
+.pd-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
-.card-title-wrap {
+.pd-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--title);
+}
+
+.pd-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.pd-close {
+  border: none;
+  background: var(--sub-bg);
+  color: var(--text-dim);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.pd-close:hover { color: var(--title); background: var(--sub-bg-2); }
+
+.pd-bar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--sub-bg-2);
+  overflow: hidden;
+}
+
+.pd-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  transition: width 0.35s ease;
+}
+
+.progress-drawer.ok .pd-bar-fill {
+  background: linear-gradient(90deg, #059669, #34d399);
+}
+
+.progress-drawer.warn .pd-bar-fill {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.progress-drawer.error .pd-bar-fill {
+  background: var(--danger);
+}
+
+.pd-bar-fill.indeterminate {
+  width: 38% !important;
+  animation: slideBar 1.3s ease-in-out infinite;
+}
+
+@keyframes slideBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+
+.pd-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pd-chip {
+  font-size: 11.5px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: var(--sub-bg);
+  border: 1px solid var(--divider);
+  color: var(--text-dim);
+}
+
+.pd-chip.ok { background: var(--good-bg); border-color: transparent; color: var(--good); }
+.pd-chip.warn { background: var(--warn-bg); border-color: transparent; color: var(--warn); }
+.pd-chip.error { background: var(--danger-bg); border-color: transparent; color: var(--danger); }
+
+/* ── 提示条 ─────────────────────────────────────────────────── */
+.banner-err {
+  background: var(--warn-bg);
+  border: 1px solid rgba(234, 106, 30, 0.32);
+  color: var(--warn);
+  border-radius: 12px;
+  padding: 11px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  display: none;
+}
+
+/* ── 分区容器 ───────────────────────────────────────────────── */
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 0 2px;
+}
+
+.section-title-group {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
-.accent-bar {
+.section-bar {
   width: 5px;
-  height: 20px;
-  border-radius: 2px;
+  height: 22px;
+  border-radius: 3px;
   flex: 0 0 auto;
 }
 
 .bar-good { background: var(--good); }
-.bar-blue { background: var(--blue); }
-.bar-gold { background: var(--gold); }
+.bar-blue { background: var(--accent); }
+.bar-gold { background: var(--gold-bright); }
 .bar-purple { background: var(--purple); }
 .bar-weak { background: var(--weak); }
 
-.card-title {
-  font-size: 19px;
-  font-weight: 700;
+.section-title {
+  font-size: 20px;
+  font-weight: 800;
   color: var(--title);
+  letter-spacing: 0.2px;
 }
 
-.card-sub {
-  font-size: 12px;
+.section-sub {
+  font-size: 12.5px;
   color: var(--text-faint);
 }
 
-/* ── 活动行列表 ─────────────────────────────────────────────── */
-.event-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.event-row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 12px 10px;
-  border-radius: 10px;
-  border-bottom: 1px solid var(--divider);
-  cursor: pointer;
-  transition: background 0.14s ease;
-}
-
-.event-row:last-child { border-bottom: none; }
-.event-row:hover { background: var(--sub-bg); }
-
-.thumb {
-  width: 132px;
-  height: 74px;
-  border-radius: 10px;
-  object-fit: cover;
-  flex: 0 0 auto;
-  background: var(--sub-bg);
-  border: 1px solid var(--divider);
-}
-
-.thumb-empty {
-  width: 132px;
-  height: 74px;
-  border-radius: 10px;
-  flex: 0 0 auto;
-  background: linear-gradient(135deg, #eef2f9, #e3e8f2);
-  border: 1px solid var(--divider);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-faint);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.event-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.event-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
+/* ── 通用徽章 & 进度条 ──────────────────────────────────────── */
 .pill {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  gap: 4px;
+  height: 23px;
   padding: 0 9px;
-  border-radius: 999px;
-  font-size: 12px;
+  border-radius: 6px;
+  font-size: 11.5px;
   font-weight: 700;
   white-space: nowrap;
+  letter-spacing: 0.2px;
 }
 
 .pill-blue { background: var(--blue-bg); color: var(--blue); }
+.pill-accent { background: var(--accent-bg); color: var(--accent-strong); }
 .pill-gold { background: var(--gold-bg); color: var(--gold-tx); }
 .pill-good { background: var(--good-bg); color: var(--good); }
 .pill-purple { background: var(--purple-bg); color: var(--purple); }
-.pill-muted { background: var(--sub-bg); color: var(--text-dim); }
+.pill-cyan { background: var(--cyan-bg); color: var(--cyan); }
+.pill-warn { background: var(--warn-bg); color: var(--warn); }
+.pill-muted { background: var(--sub-bg-2); color: var(--text-dim); }
 
-.event-name {
-  font-size: 16px;
+.glass-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
   font-weight: 700;
-  color: var(--title);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: #ffffff;
+  background: rgba(11, 16, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   white-space: nowrap;
 }
 
-.event-name.ended { color: var(--text-faint); font-weight: 600; }
+.glass-pill.series-limited {
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.88), rgba(234, 88, 12, 0.88));
+  border-color: rgba(255, 255, 255, 0.25);
+}
 
-.event-span {
-  font-size: 13px;
-  color: var(--text-dim);
+.glass-pill.series-std {
+  background: linear-gradient(135deg, rgba(217, 119, 6, 0.9), rgba(245, 158, 11, 0.88));
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.glass-pill.series-kernel {
+  background: linear-gradient(135deg, rgba(2, 132, 199, 0.9), rgba(6, 182, 212, 0.88));
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.glass-pill.series-special {
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.9), rgba(168, 85, 247, 0.88));
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.glass-pill.cd-current {
+  background: rgba(5, 150, 105, 0.88);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.glass-pill.cd-urgent {
+  background: rgba(234, 88, 12, 0.94);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.glass-pill.cd-upcoming {
+  background: rgba(37, 99, 235, 0.9);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.glass-pill.cd-ended {
+  background: rgba(51, 65, 85, 0.82);
+  color: #cbd5e1;
 }
 
 .prog-row {
@@ -393,7 +733,7 @@ body {
 .prog-track {
   flex: 1 1 auto;
   height: 6px;
-  background: #e6eaf2;
+  background: var(--sub-bg-2);
   border-radius: 999px;
   overflow: hidden;
 }
@@ -401,160 +741,839 @@ body {
 .prog-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--good);
-  transition: width 0.3s ease;
+  background: linear-gradient(90deg, #0ea5e9, #10b981);
+  transition: width 0.35s ease;
 }
 
-.prog-fill.urgent { background: var(--warn); }
+.prog-fill.gold {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+
+.prog-fill.urgent {
+  background: linear-gradient(90deg, #ea580c, #f97316);
+}
 
 .prog-pct {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 700;
   color: var(--text-dim);
   min-width: 34px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
-.left-badge {
-  flex: 0 0 auto;
-  font-size: 13px;
-  font-weight: 700;
-  padding: 5px 12px;
-  border-radius: 8px;
-  white-space: nowrap;
-  background: var(--sub-bg);
-  color: var(--text-dim);
-}
-
-.left-badge.current { background: var(--good-bg); color: var(--good); }
-.left-badge.upcoming { background: var(--blue-bg); color: var(--blue); }
-.left-badge.urgent { background: var(--warn-bg); color: var(--warn); }
-.left-badge.ended { background: var(--sub-bg); color: var(--weak); }
-
-/* ── 卡池卡片 ──────────────────────────────────────────────── */
-.banner-row {
-  padding: 14px 8px;
-  border-bottom: 1px solid var(--divider);
+/* ── 当日开放资源本（物资筹备 + 芯片搜索） ───────────────────── */
+.daily-card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  padding: 15px 18px 16px;
+  box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
-.banner-row:last-child { border-bottom: none; }
-
-.banner-head {
+.daily-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
-.banner-left {
+.daily-head-left {
   display: flex;
   align-items: center;
   gap: 9px;
   flex-wrap: wrap;
 }
 
-.banner-note {
-  font-size: 13px;
+.daily-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--title);
+}
+
+.daily-reset {
+  font-size: 12px;
   color: var(--text-faint);
 }
 
-.avatar-list {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
+.daily-toggle {
+  border: 1px solid var(--card-border);
+  background: var(--sub-bg);
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.15s ease;
 }
 
-.op-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.daily-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.daily-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.daily-group {
   background: var(--sub-bg);
   border: 1px solid var(--divider);
-  border-radius: 999px;
-  padding: 3px 12px 3px 3px;
+  border-radius: 11px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.op-ava {
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  object-fit: cover;
-  border: 2px solid var(--gold);
-  background: var(--gold-bg);
-}
-
-.op-ava-ph {
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  border: 2px solid var(--gold);
-  background: var(--gold-bg);
-  color: var(--gold-tx);
-  font-size: 13px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.op-name {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--gold-tx);
-}
-
-/* ── 内容节点 ──────────────────────────────────────────────── */
-.phase-row {
+.daily-group-lab {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--text-dim);
+  letter-spacing: 0.4px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 11px 8px;
-  border-bottom: 1px solid var(--divider);
 }
 
-.phase-row:last-child { border-bottom: none; }
+.daily-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
 
-.phase-left {
+.res-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 9px;
+  padding: 5px 10px 5px 6px;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.res-chip:hover {
+  border-color: var(--card-hover);
+  transform: translateY(-1px);
+}
+
+.res-chip.closed {
+  opacity: 0.48;
+  border-style: dashed;
+}
+
+.res-code {
+  font-size: 11px;
+  font-weight: 800;
+  color: #ffffff;
+  padding: 3px 7px;
+  border-radius: 6px;
+  letter-spacing: 0.3px;
+  min-width: 34px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.code-LS { background: #0284c7; }
+.code-CE { background: #d97706; }
+.code-AP { background: #e11d48; }
+.code-CA { background: #7c3aed; }
+.code-SK { background: #059669; }
+.code-PR-A { background: #0891b2; }
+.code-PR-B { background: #2563eb; }
+.code-PR-C { background: #0d9488; }
+.code-PR-D { background: #4f46e5; }
+
+.res-meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.res-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--title);
+}
+
+.res-reward {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* ── 通用 6 列 Bento 无留白自适应网格（1/2/3/4/5/6/7/8+ 全适配） */
+.bento-6 {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.bento-6.act-gap {
+  gap: 16px;
+}
+
+.span-6 { grid-column: span 6; }
+.span-3 { grid-column: span 3; }
+.span-2 { grid-column: span 2; }
+
+/* ── PRTS 风格官方卡池海报展架 ───────────────────────────────── */
+.banner-spotlight {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  display: grid;
+  grid-template-columns: minmax(360px, 1.3fr) minmax(300px, 1fr);
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.banner-spotlight:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--card-hover);
+}
+
+.banner-spotlight .banner-poster-box {
+  height: 100%;
+  min-height: 240px;
+}
+
+.banner-spotlight .banner-body {
+  padding: 20px 24px;
+  justify-content: center;
+}
+
+.banner-spotlight .banner-name {
+  font-size: 20px;
+}
+
+.perm-update-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--sub-bg);
+  border: 1px solid var(--divider);
+}
+
+.perm-update-head {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.phase-info { min-width: 0; }
-.phase-title { font-size: 15px; font-weight: 700; color: var(--title); }
-.phase-span { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+.perm-update-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--purple);
+}
 
-/* ── 空态与报错 ─────────────────────────────────────────────── */
-.empty {
+.perm-update-ttl {
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.perm-update-detail {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.banner-grid {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+}
+
+.banner-card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.banner-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--card-hover);
+}
+
+.banner-card.is-ended {
+  opacity: 0.88;
+}
+
+.banner-card.is-ended .banner-poster-img {
+  filter: saturate(0.75);
+}
+
+.banner-poster-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 640 / 349;
+  background: linear-gradient(135deg, #151c2c, #222e46);
+  overflow: hidden;
+}
+
+.banner-poster-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+
+.banner-card:hover .banner-poster-img {
+  transform: scale(1.03);
+}
+
+.banner-poster-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
   text-align: center;
-  padding: 32px 16px;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(245, 158, 11, 0.22), transparent 55%),
+    linear-gradient(135deg, #161d2d 0%, #24314a 100%);
+  color: #f8fafc;
+}
+
+.banner-poster-fallback .fb-series {
+  font-size: 12px;
+  letter-spacing: 2px;
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+.banner-poster-fallback .fb-name {
+  font-size: 22px;
+  font-weight: 800;
+}
+
+.banner-poster-overlay {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(9, 13, 22, 0.42) 0%,
+    transparent 34%,
+    transparent 74%,
+    rgba(9, 13, 22, 0.48) 100%
+  );
+  pointer-events: none;
+}
+
+.banner-badges-top {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.banner-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  flex: 1 1 auto;
+}
+
+.banner-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.banner-name {
+  font-size: 16.5px;
+  font-weight: 800;
+  color: var(--title);
+  line-height: 1.3;
+}
+
+.banner-span {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* PRTS 风格 UP 干员区 */
+.up-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--divider);
+}
+
+.up-tier {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.star-tag {
+  flex: 0 0 auto;
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 5px;
+  letter-spacing: 0.3px;
+}
+
+.star-6 {
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(234, 88, 12, 0.25);
+}
+
+.star-5 {
+  background: var(--sub-bg-2);
+  color: var(--gold-tx);
+  border: 1px solid rgba(217, 138, 22, 0.28);
+  margin-top: 4px;
+}
+
+.up-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  flex: 1 1 auto;
+}
+
+.op-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--sub-bg);
+  border: 1px solid var(--divider);
+  border-radius: 9px;
+  padding: 3px 10px 3px 3px;
+  transition: border-color 0.15s ease;
+}
+
+.op-pill.tier-6 {
+  border-color: rgba(245, 158, 11, 0.38);
+  background: linear-gradient(135deg, var(--sub-bg) 0%, var(--gold-bg) 100%);
+}
+
+.op-pill.tier-5 {
+  padding: 2px 8px 2px 2px;
+  border-radius: 7px;
+  gap: 5px;
+}
+
+.op-ava {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1.5px solid #f59e0b;
+  background: var(--sub-bg-2);
+  flex: 0 0 auto;
+}
+
+.op-pill.tier-5 .op-ava {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border-color: rgba(217, 138, 22, 0.55);
+}
+
+.op-ava-ph {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  border: 1.5px solid #f59e0b;
+  background: var(--gold-bg);
+  color: var(--gold-tx);
+  font-size: 13px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.op-pill.tier-5 .op-ava-ph {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+
+.op-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--title);
+  white-space: nowrap;
+}
+
+.op-pill.tier-5 .op-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.op-flag {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.flag-limited {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.flag-shop-gold {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.flag-shop-blue {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.banner-empty-note {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  background: var(--sub-bg);
+  border-radius: 8px;
+  padding: 8px 11px;
+}
+
+/* ── 活动海报卡片（适配 PRTS 3.12:1 官方宽幅预告图） ───────────── */
+.act-spotlight {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  display: grid;
+  grid-template-columns: minmax(340px, 1.25fr) minmax(300px, 1fr);
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.act-spotlight:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--card-hover);
+}
+
+.act-spotlight-media {
+  position: relative;
+  background: #131926;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  min-height: 196px;
+}
+
+.act-spotlight-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+
+.act-spotlight:hover .act-spotlight-media img {
+  transform: scale(1.03);
+}
+
+.act-spotlight-body {
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 11px;
+}
+
+.act-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.act-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.act-card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.act-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--card-hover);
+}
+
+.act-card.is-ended {
+  opacity: 0.85;
+}
+
+.act-card.is-ended .act-media img {
+  filter: saturate(0.65);
+}
+
+.act-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 560 / 179;
+  background: linear-gradient(135deg, #1b2436, #283650);
+  overflow: hidden;
+}
+
+.act-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+
+.act-card:hover .act-media img {
+  transform: scale(1.035);
+}
+
+.act-media-empty {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.act-media-badges {
+  position: absolute;
+  top: 9px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.act-body {
+  padding: 14px 16px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+}
+
+.act-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.act-name {
+  font-size: 16.5px;
+  font-weight: 800;
+  color: var(--title);
+  line-height: 1.3;
+}
+
+.act-spotlight .act-name {
+  font-size: 21px;
+}
+
+.act-span {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.act-snippet {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.act-hint {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  margin-top: auto;
+}
+
+/* ── 内容更新节点网格 ───────────────────────────────────────── */
+.phase-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+}
+
+.phase-card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 13px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.phase-date-box {
+  flex: 0 0 auto;
+  width: 62px;
+  padding: 7px 6px;
+  border-radius: 10px;
+  background: var(--sub-bg);
+  border: 1px solid var(--divider);
+  text-align: center;
+}
+
+.phase-date-box.current {
+  background: var(--good-bg);
+  border-color: transparent;
+}
+
+.phase-date-box.upcoming {
+  background: var(--blue-bg);
+  border-color: transparent;
+}
+
+.phase-md {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--title);
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.phase-date-box.current .phase-md { color: var(--good); }
+.phase-date-box.upcoming .phase-md { color: var(--blue); }
+
+.phase-hm {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.phase-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.phase-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.phase-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--title);
+  line-height: 1.35;
+}
+
+.phase-span {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+.left-pill {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+
+.left-pill.current { background: var(--good-bg); color: var(--good); }
+.left-pill.upcoming { background: var(--blue-bg); color: var(--blue); }
+.left-pill.urgent { background: var(--warn-bg); color: var(--warn); }
+.left-pill.ended { background: var(--sub-bg-2); color: var(--weak); }
+
+/* ── 空态与页脚 ─────────────────────────────────────────────── */
+.empty-box {
+  background: var(--card-bg);
+  border: 1px dashed var(--card-border);
+  border-radius: var(--radius);
+  text-align: center;
+  padding: 42px 20px;
   color: var(--text-faint);
   font-size: 14px;
 }
 
-.banner-err {
-  background: var(--warn-bg);
-  border: 1px solid #f5cdb2;
-  color: #a64d14;
-  border-radius: 10px;
-  padding: 10px 14px;
-  font-size: 13px;
-  display: none;
-}
-
-/* ── 页脚条 ─────────────────────────────────────────────────── */
 .footer {
   background: var(--footer-bg);
-  border-radius: 10px;
-  padding: 11px 16px;
+  border-radius: 12px;
+  padding: 12px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -564,157 +1583,445 @@ body {
   color: var(--text-dim);
 }
 
-/* ── 活动详情弹窗 ───────────────────────────────────────────── */
+/* ── 视口动态居中详情弹窗（彻底修复固定位置 BUG） ────────────── */
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(15, 19, 27, 0.56);
+  background: rgba(8, 12, 22, 0.64);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: none;
+  z-index: 999;
+}
+
+.modal-mask.open {
+  display: block;
+}
+
+.modal-stage {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: var(--modal-top, var(--maibot-viewport-top, 0px));
+  height: var(--modal-height, var(--maibot-viewport-height, 100vh));
+  min-height: 280px;
+  display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
-  z-index: 99;
+  pointer-events: none;
 }
 
-.modal-mask.open { display: flex; }
-
 .modal {
+  pointer-events: auto;
   width: 100%;
-  max-width: 520px;
-  background: var(--card-bg);
+  max-width: 660px;
+  max-height: calc(var(--modal-height, var(--maibot-viewport-height, 100vh)) - 40px);
+  background: var(--card-elev);
   border-radius: var(--radius);
   overflow: hidden;
   border: 1px solid var(--card-border);
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  animation: modalIn 0.16s ease-out;
+}
+
+@keyframes modalIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .modal-head {
-  background: var(--hero-bg);
+  background: linear-gradient(135deg, var(--hero-bg) 0%, var(--hero-bg-2) 100%);
   color: var(--hero-text);
   padding: 16px 20px;
-  border-top: 4px solid var(--blue);
+  border-top: 3px solid var(--accent);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex: 0 0 auto;
 }
 
-.modal-title { font-size: 18px; font-weight: 700; }
+.modal-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.modal-title {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--hero-text);
+  line-height: 1.25;
+}
+
+.modal-subtitle {
+  font-size: 12px;
+  color: var(--hero-sub);
+}
 
 .modal-close {
-  border: none;
+  border: 1px solid var(--hero-border);
   background: var(--hero-panel);
   color: var(--hero-sub);
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  font-size: 18px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  font-size: 20px;
+  line-height: 1;
   cursor: pointer;
+  flex: 0 0 auto;
+  transition: all 0.14s ease;
 }
 
-.modal-close:hover { color: #fff; }
+.modal-close:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.14);
+}
 
 .modal-body {
   padding: 18px 20px 22px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.modal-poster-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--divider);
+  background: #131926;
+}
+
+.modal-hd-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #e2e8f0;
+  background: rgba(11, 16, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 2px 8px;
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.modal-hd-badge.done {
+  opacity: 0;
 }
 
 .modal-img {
   width: 100%;
-  max-height: 200px;
-  object-fit: cover;
-  border-radius: 10px;
-  border: 1px solid var(--divider);
+  height: auto;
+  display: block;
+}
+
+.modal-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .modal-desc {
   white-space: pre-wrap;
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--text);
   background: var(--sub-bg);
-  border-radius: 10px;
-  padding: 12px 14px;
-  line-height: 1.65;
+  border: 1px solid var(--divider);
+  border-radius: 11px;
+  padding: 13px 15px;
+  line-height: 1.7;
 }
 
-@media (max-width: 720px) {
-  body { padding: 12px; }
-  .hero { padding: 18px; }
-  .event-row { flex-wrap: wrap; }
-  .thumb, .thumb-empty { width: 100%; height: 120px; }
+.modal-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--sub-bg);
+  border: 1px solid var(--divider);
+  border-radius: 12px;
+  padding: 14px 15px;
+}
+
+.modal-roster-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+
+.modal-op-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.modal-op-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  background: var(--card-bg);
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 5px 12px 5px 5px;
+}
+
+.modal-op-card.tier-6 {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.modal-op-ava {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1.5px solid #f59e0b;
+  background: var(--sub-bg-2);
+}
+
+.modal-op-card.tier-5 .modal-op-ava {
+  width: 34px;
+  height: 34px;
+  border-color: rgba(217, 138, 22, 0.5);
+}
+
+.modal-op-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.modal-op-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--title);
+}
+
+.modal-op-flags {
+  display: flex;
+  gap: 4px;
+}
+
+/* ── Toast 轻量浮标 ─────────────────────────────────────────── */
+.toast {
+  position: fixed;
+  right: 22px;
+  top: calc(var(--maibot-viewport-top, 0px) + 18px);
+  z-index: 1050;
+  background: var(--hero-bg);
+  color: #f8fafc;
+  border: 1px solid var(--hero-border);
+  border-left: 4px solid var(--good);
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  transform: translateY(-8px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast.warn { border-left-color: var(--warn); }
+.toast.error { border-left-color: var(--danger); }
+
+/* ── 响应式断点 ─────────────────────────────────────────────── */
+@media (max-width: 1080px) {
+  .bento-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bento-6 > .span-2,
+  .bento-6 > .span-3 {
+    grid-column: span 1;
+  }
+  .bento-6 > .md-full {
+    grid-column: span 2;
+  }
+  .daily-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 820px) {
+  body { padding: 14px; }
+  .hero { padding: 18px 18px; }
+  .hero-stats { grid-template-columns: repeat(2, minmax(96px, 1fr)); width: 100%; }
+  .bento-6,
+  .bento-6.act-gap,
+  .banner-spotlight,
+  .act-spotlight {
+    grid-template-columns: 1fr;
+  }
+  .bento-6 > .span-2,
+  .bento-6 > .span-3,
+  .bento-6 > .span-6,
+  .bento-6 > .md-full {
+    grid-column: span 1;
+  }
+  .act-spotlight-media {
+    min-height: 0;
+    aspect-ratio: 560 / 179;
+  }
+  .banner-spotlight .banner-poster-box {
+    min-height: 0;
+  }
 }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="hero">
-    <div class="hero-wm">OPERATION CALENDAR</div>
+    <div class="hero-wm">PRTS // OPERATION CALENDAR</div>
     <div class="hero-left">
+      <div class="hero-eyebrow">RHODES ISLAND TERMINAL</div>
       <div class="hero-title-row">
         <h1 class="hero-title">版本日历</h1>
-        <span class="hero-pill">PRTS Wiki</span>
+        <span class="hero-pill">PRTS WIKI</span>
       </div>
-      <div class="hero-sub">
-        <span><i class="live-dot"></i><span id="updatedText">加载中…</span></span>
-        <span id="autoHint">每 60 秒自动刷新</span>
+      <div class="hero-meta">
+        <span class="hero-meta-item"><i class="live-dot" id="liveDot"></i><span id="updatedText">正在连接 PRTS…</span></span>
+        <span class="hero-sep"></span>
+        <span class="hero-meta-item" id="lastSyncText">全量同步：—</span>
+        <span class="hero-sep"></span>
+        <span class="hero-meta-item">每 60 秒自动更新</span>
       </div>
     </div>
-    <div class="hero-right">
-      <div class="stat-box"><div class="stat-num c-good" id="stCur">-</div><div class="stat-lab">进行中活动</div></div>
-      <div class="stat-box"><div class="stat-num c-gold" id="stBan">-</div><div class="stat-lab">当前卡池</div></div>
-      <div class="stat-box"><div class="stat-num c-blue" id="stUp">-</div><div class="stat-lab">即将开启</div></div>
-      <div class="stat-box"><div class="stat-num c-purple" id="stPerm">-</div><div class="stat-lab">常驻更新</div></div>
+    <div class="hero-stats">
+      <div class="stat-box" data-jump="acts" title="查看进行中活动">
+        <div class="stat-num c-good" id="stCur">-</div>
+        <div class="stat-lab">进行中活动</div>
+      </div>
+      <div class="stat-box" data-jump="banners" title="查看当前寻访卡池">
+        <div class="stat-num c-gold" id="stBan">-</div>
+        <div class="stat-lab">当前寻访池</div>
+      </div>
+      <div class="stat-box" data-jump="acts" title="查看即将开启">
+        <div class="stat-num c-blue" id="stUp">-</div>
+        <div class="stat-lab">即将开启</div>
+      </div>
+      <div class="stat-box" data-jump="perm" title="查看常驻玩法与近期更新">
+        <div class="stat-num c-purple" id="stPerm">-</div>
+        <div class="stat-lab" id="stPermLab">常驻玩法</div>
+      </div>
     </div>
   </header>
 
   <div class="toolbar">
     <div class="tabs" id="tabBar">
       <button class="tab active" data-tab="all">全部总览</button>
-      <button class="tab" data-tab="acts">活动</button>
-      <button class="tab" data-tab="banners">卡池</button>
-      <button class="tab" data-tab="phases">内容节点</button>
-      <button class="tab" data-tab="archive">常驻与往期</button>
+      <button class="tab" data-tab="banners">寻访卡池 <span class="tab-cnt" id="cntBanners">0</span></button>
+      <button class="tab" data-tab="acts">版本活动 <span class="tab-cnt" id="cntActs">0</span></button>
+      <button class="tab" data-tab="perm">常驻玩法 <span class="tab-cnt" id="cntPerm">0</span></button>
+      <button class="tab" data-tab="phases">内容节点 <span class="tab-cnt" id="cntPhases">0</span></button>
+      <button class="tab" data-tab="archive">往期归档 <span class="tab-cnt" id="cntArchive">0</span></button>
     </div>
-    <button class="btn-refresh" id="btnRefresh" type="button">
-      <span id="refreshIcon">↻</span><span id="refreshLabel">强制刷新</span>
-    </button>
+    <div class="actions-bar">
+      <button class="btn" id="btnRefresh" type="button" title="从 PRTS 重新抓取最新活动、卡池海报与更新节点">
+        <span class="btn-icon" id="refreshIcon">↻</span>
+        <span id="refreshLabel">强制刷新</span>
+      </button>
+      <button class="btn btn-primary" id="btnSync" type="button" title="后台全量同步 PRTS 干员/敌人/材料索引、企鹅物流、一图流、公招与版本日历">
+        <span class="btn-icon" id="syncIcon">⟳</span>
+        <span id="syncLabel">同步数据</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="progress-drawer" id="progressDrawer">
+    <div class="pd-top">
+      <div class="pd-title">
+        <span id="pdIcon">⟳</span>
+        <span id="pdTitle">正在后台同步数据…</span>
+      </div>
+      <div class="pd-meta">
+        <span id="pdMeta"></span>
+        <button class="pd-close" id="pdClose" type="button" aria-label="收起">×</button>
+      </div>
+    </div>
+    <div class="pd-bar-track">
+      <div class="pd-bar-fill" id="pdBarFill" style="width:0%"></div>
+    </div>
+    <div class="pd-chips" id="pdChips"></div>
   </div>
 
   <div class="banner-err" id="errBox"></div>
-  <main id="content"><div class="card"><div class="empty">正在读取 PRTS 版本日历数据…</div></div></main>
+
+  <main id="content">
+    <div class="empty-box">正在读取 PRTS 版本日历与官方卡池海报…</div>
+  </main>
 
   <footer class="footer">
-    <span>数据来源：PRTS Wiki 活动一览 / 卡池一览（含常驻标准与中坚）</span>
+    <span>数据来源：PRTS Wiki 活动一览 · 卡池一览（标准 / 中坚 / 限时 / 特殊寻访）</span>
     <span id="footerStamp">—</span>
   </footer>
 </div>
 
-<div class="modal-mask" id="modalMask">
-  <div class="modal" role="dialog" aria-modal="true">
-    <div class="modal-head">
-      <div class="modal-title" id="modalTitle">活动详情</div>
-      <button class="modal-close" id="modalClose" type="button" aria-label="关闭">×</button>
+<div class="modal-mask" id="modalMask" aria-hidden="true">
+  <div class="modal-stage" id="modalStage">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <div class="modal-head-left">
+          <div class="modal-title" id="modalTitle">详情</div>
+          <div class="modal-subtitle" id="modalSubtitle"></div>
+        </div>
+        <button class="modal-close" id="modalClose" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
     </div>
-    <div class="modal-body" id="modalBody"></div>
   </div>
 </div>
+
+<div class="toast" id="toast"></div>
 
 <script>
 (function () {
   var state = null;
   var currentTab = "all";
-  var busy = false;
-  var actIndex = [];
+  var loadingCal = false;
+  var refreshRunning = false;
+  var syncRunning = false;
+  var inflight = 0;
+  var pollTimer = null;
+  var toastTimer = null;
+  var modalItems = [];
+  var activeTriggerEl = null;
+  var dismissedSyncFin = 0;
+  var lastSyncFin = 0;
+  var hdCardCache = {};
+  var hdModalCache = {};
+  var hdFailed = {};
+  var hdQueueBusy = false;
+  var hdQueueTimer = null;
+  var activeModalFile = "";
+  var showAllDaily = false;
 
   var KIND_SHORT = {
-    "支线故事": "支线", "故事集": "故事集", "登录活动": "签到",
-    "限时掉落提升": "掉落提升", "物资筹备": "物资", "网页活动": "网页",
-    "愚人节活动": "愚人节", "合作活动": "合作", "整合战略": "肉鸽",
-    "集成战略": "肉鸽", "危机合约": "合约", "保全派驻": "保全",
-    "生息演算": "生息", "卫戍协议": "卫戍", "其他活动": "活动",
-    "视相博物馆": "视相", "矢量突破": "矢量"
+    "支线故事": "支线故事", "故事集": "故事集", "登录活动": "签到活动",
+    "限时掉落提升": "掉落提升", "物资筹备": "物资筹备", "网页活动": "网页活动",
+    "愚人节活动": "愚人节", "合作活动": "联动活动", "整合战略": "集成战略",
+    "集成战略": "集成战略", "危机合约": "危机合约", "保全派驻": "保全派驻",
+    "生息演算": "生息演算", "卫戍协议": "卫戍协议", "其他活动": "特别活动",
+    "视相博物馆": "视相博物馆", "矢量突破": "矢量突破"
   };
 
   function esc(s) {
@@ -735,6 +2042,30 @@ body {
     return KIND_SHORT[k] || k || "活动";
   }
 
+  function seriesClass(series, section) {
+    var s = String(series || section || "");
+    if (s.indexOf("中坚") >= 0) return "series-kernel";
+    if (s.indexOf("标准") >= 0) return "series-std";
+    if (s.indexOf("限定") >= 0 || s.indexOf("庆典") >= 0 || s.indexOf("新春") >= 0 || s.indexOf("夏季") >= 0) return "series-limited";
+    if (s.indexOf("特殊") >= 0 || s.indexOf("联合") >= 0 || s.indexOf("定向") >= 0) return "series-special";
+    return "series-limited";
+  }
+
+  function isKernelBanner(item) {
+    var s = String(item.series || "") + " " + String(item.section || "");
+    return s.indexOf("中坚") >= 0;
+  }
+
+  function showToast(msg, tone) {
+    var el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (tone ? " " + tone : "");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.remove("show");
+    }, 3400);
+  }
+
   function setError(msg) {
     var box = document.getElementById("errBox");
     if (msg) {
@@ -745,260 +2076,1234 @@ body {
     }
   }
 
-  function setBusy(on, label) {
-    busy = on;
-    var btn = document.getElementById("btnRefresh");
-    var icon = document.getElementById("refreshIcon");
-    var txt = document.getElementById("refreshLabel");
-    btn.disabled = on;
-    icon.className = on ? "spin" : "";
-    txt.textContent = label || (on ? "刷新中…" : "强制刷新");
+  function updateActionButtons() {
+    var btnRef = document.getElementById("btnRefresh");
+    var refIcon = document.getElementById("refreshIcon");
+    var refLab = document.getElementById("refreshLabel");
+    var btnSyn = document.getElementById("btnSync");
+    var synIcon = document.getElementById("syncIcon");
+    var synLab = document.getElementById("syncLabel");
+    var dot = document.getElementById("liveDot");
+
+    var refBusy = refreshRunning || loadingCal;
+    btnRef.disabled = refBusy;
+    refIcon.className = "btn-icon" + (refBusy ? " spin" : "");
+    refLab.textContent = refreshRunning ? "后台刷新中…" : (loadingCal ? "加载中…" : "强制刷新");
+
+    btnSyn.disabled = syncRunning;
+    synIcon.className = "btn-icon" + (syncRunning ? " spin" : "");
+    synLab.textContent = syncRunning ? "同步进行中…" : "同步数据";
+
+    dot.className = "live-dot" + (refBusy || syncRunning ? " busy" : "");
   }
 
-  function renderEventRow(item, opts) {
+  function renderProgressDrawer(status) {
+    var drawer = document.getElementById("progressDrawer");
+    var icon = document.getElementById("pdIcon");
+    var title = document.getElementById("pdTitle");
+    var meta = document.getElementById("pdMeta");
+    var fill = document.getElementById("pdBarFill");
+    var chips = document.getElementById("pdChips");
+
+    var syn = (status && status.sync) || {};
+    var ref = (status && status.refresh) || {};
+
+    if (syn.running) {
+      var total = Math.max(1, Number(syn.total) || 10);
+      var step = Math.max(0, Number(syn.step) || 0);
+      var pct = Math.min(98, Math.max(6, Math.round((step / total) * 100)));
+      drawer.className = "progress-drawer open";
+      icon.innerHTML = '<span class="spin">⟳</span>';
+      title.textContent = "全量数据同步中（" + step + "/" + total + "）：" + (syn.label || "准备中…");
+      meta.textContent = (syn.elapsed ? ("已耗时 " + syn.elapsed + "s · ") : "") + "后台执行，切页不影响";
+      fill.className = "pd-bar-fill";
+      fill.style.width = pct + "%";
+      renderSyncChips(chips, syn.results || []);
+      return;
+    }
+
+    if (ref.running) {
+      drawer.className = "progress-drawer open";
+      icon.innerHTML = '<span class="spin">↻</span>';
+      title.textContent = "正在后台从 PRTS 强制刷新活动与卡池海报…";
+      meta.textContent = "完成后自动更新页面（不会超时）";
+      fill.className = "pd-bar-fill indeterminate";
+      fill.style.width = "38%";
+      chips.innerHTML = "";
+      return;
+    }
+
+    if (syn.state === "done" || syn.state === "warn" || syn.state === "error") {
+      var fin = Number(syn.finished_at) || 0;
+      if (fin && fin === dismissedSyncFin) {
+        drawer.classList.remove("open");
+        return;
+      }
+      lastSyncFin = fin;
+      var cls = syn.state === "done" ? "ok" : syn.state;
+      drawer.className = "progress-drawer open " + cls;
+      icon.textContent = syn.state === "error" ? "✗" : (syn.state === "warn" ? "⚠" : "✓");
+      title.textContent = syn.state === "error"
+        ? ("数据同步失败：" + (syn.error || "未知错误"))
+        : (syn.label || "全部数据源已同步至最新");
+      meta.textContent = syn.elapsed ? ("总耗时 " + syn.elapsed + "s") : "";
+      fill.className = "pd-bar-fill";
+      fill.style.width = "100%";
+      renderSyncChips(chips, syn.results || []);
+      return;
+    }
+
+    if (ref.state === "error") {
+      drawer.className = "progress-drawer open error";
+      icon.textContent = "✗";
+      title.textContent = "强制刷新失败：" + (ref.error || "PRTS 暂时不可达");
+      meta.textContent = ref.elapsed ? (ref.elapsed + "s") : "";
+      fill.className = "pd-bar-fill";
+      fill.style.width = "100%";
+      chips.innerHTML = "";
+      return;
+    }
+
+    drawer.classList.remove("open");
+  }
+
+  function renderSyncChips(el, results) {
+    if (!results || !results.length) {
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = results.map(function (r) {
+      var mark = r.status === "ok" ? "✓" : (r.status === "warn" ? "⚠" : "✗");
+      var sec = r.elapsed != null ? (" " + r.elapsed + "s") : "";
+      var extra = r.detail ? (" · " + r.detail) : "";
+      return '<span class="pd-chip ' + esc(r.status || "") + '">' + mark + " " + esc(r.label || "") + esc(sec) + esc(extra) + "</span>";
+    }).join("");
+  }
+
+  /* ── 卡片渲染：官方卡池海报（PRTS 风格） ──────────────────── */
+  function getAvatar(name) {
+    var map = (state && state.avatars) || {};
+    return map[name] || "";
+  }
+
+  function renderOpChip(op, tier, kernel) {
+    var ava = getAvatar(op.name);
+    var pic = ava
+      ? '<img class="op-ava" src="' + esc(ava) + '" alt="' + esc(op.name) + '" />'
+      : '<span class="op-ava-ph">' + esc((op.name || "?").slice(0, 1)) + "</span>";
+    var flags = "";
+    if (op.limited) {
+      flags += '<span class="op-flag flag-limited">限定</span>';
+    }
+    if (op.shop) {
+      flags += '<span class="op-flag ' + (kernel ? "flag-shop-blue" : "flag-shop-gold") + '">进店</span>';
+    }
+    return '<span class="op-pill tier-' + tier + '">' + pic +
+      '<span class="op-name">' + esc(op.name) + "</span>" + flags + "</span>";
+  }
+
+  /* ── 6 列 Bento 全数量无留白适配（1/2/3/4/5/6/7/8+ 任意数量 0 孤立空位） */
+  function bentoSpanClass(index, count) {
+    var mdCls = (count % 2 === 1 && index === 0) ? " md-full" : "";
+    if (count === 2 || count === 4) {
+      return "span-3" + mdCls;
+    }
+    var rem = count % 3;
+    if (rem === 0) {
+      // 3 / 6 / 9...：每行严格 3 列
+      return "span-2" + mdCls;
+    }
+    if (rem === 2) {
+      // 5 / 8 / 11...：前 2 张大图占满首行（2 列），其余每行 3 列，0 留白
+      return (index < 2 ? "span-3" : "span-2") + mdCls;
+    }
+    // 7 / 10 / 13...：前 4 张 2×2，其余每行 3 列，0 留白
+    return (index < 4 ? "span-3" : "span-2") + mdCls;
+  }
+
+  /* ── 当日开放资源本（物资筹备 + 芯片搜索，国服 04:00 换日） ───── */
+  function renderDailyResources(dr) {
+    if (!dr || (!dr.supply && !dr.chip)) return "";
+    var supply = dr.supply || [];
+    var chip = dr.chip || [];
+    var visSupply = showAllDaily ? supply : supply.filter(function (s) { return s.open; });
+    var visChip = showAllDaily ? chip : chip.filter(function (c) { return c.open; });
+
+    function chipHtml(r) {
+      var daysTag = showAllDaily ? (" · " + r.days_text) : "";
+      return '<div class="res-chip' + (r.open ? "" : " closed") + '" title="' + esc(r.name + "（" + r.days_text + "开放）") + '">' +
+        '<span class="res-code code-' + esc(r.code) + '">' + esc(r.code) + "</span>" +
+        '<div class="res-meta">' +
+          '<span class="res-name">' + esc(r.name) + "</span>" +
+          '<span class="res-reward">' + esc(r.reward + daysTag) + "</span>" +
+        "</div>" +
+      "</div>";
+    }
+
+    var dayBadge = (dr.weekday_cn || "今日") + (dr.game_date ? (" · " + dr.game_date) : "");
+    var openCnt = supply.filter(function (s) { return s.open; }).length + chip.filter(function (c) { return c.open; }).length;
+    var subInfo = (dr.after_midnight ? "04:00 换日前沿用昨日 · " : "国服 04:00 换日 · ") + (dr.reset_left || "");
+
+    return '<section class="daily-card">' +
+      '<div class="daily-head">' +
+        '<div class="daily-head-left">' +
+          '<span class="section-bar bar-blue" style="height:18px"></span>' +
+          '<h2 class="daily-title">当日开放资源本</h2>' +
+          '<span class="pill pill-accent">' + esc(dayBadge) + "</span>" +
+          (dr.all_open
+            ? '<span class="pill pill-gold">活动全天开放</span>'
+            : '<span class="pill pill-good">今日开放 ' + openCnt + " / 9</span>") +
+          '<span class="daily-reset">' + esc(subInfo) + "</span>" +
+        "</div>" +
+        '<button class="daily-toggle" id="btnDailyToggle" type="button">' +
+          (showAllDaily ? "仅看今日开放" : "查看全周排期") +
+        "</button>" +
+      "</div>" +
+      '<div class="daily-grid">' +
+        '<div class="daily-group">' +
+          '<div class="daily-group-lab"><span>物资筹备</span><span>' + supply.filter(function (s) { return s.open; }).length + " / " + supply.length + " 开放</span></div>" +
+          '<div class="daily-chips">' + visSupply.map(chipHtml).join("") + "</div>" +
+        "</div>" +
+        '<div class="daily-group">' +
+          '<div class="daily-group-lab"><span>芯片搜索</span><span>' + chip.filter(function (c) { return c.open; }).length + " / " + chip.length + " 开放</span></div>" +
+          '<div class="daily-chips">' + visChip.map(chipHtml).join("") + "</div>" +
+        "</div>" +
+      "</div>" +
+    "</section>";
+  }
+
+  function renderBannerCard(item, opts) {
     opts = opts || {};
-    var idx = actIndex.length;
-    actIndex.push(item);
+    var idx = modalItems.length;
+    modalItems.push({ type: "banner", item: item });
+
+    var status = item.status || "current";
+    var left = item.left || "";
+    var urgent = status === "current" && isUrgent(left);
+    var cdCls = urgent ? "cd-urgent" : ("cd-" + status);
+    var series = item.series || item.section || "限时寻访";
+    var sCls = seriesClass(series, item.section);
+    var kernel = isKernelBanner(item);
+    var title = item.display_name || item.calendar_name || item.name || "—";
+
+    var fn = String(item.image || "").trim();
+    var posterSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.banner_img || "";
+    var posterHtml = posterSrc
+      ? '<img class="banner-poster-img" data-poster-file="' + esc(fn) + '" src="' + esc(posterSrc) + '" alt="' + esc(title) + '" />'
+      : '<div class="banner-poster-fallback" data-poster-box="' + esc(fn) + '" data-poster-cls="banner-poster-img"><div class="fb-series">' + esc(series) + '</div><div class="fb-name">' + esc(item.calendar_name || item.name || "寻访卡池") + "</div></div>";
+
+    var progHtml = "";
+    if (status === "current" && typeof item.progress === "number") {
+      var pct = Math.max(0, Math.min(100, item.progress));
+      progHtml = '<div class="prog-row">' +
+        '<div class="prog-track"><div class="prog-fill ' + (urgent ? "urgent" : "gold") + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+        '<span class="prog-pct">' + Math.round(pct) + "%</span>" +
+        "</div>";
+    }
+
+    var sixOps = item.six_ops || [];
+    var fiveOps = item.five_ops || [];
+    var upHtml = "";
+    if (sixOps.length || fiveOps.length) {
+      var rows = [];
+      if (sixOps.length) {
+        rows.push(
+          '<div class="up-tier"><span class="star-tag star-6">6★</span><div class="up-ops">' +
+          sixOps.map(function (o) { return renderOpChip(o, 6, kernel); }).join("") +
+          "</div></div>"
+        );
+      }
+      if (fiveOps.length) {
+        rows.push(
+          '<div class="up-tier"><span class="star-tag star-5">5★</span><div class="up-ops">' +
+          fiveOps.map(function (o) { return renderOpChip(o, 5, kernel); }).join("") +
+          "</div></div>"
+        );
+      }
+      upHtml = '<div class="up-block">' + rows.join("") + "</div>";
+    } else if (item.note) {
+      upHtml = '<div class="banner-empty-note">' + esc(item.note) + "</div>";
+    } else if (String(item.series || "").indexOf("甄选") >= 0) {
+      upHtml = '<div class="banner-empty-note">自选两位 6★ 与三位 5★ 中坚干员 UP（含通用凭证进店位）</div>';
+    }
+
+    var baseCls = opts.spotlight ? "banner-spotlight" : "banner-card";
+    var spanCls = opts.spanCls ? (" " + opts.spanCls) : "";
+    return '<article class="' + baseCls + (status === "ended" ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '">' +
+      '<div class="banner-poster-box">' +
+        posterHtml +
+        '<div class="banner-poster-overlay"></div>' +
+        '<div class="banner-badges-top">' +
+          '<span class="glass-pill ' + sCls + '">' + esc(series) + "</span>" +
+          (left ? '<span class="glass-pill ' + cdCls + '">' + esc(left) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="banner-body">' +
+        '<div>' +
+          '<div class="banner-title-row"><div class="banner-name">' + esc(title) + "</div></div>" +
+          (item.span ? '<div class="banner-span">' + esc(item.span) + "</div>" : "") +
+        "</div>" +
+        progHtml +
+        upHtml +
+      "</div>" +
+    "</article>";
+  }
+
+  function bannerPriority(item) {
+    var series = String((item && item.series) || "");
+    var section = String((item && item.section) || "");
+    var name = String((item && (item.calendar_name || item.name)) || "");
+    var joined = series + " " + section + " " + name;
+    if (series.indexOf("中坚") >= 0 || section.indexOf("中坚") >= 0) return [3, 0];
+    if (series.indexOf("标准") >= 0 || (section.indexOf("常驻") >= 0 && section.indexOf("标准") >= 0)) return [2, 0];
+    var others = ["联合行动", "定向甄选", "卫戍寻访", "前路回响", "跨年欢庆", "新人特惠", "特殊寻访", "回溯", "自选"];
+    if (item && item.special) return [1, 0];
+    for (var i = 0; i < others.length; i++) {
+      if (joined.indexOf(others[i]) >= 0) return [1, 0];
+    }
+    var flagships = ["限定", "庆典", "春节", "新春", "夏季", "联动", "精英"];
+    for (var j = 0; j < flagships.length; j++) {
+      if (joined.indexOf(flagships[j]) >= 0) return [0, 0];
+    }
+    return [0, 1];
+  }
+
+  function sortBannersByPriority(list) {
+    return (list || []).slice().sort(function (a, b) {
+      var pa = bannerPriority(a);
+      var pb = bannerPriority(b);
+      if (pa[0] !== pb[0]) return pa[0] - pb[0];
+      if (pa[1] !== pb[1]) return pa[1] - pb[1];
+      var sa = String((a && a.start) || "");
+      var sb = String((b && b.start) || "");
+      if (sa !== sb) return sb.localeCompare(sa);
+      return String((a && a.name) || "").localeCompare(String((b && b.name) || ""));
+    });
+  }
+
+  function renderAdaptiveBannerGrid(list, keepOrder) {
+    if (!list || !list.length) return "";
+    var ordered = keepOrder ? list : sortBannersByPriority(list);
+    if (ordered.length === 1) {
+      return renderBannerCard(ordered[0], { spotlight: true });
+    }
+    return '<div class="bento-6">' + ordered.map(function (item, idx) {
+      return renderBannerCard(item, { spanCls: bentoSpanClass(idx, ordered.length) });
+    }).join("") + "</div>";
+  }
+
+  /* ── 卡片渲染：官方活动 / 常驻玩法海报（3.12:1 宽幅无裁剪） ────── */
+  function permBadgeText(item, permMode) {
+    if (permMode === "recent") {
+      var days = item.days_ago;
+      return days === 0 ? "今天更新" : (typeof days === "number" ? (days + " 天前更新") : "近期更新");
+    }
+    return "常驻开放";
+  }
+
+  function renderPermUpdateBlock(item) {
+    if (!item.update_title && !item.update_detail) return "";
+    var ttlTxt = item.update_days_left ? (item.update_days_left + " 天后移回常驻") : "";
+    return '<div class="perm-update-box">' +
+      '<div class="perm-update-head">' +
+        '<span class="perm-update-title">' + esc(item.update_title || "内容更新") + "</span>" +
+        (ttlTxt ? '<span class="perm-update-ttl">' + esc(ttlTxt) + "</span>" : "") +
+      "</div>" +
+      (item.update_detail ? '<div class="perm-update-detail">' + esc(item.update_detail) + "</div>" : "") +
+    "</div>";
+  }
+
+  function renderActivitySpotlight(item, opts) {
+    opts = opts || {};
+    var idx = modalItems.length;
+    modalItems.push({ type: "activity", item: item, perm: !!opts.perm });
 
     var status = item.status || "current";
     var left = item.left || "";
     if (opts.perm) {
-      var days = item.days_ago;
-      left = days === 0 ? "今天更新" : (typeof days === "number" ? (days + " 天前更新") : left);
+      left = permBadgeText(item, opts.permMode || "regular");
     }
-    var urgent = !opts.perm && isUrgent(left);
-    var badgeCls = urgent ? "urgent" : (opts.perm ? "current" : status);
-    var thumbHtml = item.thumb
-      ? '<img class="thumb" src="' + esc(item.thumb) + '" alt="" />'
-      : '<div class="thumb-empty">' + esc(kindShort(item.kind)) + '</div>';
+    var urgent = !opts.perm && status === "current" && isUrgent(left);
+    var cdCls = opts.perm
+      ? (opts.permMode === "recent" ? "cd-current" : "cd-upcoming")
+      : (urgent ? "cd-urgent" : ("cd-" + status));
+    var pct = (!opts.perm && typeof item.progress === "number") ? Math.max(0, Math.min(100, item.progress)) : null;
 
-    var subHtml = "";
+    var fn = String(item.image || "").trim();
+    var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+    var media = mediaSrc
+      ? '<img data-poster-file="' + esc(fn) + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
+      : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
+
+    var spanLine = "";
+    var extraHtml = "";
     if (opts.perm) {
-      var stamp = item.updated ? ("更新于 " + item.updated.slice(5)) : (item.span || "");
-      subHtml = '<div class="event-span">' + esc(stamp) +
-        (item.new_season ? ' <span class="pill pill-good" style="margin-left:6px">新开放</span>' : "") +
-        '</div>';
+      var updDate = item.updated ? item.updated.slice(0, 10) : "";
+      spanLine = (opts.permMode === "recent" ? ("更新于 " + updDate) : ("周期：" + (item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""))) +
+        (item.new_season ? ' <span class="pill pill-good" style="margin-left:6px">新主题</span>' : "");
+      if (opts.permMode === "recent") {
+        extraHtml = renderPermUpdateBlock(item);
+      } else if (item.update_detail) {
+        extraHtml = '<div class="act-snippet">' + esc(item.update_detail) + "</div>";
+      }
     } else {
-      subHtml = '<div class="event-span">' + esc(item.span || "") + '</div>';
+      spanLine = "活动周期：" + esc(item.span || "—");
+      var snippet = String(item.desc || "").replace(/\s+/g, " ").trim();
+      if (snippet) extraHtml = '<div class="act-snippet">' + esc(snippet) + "</div>";
+    }
+
+    return '<article class="act-spotlight" data-modal-idx="' + idx + '">' +
+      '<div class="act-spotlight-media">' +
+        media +
+        '<div class="act-media-badges">' +
+          '<span class="glass-pill' + (opts.perm ? " series-special" : "") + '">' + esc(kindShort(item.kind)) + "</span>" +
+          (left ? '<span class="glass-pill ' + cdCls + '">' + esc(left) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="act-spotlight-body">' +
+        '<div class="act-title-row">' +
+          '<div class="act-name">' + esc(item.full_name || item.name || "—") + "</div>" +
+        "</div>" +
+        '<div class="act-span">' + spanLine + "</div>" +
+        (pct !== null && status === "current"
+          ? '<div class="prog-row"><div class="prog-track"><div class="prog-fill' + (urgent ? " urgent" : "") + '" style="width:' + pct.toFixed(1) + '%"></div></div><span class="prog-pct">' + Math.round(pct) + "%</span></div>"
+          : "") +
+        extraHtml +
+        '<div class="act-hint">' + (opts.perm ? "点击查看常驻玩法与更新详情 →" : "点击查看活动详情与奖励说明 →") + "</div>" +
+      "</div>" +
+    "</article>";
+  }
+
+  function renderActivityCard(item, opts) {
+    opts = opts || {};
+    var idx = modalItems.length;
+    modalItems.push({ type: "activity", item: item, perm: !!opts.perm });
+
+    var status = item.status || "current";
+    var left = item.left || "";
+    if (opts.perm) {
+      left = permBadgeText(item, opts.permMode || "regular");
+    }
+    var urgent = !opts.perm && status === "current" && isUrgent(left);
+    var cdCls = opts.perm
+      ? (opts.permMode === "recent" ? "cd-current" : "cd-upcoming")
+      : (urgent ? "cd-urgent" : ("cd-" + status));
+
+    var fn = String(item.image || "").trim();
+    var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+    var media = mediaSrc
+      ? '<img data-poster-file="' + esc(fn) + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
+      : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
+
+    var metaHtml = "";
+    if (opts.perm) {
+      var updDate = item.updated ? item.updated.slice(0, 10) : "";
+      var line = opts.permMode === "recent"
+        ? ("更新于 " + (item.updated ? item.updated.slice(5) : "近期"))
+        : ((item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""));
+      metaHtml = '<div class="act-span">' + esc(line) +
+        (item.new_season ? ' <span class="pill pill-good" style="margin-left:6px">新主题</span>' : "") + "</div>";
+      if (opts.permMode === "recent") {
+        metaHtml += renderPermUpdateBlock(item);
+      }
+    } else {
+      metaHtml = '<div class="act-span">' + esc(item.span || "") + "</div>";
       if (status === "current" && typeof item.progress === "number") {
         var pct = Math.max(0, Math.min(100, item.progress));
-        subHtml += '<div class="prog-row">' +
+        metaHtml += '<div class="prog-row">' +
           '<div class="prog-track"><div class="prog-fill' + (urgent ? " urgent" : "") + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
-          '<span class="prog-pct">' + Math.round(pct) + '%</span>' +
-          '</div>';
+          '<span class="prog-pct">' + Math.round(pct) + "%</span>" +
+          "</div>";
       }
     }
 
-    return '<div class="event-row" data-act-idx="' + idx + '">' +
-      thumbHtml +
-      '<div class="event-main">' +
-        '<div class="event-top">' +
-          '<span class="pill ' + (opts.perm ? "pill-purple" : "pill-blue") + '">' + esc(kindShort(item.kind)) + '</span>' +
-          '<span class="event-name' + (status === "ended" ? " ended" : "") + '">' + esc(item.name || "—") + '</span>' +
-        '</div>' +
-        subHtml +
-      '</div>' +
-      (left ? '<div class="left-badge ' + badgeCls + '">' + esc(left) + '</div>' : "") +
-    '</div>';
+    var spanCls = opts.spanCls ? (" " + opts.spanCls) : "";
+    return '<article class="act-card' + (status === "ended" && !opts.perm ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '">' +
+      '<div class="act-media">' +
+        media +
+        '<div class="act-media-badges">' +
+          '<span class="glass-pill' + (opts.perm ? " series-special" : "") + '">' + esc(kindShort(item.kind)) + "</span>" +
+          (left ? '<span class="glass-pill ' + cdCls + '">' + esc(left) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="act-body">' +
+        '<div class="act-name">' + esc(item.full_name && opts.perm ? item.full_name : (item.name || "—")) + "</div>" +
+        metaHtml +
+      "</div>" +
+    "</article>";
   }
 
-  function renderBannerRow(item) {
-    var status = item.status || "current";
-    var left = item.left || "";
-    var urgent = isUrgent(left);
-    var badgeCls = urgent ? "urgent" : status;
-    var series = item.series || item.section || "";
-    var title = item.calendar_name || item.name || "—";
-
-    var avatars = item.six_avatars || [];
-    var sixHtml = "";
-    if (avatars.length) {
-      sixHtml = '<div class="avatar-list">' + avatars.map(function (a) {
-        var pic = a.avatar
-          ? '<img class="op-ava" src="' + esc(a.avatar) + '" alt="" />'
-          : '<span class="op-ava-ph">' + esc((a.name || "?").slice(0, 1)) + '</span>';
-        return '<span class="op-chip">' + pic + '<span class="op-name">' + esc(a.name) + '</span></span>';
-      }).join("") + '</div>';
-    } else if (item.six && item.six !== "—") {
-      sixHtml = '<div class="banner-note">UP 六星：' + esc(item.six) + '</div>';
-    } else if (item.note) {
-      sixHtml = '<div class="banner-note">' + esc(item.note) + '</div>';
+  function renderAdaptiveActGrid(list, opts) {
+    opts = opts || {};
+    if (!list || !list.length) return "";
+    if (list.length === 1) {
+      return renderActivitySpotlight(list[0], opts);
     }
-
-    return '<div class="banner-row">' +
-      '<div class="banner-head">' +
-        '<div class="banner-left">' +
-          (series ? '<span class="pill pill-gold">' + esc(series) + '</span>' : "") +
-          '<span class="event-name">' + esc(title) + '</span>' +
-          (item.span ? '<span class="event-span">' + esc(item.span) + '</span>' : "") +
-        '</div>' +
-        (left ? '<div class="left-badge ' + badgeCls + '">' + esc(left) + '</div>' : "") +
-      '</div>' +
-      sixHtml +
-    '</div>';
+    return '<div class="bento-6 act-gap">' + list.map(function (item, idx) {
+      return renderActivityCard(item, {
+        perm: !!opts.perm,
+        permMode: opts.permMode || "regular",
+        spanCls: bentoSpanClass(idx, list.length)
+      });
+    }).join("") + "</div>";
   }
 
-  function renderPhaseRow(item) {
+  /* ── 内容节点渲染 ──────────────────────────────────────────── */
+  function renderPhaseCard(item) {
     var st = item.status === "current" ? "current" : "upcoming";
-    return '<div class="phase-row">' +
-      '<div class="phase-left">' +
-        '<span class="pill pill-blue">' + esc(item.activity || "活动") + '</span>' +
-        '<div class="phase-info">' +
-          '<div class="phase-title">' + esc(item.title || "") + '</div>' +
-          '<div class="phase-span">' + esc(item.span || item.start || "") + '</div>' +
-        '</div>' +
-      '</div>' +
-      '<div class="left-badge ' + st + '">' + esc(item.left || "") + '</div>' +
-    '</div>';
+    var raw = String(item.start || "");
+    var md = raw.length >= 10 ? raw.slice(5, 10) : (raw || "--");
+    var hm = raw.length >= 16 ? raw.slice(11, 16) : "";
+    return '<div class="phase-card">' +
+      '<div class="phase-date-box ' + st + '">' +
+        '<div class="phase-md">' + esc(md) + "</div>" +
+        (hm ? '<div class="phase-hm">' + esc(hm) + "</div>" : "") +
+      "</div>" +
+      '<div class="phase-info">' +
+        '<div class="phase-top">' +
+          '<span class="pill pill-accent">' + esc(item.activity || "活动") + "</span>" +
+          '<span class="left-pill ' + st + '">' + esc(item.left || "") + "</span>" +
+        "</div>" +
+        '<div class="phase-title">' + esc(item.title || "") + "</div>" +
+        (item.span ? '<div class="phase-span">' + esc(item.span) + "</div>" : "") +
+      "</div>" +
+    "</div>";
   }
 
-  function sectionCard(title, sub, barCls, bodyHtml) {
-    return '<section class="card">' +
-      '<div class="card-head">' +
-        '<div class="card-title-wrap">' +
-          '<span class="accent-bar ' + barCls + '"></span>' +
-          '<h2 class="card-title">' + esc(title) + '</h2>' +
-          (sub ? '<span class="card-sub">' + esc(sub) + '</span>' : "") +
-        '</div>' +
-      '</div>' +
+  function sectionWrap(title, sub, barCls, bodyHtml) {
+    return '<section class="section">' +
+      '<div class="section-head">' +
+        '<div class="section-title-group">' +
+          '<span class="section-bar ' + barCls + '"></span>' +
+          '<h2 class="section-title">' + esc(title) + "</h2>" +
+          (sub ? '<span class="section-sub">' + esc(sub) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
       bodyHtml +
-    '</section>';
+    "</section>";
   }
 
   function render() {
     if (!state) return;
-    actIndex = [];
+    modalItems = [];
+
     var acts = state.activities || {};
     var bans = state.banners || {};
     var curActs = acts.current || [];
     var upActs = acts.upcoming || [];
     var endActs = acts.ended || [];
-    var permActs = state.permanent || [];
+    var permAll = state.permanent || [];
+    var permRecent = Array.isArray(state.permanent_recent)
+      ? state.permanent_recent
+      : permAll.filter(function (r) { return !!r.is_recent_update; });
+    var permRegular = Array.isArray(state.permanent_regular)
+      ? state.permanent_regular
+      : permAll.filter(function (r) { return !r.is_recent_update; });
     var phases = state.phases || [];
     var curBans = bans.current || [];
     var upBans = bans.upcoming || [];
+    var endBans = bans.ended || [];
 
     var stats = state.stats || {};
     document.getElementById("stCur").textContent = stats.current != null ? stats.current : curActs.length;
     document.getElementById("stBan").textContent = stats.banners != null ? stats.banners : curBans.length;
     document.getElementById("stUp").textContent = stats.upcoming != null ? stats.upcoming : upActs.length;
-    document.getElementById("stPerm").textContent = stats.permanent != null ? stats.permanent : permActs.length;
+    document.getElementById("stPerm").textContent = permAll.length;
+    document.getElementById("stPermLab").textContent = permRecent.length
+      ? ("常驻（" + permRecent.length + " 近期更新）")
+      : "常驻玩法";
 
-    var upd = state.updated || "未知";
-    document.getElementById("updatedText").textContent = "更新于 " + upd;
-    document.getElementById("footerStamp").textContent = "快照时间 " + upd;
+    document.getElementById("cntBanners").textContent = curBans.length + upBans.length;
+    document.getElementById("cntActs").textContent = curActs.length + upActs.length;
+    document.getElementById("cntPerm").textContent = permAll.length;
+    document.getElementById("cntPhases").textContent = phases.length;
+    document.getElementById("cntArchive").textContent = endActs.length + endBans.length;
+
+    var upd = state.updated || (state.loading ? "后台首次拉取中…" : "未知");
+    document.getElementById("updatedText").textContent = state.updated ? ("日历快照 " + upd) : upd;
+    document.getElementById("footerStamp").textContent = state.updated ? ("快照时间 " + upd) : "等待数据…";
+    if (state.last_sync_ago) {
+      document.getElementById("lastSyncText").textContent = "全量同步：" + state.last_sync_ago;
+    }
+
+    if (state.loading && !curActs.length && !curBans.length) {
+      document.getElementById("content").innerHTML =
+        '<div class="empty-box">正在从 PRTS 拉取最新活动与官方卡池海报，稍候自动呈现…</div>';
+      return;
+    }
 
     var html = [];
-    var show = function (group) { return currentTab === "all" || currentTab === group; };
+    var show = function (g) { return currentTab === "all" || currentTab === g; };
 
+    /* 0. 当日开放资源本（总览与版本活动页展示） */
+    if ((currentTab === "all" || currentTab === "acts") && state.daily_resources) {
+      html.push(renderDailyResources(state.daily_resources));
+    }
+
+    /* 1. 进行中活动（自适应无留白 Bento） */
     if (show("acts") && curActs.length) {
-      html.push(sectionCard("进行中活动", curActs.length + " 个 · 点击查看详情", "bar-good",
-        '<div class="event-list">' + curActs.map(function (r) { return renderEventRow(r); }).join("") + '</div>'));
+      html.push(sectionWrap(
+        "进行中活动",
+        curActs.length + " 项 · 点击卡片查看完整详情",
+        "bar-good",
+        renderAdaptiveActGrid(curActs)
+      ));
     }
-    if (show("phases") && phases.length) {
-      html.push(sectionCard("活动内容更新", "近期与未来一个月节点", "bar-blue",
-        '<div class="event-list">' + phases.map(renderPhaseRow).join("") + '</div>'));
-    }
-    if (show("acts") && upActs.length) {
-      html.push(sectionCard("即将开启", upActs.length + " 个 · 点击查看详情", "bar-blue",
-        '<div class="event-list">' + upActs.map(function (r) { return renderEventRow(r); }).join("") + '</div>'));
-    }
+
+    /* 2. 当前寻访卡池（1/2/3/4/5/6+ 全数量自适应无留白 Bento 海报墙） */
     if (show("banners") && curBans.length) {
-      html.push(sectionCard("当前卡池", curBans.length + " 个", "bar-gold",
-        '<div>' + curBans.map(renderBannerRow).join("") + '</div>'));
+      html.push(sectionWrap(
+        "当前寻访卡池",
+        curBans.length + " 个 · 官方卡池海报与 UP / 进店一览，点击查看大图",
+        "bar-gold",
+        renderAdaptiveBannerGrid(curBans)
+      ));
     }
+
+    /* 3. 即将开启的卡池 */
     if (show("banners") && upBans.length) {
-      html.push(sectionCard("即将开启的卡池", upBans.length + " 个", "bar-gold",
-        '<div>' + upBans.map(renderBannerRow).join("") + '</div>'));
+      html.push(sectionWrap(
+        "即将开启的卡池",
+        upBans.length + " 个",
+        "bar-blue",
+        renderAdaptiveBannerGrid(upBans)
+      ));
     }
-    if (show("archive") && permActs.length) {
-      html.push(sectionCard("常驻玩法更新", permActs.length + " 个", "bar-purple",
-        '<div class="event-list">' + permActs.map(function (r) { return renderEventRow(r, { perm: true }); }).join("") + '</div>'));
+
+    /* 4. 即将开启的活动 */
+    if (show("acts") && upActs.length) {
+      html.push(sectionWrap(
+        "即将开启的活动",
+        upActs.length + " 项",
+        "bar-blue",
+        renderAdaptiveActGrid(upActs)
+      ));
     }
+
+    var ret = state.retention || {};
+    var phaseOpenDays = typeof ret.phase_opened_days === "number" ? ret.phase_opened_days : 3;
+    var phaseUpDays = typeof ret.phase_upcoming_days === "number" ? ret.phase_upcoming_days : 30;
+    var permRecentDays = typeof ret.permanent_recent_days === "number" ? ret.permanent_recent_days : 7;
+    var recentEndedDays = typeof ret.recent_ended_days === "number" ? ret.recent_ended_days : 14;
+
+    /* 5. 内容更新节点 */
+    if (show("phases") && phases.length) {
+      var phaseSub = phaseOpenDays > 0
+        ? ("最近 " + phaseOpenDays + " 天已开放 · 未来 " + phaseUpDays + " 天预告")
+        : ("未来 " + phaseUpDays + " 天即将开放");
+      html.push(sectionWrap(
+        "活动内容更新节点",
+        phaseSub,
+        "bar-blue",
+        '<div class="phase-grid">' + phases.map(renderPhaseCard).join("") + "</div>"
+      ));
+    }
+
+    /* 6A. 常驻近期更新（仅保留天数内有官方内容更新时显示，满期自动移回常驻并隐藏本板块） */
+    if (show("perm") && permRecent.length) {
+      html.push(sectionWrap(
+        "常驻近期更新",
+        permRecent.length + " 项 · " + permRecentDays + " 天内有新内容更新，满 " + permRecentDays + " 天自动移回常驻板块",
+        "bar-good",
+        renderAdaptiveActGrid(permRecent, { perm: true, permMode: "recent" })
+      ));
+    }
+
+    /* 6B. 常驻活动（集成战略、生息演算、卫戍协议等长期开放玩法） */
+    if (show("perm") && permRegular.length) {
+      html.push(sectionWrap(
+        "常驻活动",
+        permRegular.length + " 项 · 长期开放常驻玩法",
+        "bar-purple",
+        renderAdaptiveActGrid(permRegular, { perm: true, permMode: "regular" })
+      ));
+    }
+
+    /* 7. 近期结束的活动 */
     if (show("archive") && endActs.length) {
-      html.push(sectionCard("刚结束", "最近 14 天内", "bar-weak",
-        '<div class="event-list">' + endActs.map(function (r) { return renderEventRow(r); }).join("") + '</div>'));
+      html.push(sectionWrap(
+        "近期结束的活动",
+        "最近 " + recentEndedDays + " 天内 · " + endActs.length + " 项",
+        "bar-weak",
+        renderAdaptiveActGrid(endActs)
+      ));
+    }
+
+    /* 8. 近期结束的寻访卡池（在「寻访卡池」与「往期归档」标签下展示官方海报归档） */
+    if ((currentTab === "banners" || currentTab === "archive") && endBans.length) {
+      html.push(sectionWrap(
+        "近期结束的卡池",
+        "最近 " + recentEndedDays + " 天内 · " + endBans.length + " 个",
+        "bar-weak",
+        renderAdaptiveBannerGrid(endBans, true)
+      ));
     }
 
     if (!html.length) {
-      html.push('<section class="card"><div class="empty">当前分类下暂无内容</div></section>');
+      html.push('<div class="empty-box">当前分类下暂无内容</div>');
     }
+
     var container = document.getElementById("content");
     container.innerHTML = html.join("");
 
-    container.querySelectorAll("[data-act-idx]").forEach(function (el) {
+    var dailyToggle = document.getElementById("btnDailyToggle");
+    if (dailyToggle) {
+      dailyToggle.addEventListener("click", function () {
+        showAllDaily = !showAllDaily;
+        render();
+      });
+    }
+
+    container.querySelectorAll("[data-modal-idx]").forEach(function (el) {
       el.addEventListener("click", function () {
-        var idx = parseInt(el.getAttribute("data-act-idx"), 10);
-        if (!isNaN(idx) && actIndex[idx]) openModal(actIndex[idx]);
+        var idx = parseInt(el.getAttribute("data-modal-idx"), 10);
+        if (!isNaN(idx) && modalItems[idx]) {
+          openModal(modalItems[idx], el);
+        }
       });
     });
   }
 
-  function openModal(item) {
-    document.getElementById("modalTitle").textContent = item.full_name || item.name || "活动详情";
+  /* ── 动态视口居中定位（兼容 MaiBot 自动高度 iframe 与独立窗口） ─ */
+  function syncModalViewport(triggerEl) {
+    var stage = document.getElementById("modalStage");
+    var rootStyle = document.documentElement.style;
+    var rawTop = parseFloat(rootStyle.getPropertyValue("--maibot-viewport-top"));
+    var rawH = parseFloat(rootStyle.getPropertyValue("--maibot-viewport-height"));
+    var docH = Math.max(
+      Math.ceil(document.body.getBoundingClientRect().height || 0),
+      document.documentElement.clientHeight || 0
+    );
+
+    if (!isNaN(rawH) && rawH > 80) {
+      // MaiBot 宿主实时传入的可见视口区间：精确居中于当前屏幕可视区域
+      var clampedH = Math.min(rawH, Math.max(240, docH));
+      var clampedTop = Math.max(0, isNaN(rawTop) ? 0 : rawTop);
+      if (clampedTop + clampedH > docH) {
+        clampedTop = Math.max(0, docH - clampedH);
+      }
+      stage.style.setProperty("--modal-top", clampedTop + "px");
+      stage.style.setProperty("--modal-height", clampedH + "px");
+      return;
+    }
+
+    // 兜底：若宿主尚未发送首帧 viewport 事件且处于高 iframe 中，按点击卡片中心对齐
+    if (window.parent && window.parent !== window && triggerEl && triggerEl.getBoundingClientRect) {
+      var rect = triggerEl.getBoundingClientRect();
+      var estH = Math.min(720, Math.max(360, docH));
+      var centerY = rect.top + rect.height / 2;
+      var top = Math.max(0, Math.min(docH - estH, centerY - estH / 2));
+      stage.style.setProperty("--modal-top", top + "px");
+      stage.style.setProperty("--modal-height", estH + "px");
+      return;
+    }
+
+    // 独立浏览器窗口：position:fixed 默认就是当前视口
+    stage.style.removeProperty("--modal-top");
+    stage.style.removeProperty("--modal-height");
+  }
+
+  function renderModalRoster(title, ops, tier, kernel) {
+    if (!ops || !ops.length) return "";
+    var cards = ops.map(function (op) {
+      var ava = getAvatar(op.name);
+      var pic = ava
+        ? '<img class="modal-op-ava" src="' + esc(ava) + '" alt="' + esc(op.name) + '" />'
+        : '<span class="op-ava-ph" style="width:44px;height:44px">' + esc((op.name || "?").slice(0, 1)) + "</span>";
+      var flags = "";
+      if (op.limited) flags += '<span class="op-flag flag-limited">限定干员</span>';
+      if (op.shop) flags += '<span class="op-flag ' + (kernel ? "flag-shop-blue" : "flag-shop-gold") + '">' + (kernel ? "凭证进店" : "黄票进店") + "</span>";
+      return '<div class="modal-op-card tier-' + tier + '">' +
+        pic +
+        '<div class="modal-op-meta">' +
+          '<div class="modal-op-name">' + esc(op.name) + "</div>" +
+          (flags ? '<div class="modal-op-flags">' + flags + "</div>" : "") +
+        "</div>" +
+      "</div>";
+    }).join("");
+
+    return '<div><div class="modal-roster-title">' +
+      '<span class="star-tag star-' + tier + '" style="margin-top:0">' + tier + '★</span> ' + esc(title) +
+      '</div><div class="modal-op-grid">' + cards + "</div></div>";
+  }
+
+  function openModal(entry, triggerEl) {
+    activeTriggerEl = triggerEl || null;
+    var item = entry.item;
     var parts = [];
-    if (item.thumb) {
-      parts.push('<img class="modal-img" src="' + esc(item.thumb) + '" alt="" />');
+    var fn = String(item.image || "").trim();
+    activeModalFile = fn;
+
+    if (entry.type === "banner") {
+      var series = item.series || item.section || "限时寻访";
+      var kernel = isKernelBanner(item);
+      document.getElementById("modalTitle").textContent = item.display_name || item.calendar_name || item.name || "卡池详情";
+      document.getElementById("modalSubtitle").textContent = series + (item.span ? (" · " + item.span) : "");
+
+      var bSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.banner_img || "";
+      if (bSrc) {
+        var bNeedHd = !!(fn && !hdModalCache[fn] && window.maibot);
+        parts.push(
+          '<div class="modal-poster-wrap">' +
+            '<img class="modal-img" id="modalPosterImg" src="' + esc(bSrc) + '" alt="" />' +
+            (bNeedHd ? '<span class="modal-hd-badge" id="modalHdBadge">加载原画…</span>' : "") +
+          "</div>"
+        );
+      }
+
+      var status = item.status || "current";
+      var urgent = status === "current" && isUrgent(item.left);
+      parts.push(
+        '<div class="modal-meta-row">' +
+          '<span class="pill ' + (kernel ? "pill-cyan" : "pill-gold") + '">' + esc(series) + "</span>" +
+          (item.left ? '<span class="left-pill ' + (urgent ? "urgent" : status) + '">' + esc(item.left) + "</span>" : "") +
+        "</div>"
+      );
+
+      if (status === "current" && typeof item.progress === "number") {
+        var pct = Math.max(0, Math.min(100, item.progress));
+        parts.push(
+          '<div class="prog-row">' +
+            '<div class="prog-track"><div class="prog-fill ' + (urgent ? "urgent" : "gold") + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+            '<span class="prog-pct">' + Math.round(pct) + "%</span>" +
+          "</div>"
+        );
+      }
+
+      var sixHtml = renderModalRoster("六星概率 UP 干员", item.six_ops || [], 6, kernel);
+      var fiveHtml = renderModalRoster("五星概率 UP 干员", item.five_ops || [], 5, kernel);
+      if (sixHtml || fiveHtml) {
+        parts.push('<div class="modal-roster">' + sixHtml + fiveHtml + "</div>");
+      }
+
+      if (item.note) {
+        parts.push('<div class="modal-desc">' + esc(item.note) + "</div>");
+      }
+    } else {
+      document.getElementById("modalTitle").textContent = item.full_name || item.name || "活动详情";
+      document.getElementById("modalSubtitle").textContent =
+        kindShort(item.kind) + (item.span ? (" · " + item.span) : "");
+
+      var aSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+      if (aSrc) {
+        var aNeedHd = !!(fn && !hdModalCache[fn] && window.maibot);
+        parts.push(
+          '<div class="modal-poster-wrap">' +
+            '<img class="modal-img" id="modalPosterImg" src="' + esc(aSrc) + '" alt="" />' +
+            (aNeedHd ? '<span class="modal-hd-badge" id="modalHdBadge">加载原画…</span>' : "") +
+          "</div>"
+        );
+      }
+
+      var actStatus = item.status || "current";
+      var actUrgent = !entry.perm && actStatus === "current" && isUrgent(item.left);
+      parts.push(
+        '<div class="modal-meta-row">' +
+          '<span class="pill ' + (entry.perm ? "pill-purple" : "pill-accent") + '">' + esc(kindShort(item.kind)) + "</span>" +
+          (item.left ? '<span class="left-pill ' + (entry.perm ? "current" : (actUrgent ? "urgent" : actStatus)) + '">' + esc(item.left) + "</span>" : "") +
+        "</div>"
+      );
+
+      if (!entry.perm && actStatus === "current" && typeof item.progress === "number") {
+        var apct = Math.max(0, Math.min(100, item.progress));
+        parts.push(
+          '<div class="prog-row">' +
+            '<div class="prog-track"><div class="prog-fill' + (actUrgent ? " urgent" : "") + '" style="width:' + apct.toFixed(1) + '%"></div></div>' +
+            '<span class="prog-pct">' + Math.round(apct) + "%</span>" +
+          "</div>"
+        );
+      }
+      parts.push('<div class="modal-desc">' + esc(item.desc || (item.span || "暂无更多活动简介")) + "</div>");
     }
-    if (item.status === "current" && typeof item.progress === "number") {
-      var pct = Math.max(0, Math.min(100, item.progress));
-      parts.push('<div class="prog-row"><div class="prog-track"><div class="prog-fill" style="width:' + pct.toFixed(1) + '%"></div></div><span class="prog-pct">' + Math.round(pct) + '%</span></div>');
-    }
-    parts.push('<div class="modal-desc">' + esc(item.desc || (item.span || "暂无更多简介")) + '</div>');
+
     document.getElementById("modalBody").innerHTML = parts.join("");
-    document.getElementById("modalMask").classList.add("open");
+    syncModalViewport(activeTriggerEl);
+    var mask = document.getElementById("modalMask");
+    mask.classList.add("open");
+    mask.setAttribute("aria-hidden", "false");
+
+    if (fn && !hdModalCache[fn] && window.maibot && !window.__ARK_PREVIEW_DATA__) {
+      upgradeModalPoster(fn);
+    }
   }
 
   function closeModal() {
-    document.getElementById("modalMask").classList.remove("open");
+    var mask = document.getElementById("modalMask");
+    mask.classList.remove("open");
+    mask.setAttribute("aria-hidden", "true");
+    activeTriggerEl = null;
+    activeModalFile = "";
   }
 
-  function loadData(forceRefresh) {
-    if (busy) return;
-    if (!window.maibot) {
-      setError("未检测到 MaiBot WebUI 运行环境（window.maibot 不可用）。");
+  /* ── 两段式渐进高清原图替换（每批 2 张，严格串行绝不撞 429） ─── */
+  function collectPosterFiles() {
+    if (!state) return [];
+    var ordered = [];
+    var seen = {};
+    function pushList(list) {
+      if (!list) return;
+      for (var i = 0; i < list.length; i++) {
+        var fn = String((list[i] && list[i].image) || "").trim();
+        if (fn && !seen[fn]) {
+          seen[fn] = true;
+          ordered.push(fn);
+        }
+      }
+    }
+    var acts = state.activities || {};
+    var bans = state.banners || {};
+    pushList(acts.current);
+    pushList(bans.current);
+    pushList(bans.upcoming);
+    pushList(acts.upcoming);
+    pushList(state.permanent);
+    pushList(acts.ended);
+    pushList(bans.ended);
+    return ordered;
+  }
+
+  function applyPosterToDom(fn, url) {
+    if (!fn || !url) return;
+    document.querySelectorAll("img[data-poster-file]").forEach(function (img) {
+      if (img.getAttribute("data-poster-file") === fn) {
+        img.src = url;
+      }
+    });
+    document.querySelectorAll("[data-poster-box]").forEach(function (box) {
+      if (box.getAttribute("data-poster-box") === fn) {
+        var img = document.createElement("img");
+        var cls = box.getAttribute("data-poster-cls") || "";
+        if (cls) img.className = cls;
+        img.setAttribute("data-poster-file", fn);
+        img.src = url;
+        img.alt = "";
+        box.parentNode.replaceChild(img, box);
+      }
+    });
+  }
+
+  function scheduleHdUpgrade(delayMs) {
+    if (window.__ARK_PREVIEW_DATA__ || !window.maibot) return;
+    if (hdQueueTimer) {
+      clearTimeout(hdQueueTimer);
+      hdQueueTimer = null;
+    }
+    hdQueueTimer = setTimeout(runHdUpgradeStep, typeof delayMs === "number" ? delayMs : 120);
+  }
+
+  function runHdUpgradeStep() {
+    hdQueueTimer = null;
+    if (hdQueueBusy || !state || !window.maibot) return;
+    // 正在刷新/全量同步或已有请求在途时礼让，确保绝不超过宿主 2 并发限额
+    if (inflight >= 1 || loadingCal || refreshRunning || syncRunning) {
+      scheduleHdUpgrade(450);
       return;
     }
-    setError("");
-    setBusy(true, forceRefresh ? "强制刷新中…" : "加载中…");
-    var p = forceRefresh
-      ? window.maibot.action("refresh", { refresh: true })
-      : window.maibot.query("cal", {});
-    p.then(function (data) {
+    var all = collectPosterFiles();
+    var todo = [];
+    for (var i = 0; i < all.length; i++) {
+      var fn = all[i];
+      if (!hdCardCache[fn] && !hdModalCache[fn] && !hdFailed[fn]) {
+        todo.push(fn);
+        if (todo.length >= 2) break;
+      }
+    }
+    if (!todo.length) return;
+
+    hdQueueBusy = true;
+    callHost("query", "media", { files: todo.join("\n"), mode: "card" }).then(function (res) {
+      var items = (res && res.items) || {};
+      var got = 0;
+      for (var k in items) {
+        if (Object.prototype.hasOwnProperty.call(items, k) && items[k]) {
+          hdCardCache[k] = items[k];
+          applyPosterToDom(k, items[k]);
+          got += 1;
+        }
+      }
+      var miss = (res && res.missing) || [];
+      for (var j = 0; j < miss.length; j++) {
+        hdFailed[miss[j]] = (hdFailed[miss[j]] || 0) + 1;
+      }
+      if (!got) {
+        for (var m = 0; m < todo.length; m++) {
+          hdFailed[todo[m]] = (hdFailed[todo[m]] || 0) + 1;
+        }
+      }
+    }).catch(function () {
+      for (var m = 0; m < todo.length; m++) {
+        hdFailed[todo[m]] = (hdFailed[todo[m]] || 0) + 1;
+      }
+    }).then(function () {
+      hdQueueBusy = false;
+      scheduleHdUpgrade(80);
+    });
+  }
+
+  function upgradeModalPoster(fn) {
+    if (!fn || hdModalCache[fn] || !window.maibot) return;
+    if (inflight >= 2) {
+      setTimeout(function () {
+        if (activeModalFile === fn) upgradeModalPoster(fn);
+      }, 260);
+      return;
+    }
+    callHost("query", "media", { files: fn, mode: "modal" }).then(function (res) {
+      var url = res && res.items && res.items[fn];
+      if (url) {
+        hdModalCache[fn] = url;
+        if (!hdCardCache[fn]) {
+          hdCardCache[fn] = url;
+          applyPosterToDom(fn, url);
+        }
+        if (activeModalFile === fn) {
+          var img = document.getElementById("modalPosterImg");
+          if (img) img.src = url;
+        }
+      }
+    }).catch(function () {
+      // 保留当前清晰度，静默忽略
+    }).then(function () {
+      if (activeModalFile === fn) {
+        var badge = document.getElementById("modalHdBadge");
+        if (badge) badge.classList.add("done");
+      }
+    });
+  }
+
+  /* ── 后端通信与非阻塞状态轮询（严格限流避免宿主 429） ───────── */
+  function callHost(kind, name, args) {
+    if (!window.maibot) {
+      return Promise.reject(new Error("未检测到 MaiBot WebUI 运行环境（window.maibot 不可用）。"));
+    }
+    inflight += 1;
+    var p = kind === "action"
+      ? window.maibot.action(name, args || {})
+      : window.maibot.query(name, args || {});
+    return p.then(function (res) {
+      inflight = Math.max(0, inflight - 1);
+      return res;
+    }, function (err) {
+      inflight = Math.max(0, inflight - 1);
+      throw err;
+    });
+  }
+
+  function applyStatus(status, opts) {
+    opts = opts || {};
+    if (!status) return;
+    if (status.last_sync_ago) {
+      document.getElementById("lastSyncText").textContent = "全量同步：" + status.last_sync_ago;
+    }
+
+    var wasRef = refreshRunning;
+    var wasSyn = syncRunning;
+    var ref = status.refresh || {};
+    var syn = status.sync || {};
+    refreshRunning = !!ref.running;
+    syncRunning = !!syn.running;
+    updateActionButtons();
+
+    if (refreshRunning || syncRunning || wasRef || wasSyn || opts.showResult) {
+      renderProgressDrawer(status);
+    }
+
+    // 后台刷新或同步刚刚完成 → 自动拉取最新日历并弹出提示
+    if (wasRef && !refreshRunning) {
+      if (ref.state === "error") {
+        showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
+      } else {
+        showToast("版本日历已强制刷新（" + (ref.elapsed || 0) + "s）", "");
+        loadCalendar(true);
+      }
+    }
+    if (wasSyn && !syncRunning) {
+      if (syn.state === "error") {
+        showToast("全量同步失败：" + (syn.error || "请稍后再试"), "error");
+      } else if (syn.state === "warn") {
+        showToast("全量同步完成，部分数据源存在警告", "warn");
+        loadCalendar(true);
+      } else {
+        showToast("全部数据源已同步完成（" + (syn.elapsed || 0) + "s）", "");
+        loadCalendar(true);
+      }
+    }
+
+    if (refreshRunning || syncRunning) {
+      schedulePoll();
+    }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) return;
+    pollTimer = setTimeout(function () {
+      pollTimer = null;
+      if (!refreshRunning && !syncRunning) return;
+      if (inflight >= 1) {
+        schedulePoll();
+        return;
+      }
+      callHost("query", "sync_status", {}).then(function (status) {
+        applyStatus(status);
+      }).catch(function () {
+        if (refreshRunning || syncRunning) schedulePoll();
+      });
+    }, 1500);
+  }
+
+  function loadCalendar(silent) {
+    if (window.__ARK_PREVIEW_DATA__) {
+      state = window.__ARK_PREVIEW_DATA__;
+      render();
+      updateActionButtons();
+      return;
+    }
+    if (loadingCal || inflight >= 2) return;
+    if (!silent) setError("");
+    loadingCal = true;
+    updateActionButtons();
+
+    callHost("query", "cal", {}).then(function (data) {
       state = data;
       render();
+      applyStatus({
+        refresh: data.refresh_status || {},
+        sync: data.sync_status || {},
+        last_sync_ago: data.last_sync_ago
+      });
+      if (data.loading && !refreshRunning) {
+        refreshRunning = true;
+        updateActionButtons();
+        schedulePoll();
+      } else {
+        scheduleHdUpgrade(80);
+      }
     }).catch(function (err) {
-      setError("拉取版本日历失败：" + ((err && err.message) || String(err)));
+      if (!silent) {
+        setError("拉取版本日历失败：" + ((err && err.message) || String(err)));
+      }
     }).then(function () {
-      setBusy(false, "强制刷新");
+      loadingCal = false;
+      updateActionButtons();
     });
+  }
+
+  function triggerForceRefresh() {
+    if (refreshRunning || loadingCal) return;
+    setError("");
+    refreshRunning = true;
+    updateActionButtons();
+    renderProgressDrawer({ refresh: { running: true }, sync: {} });
+
+    callHost("action", "refresh", {}).then(function (res) {
+      if (res && res.done && res.ok && res.data) {
+        refreshRunning = false;
+        state = res.data;
+        render();
+        document.getElementById("progressDrawer").classList.remove("open");
+        var el = res.status && res.status.refresh && res.status.refresh.elapsed;
+        showToast("版本日历已强制刷新" + (el ? ("（" + el + "s）") : ""), "");
+        updateActionButtons();
+        scheduleHdUpgrade(80);
+      } else if (res && res.done && res.ok === false) {
+        refreshRunning = false;
+        updateActionButtons();
+        renderProgressDrawer(res.status || { refresh: { state: "error", error: res.error } });
+        showToast("强制刷新失败：" + (res.error || "请稍后再试"), "error");
+      } else {
+        // 已转后台执行，避免 10 秒超时，由 sync_status 轮询接管
+        applyStatus((res && res.status) || { refresh: { running: true }, sync: {} });
+        schedulePoll();
+      }
+    }).catch(function (err) {
+      refreshRunning = false;
+      updateActionButtons();
+      document.getElementById("progressDrawer").classList.remove("open");
+      setError("触发强制刷新失败：" + ((err && err.message) || String(err)));
+    });
+  }
+
+  function triggerFullSync() {
+    if (syncRunning) return;
+    setError("");
+    syncRunning = true;
+    updateActionButtons();
+    renderProgressDrawer({
+      refresh: {},
+      sync: { running: true, step: 0, total: 11, label: "正在启动全量数据同步…", results: [] }
+    });
+
+    callHost("action", "sync", {}).then(function (res) {
+      applyStatus((res && res.status) || {
+        refresh: {},
+        sync: { running: true, step: 0, total: 11, label: "后台同步中…", results: [] }
+      });
+      showToast("已启动后台全量数据同步，完成后自动刷新页面", "");
+      schedulePoll();
+    }).catch(function (err) {
+      syncRunning = false;
+      updateActionButtons();
+      document.getElementById("progressDrawer").classList.remove("open");
+      setError("触发数据同步失败：" + ((err && err.message) || String(err)));
+    });
+  }
+
+  /* ── 交互事件绑定 ──────────────────────────────────────────── */
+  function switchTab(tab) {
+    currentTab = tab;
+    document.querySelectorAll("#tabBar .tab").forEach(function (t) {
+      t.classList.toggle("active", t.getAttribute("data-tab") === tab);
+    });
+    render();
   }
 
   document.getElementById("tabBar").addEventListener("click", function (e) {
     var btn = e.target.closest("[data-tab]");
-    if (!btn) return;
-    currentTab = btn.getAttribute("data-tab");
-    document.querySelectorAll("#tabBar .tab").forEach(function (t) {
-      t.classList.toggle("active", t === btn);
-    });
-    render();
+    if (btn) switchTab(btn.getAttribute("data-tab"));
   });
 
-  document.getElementById("btnRefresh").addEventListener("click", function () {
-    loadData(true);
+  document.querySelectorAll(".stat-box[data-jump]").forEach(function (box) {
+    box.addEventListener("click", function () {
+      switchTab(box.getAttribute("data-jump"));
+    });
+  });
+
+  document.getElementById("btnRefresh").addEventListener("click", triggerForceRefresh);
+  document.getElementById("btnSync").addEventListener("click", triggerFullSync);
+  document.getElementById("pdClose").addEventListener("click", function () {
+    if (lastSyncFin) dismissedSyncFin = lastSyncFin;
+    document.getElementById("progressDrawer").classList.remove("open");
   });
 
   document.getElementById("modalClose").addEventListener("click", closeModal);
   document.getElementById("modalMask").addEventListener("click", function (e) {
-    if (e.target === this) closeModal();
+    if (e.target === this || e.target === document.getElementById("modalStage")) {
+      closeModal();
+    }
   });
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") closeModal();
   });
 
-  loadData(false);
+  // 宿主滚动发送 viewport 消息或窗口尺寸变化时，如果弹窗开着则实时重算居中位置
+  window.addEventListener("message", function (ev) {
+    if (ev && ev.data && ev.data.type === "viewport") {
+      if (document.getElementById("modalMask").classList.contains("open")) {
+        requestAnimationFrame(function () { syncModalViewport(activeTriggerEl); });
+      }
+    }
+  });
+  window.addEventListener("resize", function () {
+    if (document.getElementById("modalMask").classList.contains("open")) {
+      syncModalViewport(activeTriggerEl);
+    }
+  });
+
+  loadCalendar(false);
   setInterval(function () {
-    if (!busy && document.visibilityState !== "hidden") loadData(false);
+    if (!loadingCal && !refreshRunning && !syncRunning && document.visibilityState !== "hidden") {
+      loadCalendar(true);
+    }
   }, 60000);
 })();
 </script>

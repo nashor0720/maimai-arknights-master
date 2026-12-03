@@ -21,7 +21,7 @@ import threading
 import time
 from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .assets import AssetStore, get_store
 
@@ -40,14 +40,30 @@ from .render import render_module_card, render_operator, render_skill_card, to_p
 from .yituliu import Yituliu
 
 
-def _jpeg_data_url(img: Any, max_chars: int = 23000) -> str:
-    """把图片压成声明式 WebUI 能接受的 data URL（宿主限制 24KB 以内）。"""
-    from io import BytesIO
+def _has_webp() -> bool:
+    try:
+        from PIL import features as _pil_features
 
-    for width, quality in ((320, 72), (280, 66), (240, 60), (200, 55)):
+        return bool(_pil_features.check("webp"))
+    except Exception:
+        return False
+
+
+_WEBP_SUPPORTED = _has_webp()
+
+
+def _jpeg_data_url(img: Any, max_chars: int = 23000) -> str:
+    """把图片压成声明式 WebUI 能接受的 JPEG data URL（兼容旧版 24KB 限制）。"""
+    from io import BytesIO
+    from PIL import Image as _PILImage
+
+    resamp = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", _PILImage.BICUBIC)
+    for width, quality in ((320, 72), (280, 66), (240, 60), (200, 54), (160, 48)):
         try:
             small = img.copy()
-            small.thumbnail((width, 10000))
+            if small.width > width:
+                h = max(1, int(round(small.height * width / small.width)))
+                small = small.resize((width, h), resamp)
             buf = BytesIO()
             small.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
             data = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -55,6 +71,38 @@ def _jpeg_data_url(img: Any, max_chars: int = 23000) -> str:
             continue
         if len(data) + 23 <= max_chars:
             return f"data:image/jpeg;base64,{data}"
+    return ""
+
+
+def _webui_data_url(
+    img: Any,
+    attempts: Sequence[Tuple[int, int]] = ((640, 82), (520, 76), (420, 70), (320, 62)),
+    max_chars: int = 34000,
+) -> str:
+    """把图片压成高画质 WebP（不支持时降级 JPEG）data URL，供自定义 WebUI 页面内联展示。"""
+    from io import BytesIO
+    from PIL import Image as _PILImage
+
+    resamp = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", _PILImage.BICUBIC)
+    fmt = "WEBP" if _WEBP_SUPPORTED else "JPEG"
+    mime = "image/webp" if _WEBP_SUPPORTED else "image/jpeg"
+    prefix = f"data:{mime};base64,"
+    for width, quality in attempts:
+        try:
+            small = img.copy()
+            if small.width > width:
+                h = max(1, int(round(small.height * width / small.width)))
+                small = small.resize((width, h), resamp)
+            buf = BytesIO()
+            if fmt == "WEBP":
+                small.convert("RGB").save(buf, "WEBP", quality=quality, method=4)
+            else:
+                small.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+            data = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            continue
+        if len(data) + len(prefix) <= max_chars:
+            return prefix + data
     return ""
 
 
@@ -67,6 +115,12 @@ class ServiceConfig:
     sample_size: int = 300
     min_samples: int = 30
     include_event_stages: bool = True   # 默认把当期活动关卡也算进推荐
+    phase_opened_days: int = 3
+    phase_upcoming_days: int = 30
+    permanent_recent_days: int = 7
+    recent_ended_days: int = 14
+    poster_cache_days: int = 30
+    asset_cache_days: int = 90
 
 
 class ArkService:
@@ -146,6 +200,10 @@ class ArkService:
                     self._calendar = Calendar(
                         self.prts,
                         os.path.join(self.config.cache_dir, "calendar"),
+                        recent_ended_days=self.config.recent_ended_days,
+                        permanent_recent_days=self.config.permanent_recent_days,
+                        phase_opened_days=self.config.phase_opened_days,
+                        phase_upcoming_days=self.config.phase_upcoming_days,
                     )
         return self._calendar
 
@@ -838,37 +896,116 @@ class ArkService:
             )
         return out
 
-    def calendar_webui_enrich(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
-        """给 WebUI 自定义页面补齐活动缩略图与卡池六星头像的轻量 data URL。"""
-        self._calendar_assets(snapshot)
+    def _snapshot_images(self, snap: Optional[Dict[str, Any]] = None) -> List[str]:
+        """提取日历快照里全部有效活动/卡池/常驻海报文件名（按视觉优先级排序去重）。"""
+        if snap is None:
+            try:
+                snap = self.calendar.snapshot(refresh=False)
+            except Exception:
+                snap = {}
+        ordered: List[str] = []
+        if not isinstance(snap, dict):
+            return ordered
+        for bucket in ("current", "upcoming"):
+            for row in (snap.get("activities") or {}).get(bucket) or []:
+                if row.get("image"):
+                    ordered.append(str(row["image"]).strip())
+        for bucket in ("current", "upcoming"):
+            for row in (snap.get("banners") or {}).get(bucket) or []:
+                if row.get("image"):
+                    ordered.append(str(row["image"]).strip())
+        for row in snap.get("permanent") or []:
+            if row.get("image"):
+                ordered.append(str(row["image"]).strip())
+        for row in (snap.get("activities") or {}).get("ended") or []:
+            if row.get("image"):
+                ordered.append(str(row["image"]).strip())
+        for row in (snap.get("banners") or {}).get("ended") or []:
+            if row.get("image"):
+                ordered.append(str(row["image"]).strip())
+        return list(dict.fromkeys(x for x in ordered if x))
 
-        def thumb_url(image_name: str, max_chars: int = 16000) -> str:
+    def calendar_webui_enrich(
+        self,
+        snapshot: Dict[str, Any],
+        *,
+        asset_timeout: float = 5.5,
+    ) -> Dict[str, Any]:
+        """给 WebUI 自定义页面补齐首屏快速预览图与去重干员头像（控在 512 KiB 内，高清原图由 media 接口渐进替换）。"""
+        self._calendar_assets(snapshot, webui=True, timeout=asset_timeout)
+
+        # 宿主 validate_json 上限 512 KiB（524288 B）；首屏快显包保留充足余量，
+        # 首屏秒开后再由前端通过 arknights_calendar_media 分批拉取 1080px~原画高清海报无闪烁替换。
+        budget = [390_000]
+        loaded_imgs: Dict[str, Any] = {}
+
+        def _load_poster(image_name: str, fallback_width: int = 560) -> Any:
             if not image_name:
-                return ""
+                return None
+            if image_name in loaded_imgs:
+                return loaded_imgs[image_name]
+            img = None
             try:
-                # 预取阶段已在共享超时内并发拉过，此处只读本地缓存避免 WebUI 串行阻塞
-                img = self.store.thumb(image_name, 320, allow_network=False)
-                if img is not None:
-                    return _jpeg_data_url(img, max_chars=max_chars)
+                img = self.store.poster(image_name, allow_network=False)
             except Exception:
-                pass
-            return ""
+                img = None
+            if img is None:
+                for w in (fallback_width, 640, 560, 440, 320):
+                    try:
+                        img = self.store.thumb(image_name, w, allow_network=False)
+                    except Exception:
+                        img = None
+                    if img is not None:
+                        break
+            loaded_imgs[image_name] = img
+            return img
 
-        def avatar_url(op_name: str) -> str:
-            if not op_name:
+        def _spend_webp(
+            img: Any,
+            attempts: Sequence[Tuple[int, int]],
+            per_limit: int,
+        ) -> str:
+            if img is None or budget[0] <= 2400:
                 return ""
-            try:
-                img = self.store.avatar(op_name, allow_network=False)
-                if img is not None:
-                    return _jpeg_data_url(img, max_chars=5000)
-            except Exception:
-                pass
-            return ""
+            cap = min(per_limit, budget[0])
+            url = _webui_data_url(img, attempts=attempts, max_chars=cap)
+            if url:
+                budget[0] = max(0, budget[0] - len(url))
+            return url
 
         acts = snapshot.get("activities") or {}
-        enriched_acts: Dict[str, List[Dict[str, Any]]] = {}
+        bans = snapshot.get("banners") or {}
+        perm_src = list(snapshot.get("permanent") or [])[:8]
+
+        enriched_bans: Dict[str, List[Dict[str, Any]]] = {}
         for bucket in ("current", "upcoming", "ended"):
             rows: List[Dict[str, Any]] = []
+            for row in (bans.get(bucket) or [])[:8]:
+                prog = row.get("progress")
+                prog_f = float(prog) if isinstance(prog, (int, float)) else 0.0
+                shop_set = set(row.get("shop_ops") or [])
+                lim_set = set(row.get("limited_ops") or [])
+                six_list = list(row.get("six_list") or [])[:8]
+                five_list = list(row.get("five_list") or [])[:8]
+                rows.append({
+                    **row,
+                    "progress": prog_f,
+                    "progress_text": f"{prog_f:.0f}%",
+                    "banner_img": "",
+                    "six_ops": [
+                        {"name": n, "shop": n in shop_set, "limited": n in lim_set}
+                        for n in six_list
+                    ],
+                    "five_ops": [
+                        {"name": n, "shop": n in shop_set, "limited": n in lim_set}
+                        for n in five_list
+                    ],
+                })
+            enriched_bans[bucket] = rows
+
+        enriched_acts: Dict[str, List[Dict[str, Any]]] = {}
+        for bucket in ("current", "upcoming", "ended"):
+            rows = []
             for row in (acts.get(bucket) or [])[:8]:
                 prog = row.get("progress")
                 prog_f = float(prog) if isinstance(prog, (int, float)) else 0.0
@@ -876,31 +1013,233 @@ class ArkService:
                     **row,
                     "progress": prog_f,
                     "progress_text": f"{prog_f:.0f}%",
-                    "thumb": thumb_url(str(row.get("image") or "")),
+                    "thumb": "",
                 })
             enriched_acts[bucket] = rows
 
-        enriched_perm: List[Dict[str, Any]] = []
-        for row in (snapshot.get("permanent") or [])[:6]:
-            enriched_perm.append({
-                **row,
-                "thumb": thumb_url(str(row.get("image") or "")),
-            })
+        enriched_perm: List[Dict[str, Any]] = [{**row, "thumb": ""} for row in perm_src]
 
-        bans = snapshot.get("banners") or {}
-        enriched_bans: Dict[str, List[Dict[str, Any]]] = {}
+        # 优先级 1：进行中 & 即将开启的官方卡池首屏预览
+        banner_attempts = ((640, 80), (540, 76), (440, 70), (340, 62))
+        for bucket in ("current", "upcoming"):
+            for row in enriched_bans[bucket]:
+                img = _load_poster(str(row.get("image") or ""), 640)
+                row["banner_img"] = _spend_webp(img, banner_attempts, 34_000)
+
+        # 优先级 2：进行中 & 即将开启的活动首屏预览
+        act_attempts = ((600, 80), (480, 74), (380, 68), (280, 60))
+        for bucket in ("current", "upcoming"):
+            for row in enriched_acts[bucket]:
+                img = _load_poster(str(row.get("image") or ""), 560)
+                row["thumb"] = _spend_webp(img, act_attempts, 26_000)
+
+        # 优先级 3：所有卡池 6★ + 5★ UP 干员头像（顶层去重表，每个干员只编码一次）
+        avatars: Dict[str, str] = {}
+        avatar_attempts = ((72, 82), (60, 76), (48, 68))
         for bucket in ("current", "upcoming", "ended"):
-            rows = []
-            for row in (bans.get(bucket) or [])[:8]:
-                six_list = list(row.get("six_list") or [])
-                avatars = [{"name": n, "avatar": avatar_url(n)} for n in six_list[:8]]
-                rows.append({**row, "six_avatars": avatars})
-            enriched_bans[bucket] = rows
+            for row in enriched_bans[bucket]:
+                for op_name in list(row.get("six_list") or [])[:8] + list(row.get("five_list") or [])[:8]:
+                    if not op_name or op_name in avatars:
+                        continue
+                    try:
+                        img = self.store.avatar(op_name, allow_network=False)
+                    except Exception:
+                        img = None
+                    url = _spend_webp(img, avatar_attempts, 3_600)
+                    if url:
+                        avatars[op_name] = url
+
+        # 优先级 4：常驻玩法 & 近期结束活动预览
+        sub_attempts = ((500, 74), (400, 68), (300, 60))
+        for row in enriched_perm:
+            img = _load_poster(str(row.get("image") or ""), 440)
+            row["thumb"] = _spend_webp(img, sub_attempts, 18_000)
+        for row in enriched_acts["ended"]:
+            img = _load_poster(str(row.get("image") or ""), 440)
+            row["thumb"] = _spend_webp(img, sub_attempts, 16_000)
+
+        # 优先级 5：近期结束卡池海报预览
+        ended_banner_attempts = ((520, 74), (420, 68), (320, 60))
+        for row in enriched_bans["ended"]:
+            img = _load_poster(str(row.get("image") or ""), 640)
+            row["banner_img"] = _spend_webp(img, ended_banner_attempts, 20_000)
+
+        # 兼容声明式 highlights（保持轻量 JPEG data URL < 10KB）
+        highlights: List[Dict[str, Any]] = []
+        for row in enriched_acts["current"][:6]:
+            img = _load_poster(str(row.get("image") or ""), 560)
+            jpg = _jpeg_data_url(img, max_chars=9500) if img is not None else ""
+            highlights.append({
+                "name": str(row.get("name") or ""),
+                "full_name": str(row.get("full_name") or row.get("name") or ""),
+                "kind": str(row.get("kind") or ""),
+                "span": str(row.get("span") or ""),
+                "thumb": jpg,
+                "progress": float(row.get("progress") or 0.0),
+            })
+        while len(highlights) < 6:
+            highlights.append({
+                "name": "",
+                "full_name": "",
+                "kind": "",
+                "span": "",
+                "thumb": "",
+                "progress": 0.0,
+            })
 
         return {
             "activities": enriched_acts,
             "permanent": enriched_perm,
+            "permanent_recent": [r for r in enriched_perm if r.get("is_recent_update")],
+            "permanent_regular": [r for r in enriched_perm if not r.get("is_recent_update")],
             "banners": enriched_bans,
+            "avatars": avatars,
+            "highlights": highlights,
+        }
+
+    def calendar_media_batch(
+        self,
+        files: Sequence[str],
+        *,
+        mode: str = "card",
+        timeout: float = 6.5,
+    ) -> Dict[str, Any]:
+        """按批次返回日历官方原图的高清 WebP data URL（单次严格控在 512 KiB 以内）。
+
+        * ``mode="card"``  ：每批 1~3 张，输出 1040~1160px 超清 WebP，适合页面卡片无损观感；
+        * ``mode="modal"`` ：单张独享 440 KiB 预算，输出接近原生 1560×500 / 1650×900 的满血原画。
+        """
+        mode_norm = "modal" if mode == "modal" else "card"
+        max_count = 1 if mode_norm == "modal" else 3
+        allowed = set(self._snapshot_images())
+        # 同时兼容带/不带「文件:」前缀
+        allowed_norm = {self.store._normalize_filename(x) for x in allowed}
+
+        req: List[str] = []
+        for raw in files:
+            name = str(raw or "").strip()
+            norm = self.store._normalize_filename(name)
+            if not norm or len(norm) > 200 or "/" in norm or "\\" in norm or ".." in norm:
+                continue
+            if allowed_norm and norm not in allowed_norm:
+                continue
+            if name not in req:
+                req.append(name)
+            if len(req) >= max_count:
+                break
+
+        if not req:
+            return {"items": {}, "mode": mode_norm, "missing": []}
+
+        # 并发确保请求的原图已在本地 posters/ 缓存就绪（严格限时 6.5s，绝不触发 10s 超时）
+        if not getattr(self.store, "_closed", False):
+            futs = [self.store._pool.submit(self.store.poster, fn) for fn in req]
+            if futs:
+                _futures_wait(futs, timeout=timeout)
+
+        total_budget = 445_000
+        remaining = total_budget
+        items: Dict[str, str] = {}
+        missing: List[str] = []
+
+        if mode_norm == "modal":
+            attempts: Sequence[Tuple[int, int]] = (
+                (1650, 88),
+                (1560, 86),
+                (1440, 84),
+                (1280, 82),
+                (1120, 80),
+                (960, 76),
+                (800, 72),
+            )
+        else:
+            attempts = (
+                (1160, 85),
+                (1040, 83),
+                (960, 81),
+                (860, 78),
+                (760, 75),
+                (640, 72),
+            )
+
+        for idx, fn in enumerate(req):
+            left_n = max(1, len(req) - idx)
+            img = None
+            try:
+                img = self.store.poster(fn, allow_network=False)
+            except Exception:
+                img = None
+            if img is None:
+                missing.append(fn)
+                continue
+            if mode_norm == "modal":
+                cap = remaining
+            else:
+                cap = min(225_000, max(120_000, remaining // left_n))
+                cap = min(cap, remaining)
+            url = _webui_data_url(img, attempts=attempts, max_chars=cap)
+            if url:
+                items[fn] = url
+                remaining = max(0, remaining - len(url))
+            else:
+                missing.append(fn)
+
+        return {"items": items, "mode": mode_norm, "missing": missing}
+
+    def cleanup_cache(
+        self,
+        *,
+        active_snap: Optional[Dict[str, Any]] = None,
+        poster_ttl_days: Optional[int] = None,
+        asset_ttl_days: Optional[int] = None,
+        max_assets_mb: int = 300,
+    ) -> Dict[str, Any]:
+        """清理过期海报、长期未访问图片、过季日历页缓存与旧版 PRTS 查询文件。"""
+        eff_poster_days = int(self.config.poster_cache_days if poster_ttl_days is None else poster_ttl_days)
+        eff_asset_days = int(self.config.asset_cache_days if asset_ttl_days is None else asset_ttl_days)
+        active_posters: List[str] = []
+        if active_snap is not None:
+            active_posters = self._snapshot_images(active_snap)
+        else:
+            # 仅读磁盘快照里的活跃海报，清理阶段不主动发起网络请求
+            try:
+                raw_acts = self.calendar._read_disk("activities_v2", None) or []
+                raw_bans = self.calendar._read_disk("banners_v2", None) or []
+                for row in raw_acts:
+                    if isinstance(row, dict) and row.get("image"):
+                        active_posters.append(str(row["image"]))
+                for row in raw_bans:
+                    if isinstance(row, dict) and row.get("image"):
+                        active_posters.append(str(row["image"]))
+            except Exception:
+                pass
+
+        res_assets = self.store.prune_disk(
+            active_posters=active_posters,
+            poster_ttl_days=eff_poster_days,
+            asset_ttl_days=eff_asset_days,
+            max_assets_mb=max_assets_mb,
+        )
+        res_cal = self.calendar.prune_cache(max_age_days=21)
+        res_prts = self.prts.prune_cache(max_age_days=30)
+
+        removed = (
+            int(res_assets.get("removed_files", 0))
+            + int(res_cal.get("removed_files", 0))
+            + int(res_prts.get("removed_files", 0))
+        )
+        freed = (
+            int(res_assets.get("freed_bytes", 0))
+            + int(res_cal.get("freed_bytes", 0))
+            + int(res_prts.get("freed_bytes", 0))
+        )
+        return {
+            "removed_files": removed,
+            "freed_bytes": freed,
+            "freed_mb": round(freed / (1024 * 1024), 2),
+            "assets": res_assets,
+            "calendar": res_cal,
+            "prts": res_prts,
         }
 
     def calendar_summary(self, snapshot: Optional[Dict[str, Any]] = None) -> str:
@@ -938,27 +1277,42 @@ class ArkService:
             )
         return "\n".join(lines)
 
-    def _calendar_assets(self, snap: Dict[str, Any]) -> None:
-        """预热活动缩略图与卡池头像，让渲染时都能命中缓存。"""
-        names: List[str] = []
-        for bucket in ("current", "upcoming", "ended"):
-            for row in (snap.get("activities") or {}).get(bucket) or []:
+    def _calendar_assets(
+        self,
+        snap: Dict[str, Any],
+        *,
+        webui: bool = False,
+        timeout: float = 12.0,
+    ) -> None:
+        """并发预热活动横幅、官方卡池原图海报与干员头像，让渲染时都能命中缓存。"""
+        if getattr(self.store, "_closed", False):
+            return
+        futs = []
+        if webui:
+            for name in self._snapshot_images(snap):
+                futs.append(self.store._pool.submit(self.store.poster, name))
+        else:
+            thumb_names: List[str] = []
+            for bucket in ("current", "upcoming", "ended"):
+                for row in (snap.get("activities") or {}).get(bucket) or []:
+                    if row.get("image"):
+                        thumb_names.append(str(row["image"]))
+            for row in snap.get("permanent") or []:
                 if row.get("image"):
-                    names.append(row["image"])
-        for row in snap.get("permanent") or []:
-            if row.get("image"):
-                names.append(row["image"])
+                    thumb_names.append(str(row["image"]))
+            for name in dict.fromkeys(thumb_names):
+                futs.append(self.store._pool.submit(self.store.thumb, name, 320))
+
         ops: List[str] = []
-        for bucket in ("current", "upcoming"):
+        op_buckets = ("current", "upcoming", "ended") if webui else ("current", "upcoming")
+        for bucket in op_buckets:
             for row in (snap.get("banners") or {}).get(bucket) or []:
                 ops.extend(row.get("six_list") or [])
                 ops.extend(row.get("five_list") or [])
-        if getattr(self.store, "_closed", False):
-            return
-        futs = [self.store._pool.submit(self.store.thumb, name, 320) for name in dict.fromkeys(names)]
+
         futs.extend(self.store._pool.submit(self.store.avatar, name) for name in dict.fromkeys(ops))
         if futs:
-            _futures_wait(futs, timeout=12.0)
+            _futures_wait(futs, timeout=timeout)
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False) -> Tuple[Optional[bytes], str]:
         """版本日历图 → (png 字节, 文本摘要)。"""
@@ -969,9 +1323,16 @@ class ArkService:
         return calendar_png_bytes(img, max_width), summary
 
     # ------------------------------------------------------------ 同步
-    def sync(self, verbose: bool = True) -> str:
-        """刷新/预热所有数据源缓存。"""
+    def sync(
+        self,
+        verbose: bool = True,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> str:
+        """刷新/预热所有数据源缓存并在末尾自动清理过期资源（可选 ``on_progress`` 回调实时汇报步骤进度）。"""
         steps: List[str] = []
+        records: List[Dict[str, Any]] = []
+        latest_snap: List[Optional[Dict[str, Any]]] = [None]
+        cleanup_note: List[str] = [""]
 
         def stale_total() -> int:
             total = int(getattr(self.prts, "_stale_hits", 0))
@@ -981,32 +1342,72 @@ class ArkService:
                 total += int(getattr(self._yituliu, "_stale_hits", 0))
             return total
 
-        def run(label: str, fn) -> None:
+        def _calendar_sync() -> None:
+            snap = self.calendar.snapshot(refresh=True)
+            latest_snap[0] = snap
+            try:
+                self._calendar_assets(snap, webui=True, timeout=12.0)
+            except Exception:
+                pass
+
+        def _cleanup_step() -> None:
+            res = self.cleanup_cache(active_snap=latest_snap[0])
+            cnt = int(res.get("removed_files") or 0)
+            mb = float(res.get("freed_mb") or 0.0)
+            cleanup_note[0] = f"释放 {cnt} 个过期文件（{mb:.2f} MB）" if cnt else "无过期缓存"
+
+        plan: List[Tuple[str, Callable[[], Any]]] = [
+            ("PRTS 干员索引", lambda: self.prts.all_chars(refresh=True)),
+            ("PRTS 敌人索引", lambda: self.prts.all_enemies(refresh=True)),
+            ("PRTS 材料索引", lambda: self.prts.item_index(refresh=True)),
+            ("一图流 关卡表", lambda: self.yituliu.stages(refresh=True)),
+            ("一图流 材料估值", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True)),
+            ("企鹅物流 关卡表", lambda: self.penguin.stages(refresh=True)),
+            ("企鹅物流 掉落矩阵", lambda: self.penguin.matrix(refresh=True)),
+            ("企鹅物流 物品表", lambda: self.penguin.items(refresh=True)),
+            ("公开招募 数据表", lambda: self.recruit.pool(refresh=True)),
+            ("版本日历与原图海报", _calendar_sync),
+            ("清理过期缓存资源", _cleanup_step),
+        ]
+        total_steps = len(plan)
+
+        def emit(step_idx: int, label: str, state: str) -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress({
+                    "step": step_idx,
+                    "total": total_steps,
+                    "label": label,
+                    "state": state,
+                    "results": list(records),
+                })
+            except Exception:
+                pass
+
+        for idx, (label, fn) in enumerate(plan, 1):
+            emit(idx, label, "running")
             t0 = time.time()
             stale_before = stale_total()
             try:
                 fn()
                 elapsed = time.time() - t0
+                extra = f" · {cleanup_note[0]}" if label == "清理过期缓存资源" and cleanup_note[0] else ""
                 if stale_total() > stale_before:
                     steps.append(f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）")
+                    records.append({"label": label, "status": "warn", "elapsed": round(elapsed, 1)})
                 else:
-                    steps.append(f"✓ {label}（{elapsed:.1f}s）")
+                    steps.append(f"✓ {label}（{elapsed:.1f}s{extra}）")
+                    rec: Dict[str, Any] = {"label": label, "status": "ok", "elapsed": round(elapsed, 1)}
+                    if extra:
+                        rec["detail"] = cleanup_note[0]
+                    records.append(rec)
             except Exception as exc:  # 单步失败不影响其它源
+                elapsed = time.time() - t0
                 steps.append(f"✗ {label}：{exc}")
+                records.append({"label": label, "status": "error", "elapsed": round(elapsed, 1), "error": str(exc)[:120]})
+            emit(idx, label, "step_done")
 
-        run("PRTS 干员索引", lambda: self.prts.all_chars(refresh=True))
-        run("PRTS 敌人索引", lambda: self.prts.all_enemies(refresh=True))
-        run("PRTS 材料索引", lambda: self.prts.item_index(refresh=True))
-        run("一图流 关卡表", lambda: self.yituliu.stages(refresh=True))
-        run(
-            "一图流 材料估值",
-            lambda: self.yituliu.item_values(self.config.sample_size, refresh=True),
-        )
-        run("企鹅物流 关卡表", lambda: self.penguin.stages(refresh=True))
-        run("企鹅物流 掉落矩阵", lambda: self.penguin.matrix(refresh=True))
-        run("企鹅物流 物品表", lambda: self.penguin.items(refresh=True))
-        run("公开招募 数据表", lambda: self.recruit.pool(refresh=True))
-        run("版本日历", lambda: self.calendar.snapshot(refresh=True))
         with self._lock:
             self._stage_cache = None
         if verbose:

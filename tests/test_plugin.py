@@ -811,7 +811,7 @@ async def test_calendar(p) -> None:
 
     # 3. WebUI 静态 API 的返回结构
     api = await p.api_calendar()
-    assert set(api) == {
+    assert {
         "updated",
         "activities",
         "banners",
@@ -819,8 +819,15 @@ async def test_calendar(p) -> None:
         "stats",
         "phases",
         "highlights",
-    }, api
+        "avatars",
+        "sync_status",
+        "refresh_status",
+        "last_sync_ago",
+    } <= set(api), sorted(api.keys())
     assert api["stats"]["current"] == len(api["activities"]["current"])
+    for b in api["banners"]["current"]:
+        if b.get("image"):
+            assert b.get("banner_img", "").startswith("data:image/"), b.get("display_name")
     # 缩略图槽位固定 6 个（声明式页面没有循环，只能按下标绑定）
     slots = api["highlights"]
     assert len(slots) == 6, len(slots)
@@ -888,14 +895,25 @@ async def test_calendar(p) -> None:
     assert limited.to_dict(0)["display_name"] == "海渊巡游 · 克莱门莎"
     print("  ✓ 卡池命名规则（限时池名+干员 / 常驻标准·中坚 / 日历图名）")
 
-    # 4. webui.json 与本插件 API 对得上
+    # 7. webui.json 与本插件 API 对得上
     decl = json.loads(
         open(os.path.join(ROOT, "webui.json"), encoding="utf-8").read()
     )
     assert decl["schema_version"] == 2
-    assert decl["pages"][0]["queries"]["cal"]["api"] == "arknights_calendar"
+    page0 = decl["pages"][0]
+    assert page0["queries"]["cal"]["api"] == "arknights_calendar"
+    assert page0["queries"]["sync_status"]["api"] == "arknights_sync_status"
+    assert page0["queries"]["media"]["api"] == "arknights_calendar_media"
+    assert page0["actions"]["refresh"]["api"] == "arknights_calendar_refresh"
+    assert page0["actions"]["sync"]["api"] == "arknights_sync"
     assert p.api_calendar.__api__["name"] == "arknights_calendar"
-    print("  ✓ webui.json 与本插件 API 对得上")
+    assert p.api_sync_status.__api__["name"] == "arknights_sync_status"
+    assert p.api_calendar_media.__api__["name"] == "arknights_calendar_media"
+    assert p.api_calendar_refresh.__api__["name"] == "arknights_calendar_refresh"
+    assert p.api_sync.__api__["name"] == "arknights_sync"
+    st = await p.api_sync_status()
+    assert {"refresh", "sync", "last_sync_ago"} <= set(st), st
+    print("  ✓ webui.json 与本插件 5 个 WebUI API 全部对得上")
 
 
 async def test_broadcast(p) -> None:

@@ -78,7 +78,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.6"
+CONFIG_VERSION = "2.6.7"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -660,6 +660,93 @@ class AccessConfig(PluginConfigBase):
     )
 
 
+class CalendarConfig(PluginConfigBase):
+    """版本日历各模块的展示保留天数与本地图片缓存淘汰周期。"""
+
+    __ui_label__ = "版本日历与保留"
+    __ui_icon__ = "clock"
+    __ui_order__ = 3
+
+    phase_opened_days: int = Field(
+        default=3,
+        ge=0,
+        le=60,
+        description="活动内容更新节点中「已开放」条目的保留天数（0 表示仅展示未开启节点）",
+        json_schema_extra=_ui(
+            "已开放节点保留天数",
+            "内容更新节点开启后继续展示的天数（默认 3 天，0 表示开启后即隐藏）",
+            min=0,
+            max=60,
+            step=1,
+        ),
+    )
+    phase_upcoming_days: int = Field(
+        default=30,
+        ge=1,
+        le=180,
+        description="活动内容更新节点提前预告的天数",
+        json_schema_extra=_ui(
+            "未来节点预告天数",
+            "提前展示未来多少天内的分段关卡/赛季更新节点（默认 30 天）",
+            min=1,
+            max=180,
+            step=1,
+        ),
+    )
+    permanent_recent_days: int = Field(
+        default=7,
+        ge=0,
+        le=60,
+        description="常驻玩法更新后在「常驻近期更新」板块的保留天数，到期后自动移回「常驻活动」",
+        json_schema_extra=_ui(
+            "常驻近期更新保留天数",
+            "集成战略/生息演算/卫戍协议更新后在「常驻近期更新」展示的天数（默认 7 天，满期自动移回常驻板块；0 表示全部直接放常驻）",
+            min=0,
+            max=60,
+            step=1,
+        ),
+    )
+    recent_ended_days: int = Field(
+        default=14,
+        ge=0,
+        le=60,
+        description="近期已结束的活动与寻访卡池在往期归档中的保留天数（0 表示不展示已结束条目）",
+        json_schema_extra=_ui(
+            "往期已结束保留天数",
+            "活动与寻访卡池结束后在往期归档中的保留天数（默认 14 天，0 表示隐藏往期）",
+            min=0,
+            max=60,
+            step=1,
+        ),
+    )
+    poster_cache_days: int = Field(
+        default=30,
+        ge=7,
+        le=365,
+        description="过季活动与卡池高清海报的本地缓存保留天数（当前在映海报始终受保护）",
+        json_schema_extra=_ui(
+            "过期海报缓存保留天数",
+            "已下线活动/卡池高清原图海报在本地磁盘的保留天数（默认 30 天，超过自动清理）",
+            min=7,
+            max=365,
+            step=1,
+        ),
+    )
+    asset_cache_days: int = Field(
+        default=90,
+        ge=14,
+        le=365,
+        description="干员立绘、头像与图标等常规图片长期未访问时的自动淘汰天数",
+        json_schema_extra=_ui(
+            "未访问图片缓存保留天数",
+            "常规干员立绘/图标超过设定天数未被访问时自动清理（默认 90 天）",
+            min=14,
+            max=365,
+            step=1,
+        ),
+    )
+
+
 class SyncConfig(PluginConfigBase):
     """后台定时刷新缓存。"""
 
@@ -778,6 +865,7 @@ class ArknightsConfig(PluginConfigBase):
     basic: BasicConfig = Field(default_factory=BasicConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     data: DataConfig = Field(default_factory=DataConfig)
+    calendar: CalendarConfig = Field(default_factory=CalendarConfig)
     sync: SyncConfig = Field(default_factory=SyncConfig)
     broadcast: BroadcastConfig = Field(default_factory=BroadcastConfig)
     permission: PermissionConfig = Field(default_factory=PermissionConfig)
@@ -804,6 +892,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _sync_task: Optional["asyncio.Task[None]"] = None
     _broadcast_task: Optional["asyncio.Task[None]"] = None
     _warmup_task: Optional["asyncio.Task[None]"] = None
+    _webui_refresh_task: Optional["asyncio.Task[None]"] = None
+    _webui_sync_task: Optional["asyncio.Task[None]"] = None
+    _webui_refresh_state: Dict[str, Any]
+    _webui_sync_state: Dict[str, Any]
     _known_sessions: Dict[str, str]
     _announced: Dict[str, float]
     _op_names: set
@@ -845,6 +937,29 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._keyword_last_at = {}
         self._keyword_last_msg = {}
         self._self_ids = set()
+        self._webui_refresh_task = None
+        self._webui_sync_task = None
+        self._webui_refresh_state = {
+            "running": False,
+            "state": "idle",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "elapsed": 0.0,
+            "error": "",
+        }
+        self._webui_sync_state = {
+            "running": False,
+            "state": "idle",
+            "step": 0,
+            "total": 11,
+            "label": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "elapsed": 0.0,
+            "error": "",
+            "results": [],
+            "summary": "",
+        }
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_background_tasks(self) -> None:
@@ -907,6 +1022,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             except (asyncio.CancelledError, Exception):  # noqa: B014 - 卸载时尽量不抛
                 pass
             self._sync_task = None
+        for task_attr in ("_webui_refresh_task", "_webui_sync_task"):
+            t = getattr(self, task_attr, None)
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+                setattr(self, task_attr, None)
         with self._service_lock:
             old_svc = self._service
             self._service = None
@@ -984,6 +1108,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         sample_size=max(50, cfg.data.sample_size),
                         min_samples=max(1, cfg.data.min_samples),
                         include_event_stages=cfg.data.include_event_stages,
+                        phase_opened_days=max(0, int(cfg.calendar.phase_opened_days)),
+                        phase_upcoming_days=max(1, int(cfg.calendar.phase_upcoming_days)),
+                        permanent_recent_days=max(0, int(cfg.calendar.permanent_recent_days)),
+                        recent_ended_days=max(0, int(cfg.calendar.recent_ended_days)),
+                        poster_cache_days=max(7, int(cfg.calendar.poster_cache_days)),
+                        asset_cache_days=max(14, int(cfg.calendar.asset_cache_days)),
                     )
                 )
             return self._service
@@ -1010,26 +1140,61 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             )
         except Exception as exc:
             self.ctx.logger.warning("PRTS 干员索引预热失败：%s", exc)
+        # 启动后按 24 小时节流清理一次过期海报与陈旧缓存（即便关闭自动同步也能控磁盘体积）
+        try:
+            await self._maybe_prune_cache()
+        except Exception as exc:
+            self.ctx.logger.debug("后台过期缓存巡检失败（不影响使用）：%s", exc)
 
     # ------------------------------------------------------------ 自动更新
     def _sync_state_path(self) -> Path:
         return Path(self._cache_dir()).parent / "sync_state.json"
 
-    def _read_last_sync(self) -> float:
+    def _read_sync_state_blob(self) -> Dict[str, Any]:
         try:
             data = json.loads(self._sync_state_path().read_text(encoding="utf-8"))
-            return float(data.get("last_sync") or 0.0)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _read_last_sync(self) -> float:
+        try:
+            return float(self._read_sync_state_blob().get("last_sync") or 0.0)
         except Exception:
             return 0.0
 
     def _write_last_sync(self, stamp: float) -> None:
         try:
+            blob = self._read_sync_state_blob()
+            blob["last_sync"] = stamp
             self._atomic_write_text(
                 self._sync_state_path(),
-                json.dumps({"last_sync": stamp}, ensure_ascii=False),
+                json.dumps(blob, ensure_ascii=False),
             )
         except Exception as exc:
             self.ctx.logger.warning("写入同步时间失败：%s", exc)
+
+    async def _maybe_prune_cache(self, min_interval: float = 86400.0) -> None:
+        blob = self._read_sync_state_blob()
+        last_prune = float(blob.get("last_prune") or 0.0)
+        now = time.time()
+        if now - last_prune < min_interval:
+            return
+        res = await self._run(self.svc.cleanup_cache)
+        blob["last_prune"] = now
+        try:
+            self._atomic_write_text(
+                self._sync_state_path(),
+                json.dumps(blob, ensure_ascii=False),
+            )
+        except Exception:
+            pass
+        if isinstance(res, dict) and int(res.get("removed_files") or 0) > 0:
+            self.ctx.logger.info(
+                "过期缓存自动清理完成：释放 %d 个文件（%.2f MB）",
+                int(res["removed_files"]),
+                float(res.get("freed_mb") or 0.0),
+            )
 
     @staticmethod
     def _fmt_ago(stamp: float) -> str:
@@ -3207,58 +3372,263 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return {"name": "arknights_material_drop", "content": text}
 
     # ------------------------------------------------------ WebUI 控制台页面
-    @API(
-        "arknights_calendar",
-        description="版本日历数据：进行中/即将开启/刚结束的活动、常驻更新、内容节点与卡池",
-        version="1",
-    )
-    async def api_calendar(self, refresh: bool = False, **kwargs: Any) -> Dict[str, Any]:
-        """给插件 WebUI 页面（webui/calendar.html）用的数据接口。"""
-        empty: Dict[str, Any] = {
+    def _webui_status_payload(self) -> Dict[str, Any]:
+        """返回强制刷新与全量同步的实时状态（零网络耗时，供前端轮询）。"""
+        last_ts = self._read_last_sync()
+        ref = dict(self._webui_refresh_state)
+        syn = dict(self._webui_sync_state)
+        if isinstance(syn.get("results"), list):
+            syn["results"] = [dict(r) for r in syn["results"]]
+        return {
+            "refresh": ref,
+            "sync": syn,
+            "last_sync_ts": last_ts,
+            "last_sync_ago": self._fmt_ago(last_ts),
+        }
+
+    def _ensure_webui_refresh_task(self) -> "asyncio.Task[None]":
+        """启动或复用后台强制刷新版本日历任务（规避宿主 10s RPC 硬超时）。"""
+        if self._webui_refresh_task is not None and not self._webui_refresh_task.done():
+            return self._webui_refresh_task
+
+        async def _worker() -> None:
+            t0 = time.time()
+            self._webui_refresh_state = {
+                "running": True,
+                "state": "running",
+                "started_at": t0,
+                "finished_at": 0.0,
+                "elapsed": 0.0,
+                "error": "",
+            }
+            try:
+                snap = await self._run(self.svc.calendar_snapshot, True)
+                if isinstance(snap, dict):
+                    try:
+                        await self._run(
+                            lambda: self.svc._calendar_assets(snap, webui=True, timeout=10.0)
+                        )
+                    except Exception:
+                        pass
+                fin = time.time()
+                self._webui_refresh_state = {
+                    "running": False,
+                    "state": "done",
+                    "started_at": t0,
+                    "finished_at": fin,
+                    "elapsed": round(fin - t0, 1),
+                    "error": "",
+                }
+            except asyncio.CancelledError:
+                self._webui_refresh_state["running"] = False
+                self._webui_refresh_state["state"] = "idle"
+                raise
+            except Exception as exc:
+                fin = time.time()
+                self.ctx.logger.warning("WebUI 后台强制刷新日历失败：%s", exc)
+                self._webui_refresh_state = {
+                    "running": False,
+                    "state": "error",
+                    "started_at": t0,
+                    "finished_at": fin,
+                    "elapsed": round(fin - t0, 1),
+                    "error": str(exc)[:200],
+                }
+
+        self._webui_refresh_task = asyncio.create_task(_worker())
+        return self._webui_refresh_task
+
+    def _ensure_webui_sync_task(self) -> "asyncio.Task[None]":
+        """启动或复用后台全量同步任务（PRTS/一图流/企鹅物流/公招/版本日历）。"""
+        if self._webui_sync_task is not None and not self._webui_sync_task.done():
+            return self._webui_sync_task
+
+        async def _worker() -> None:
+            t0 = time.time()
+            self._webui_sync_state = {
+                "running": True,
+                "state": "running",
+                "step": 0,
+                "total": 11,
+                "label": "准备同步全量数据…",
+                "started_at": t0,
+                "finished_at": 0.0,
+                "elapsed": 0.0,
+                "error": "",
+                "results": [],
+                "summary": "",
+            }
+
+            def _on_progress(info: Dict[str, Any]) -> None:
+                self._webui_sync_state = {
+                    "running": True,
+                    "state": "running",
+                    "step": int(info.get("step") or 0),
+                    "total": int(info.get("total") or 10),
+                    "label": str(info.get("label") or ""),
+                    "started_at": t0,
+                    "finished_at": 0.0,
+                    "elapsed": round(time.time() - t0, 1),
+                    "error": "",
+                    "results": list(info.get("results") or []),
+                    "summary": "",
+                }
+
+            try:
+                summary = await asyncio.wait_for(
+                    self._run(lambda: self.svc.sync(False, on_progress=_on_progress)),
+                    timeout=1800,
+                )
+                try:
+                    await self._run(self._cache_names)
+                except Exception as name_exc:
+                    self.ctx.logger.debug("WebUI 同步后刷新内存名称索引失败：%s", name_exc)
+                fin = time.time()
+                self._write_last_sync(fin)
+                results = list(self._webui_sync_state.get("results") or [])
+                has_err = any(r.get("status") == "error" for r in results)
+                self._webui_sync_state = {
+                    "running": False,
+                    "state": "warn" if has_err else "done",
+                    "step": int(self._webui_sync_state.get("total") or 10),
+                    "total": int(self._webui_sync_state.get("total") or 10),
+                    "label": "同步完成（部分源有警告）" if has_err else "全部数据源已同步至最新",
+                    "started_at": t0,
+                    "finished_at": fin,
+                    "elapsed": round(fin - t0, 1),
+                    "error": "",
+                    "results": results,
+                    "summary": str(summary or "")[:1500],
+                }
+                self.ctx.logger.info(
+                    "WebUI 手动全量同步完成（%.1fs）：%s",
+                    fin - t0,
+                    str(summary or "").replace("\n", " | ")[:400],
+                )
+            except asyncio.CancelledError:
+                self._webui_sync_state["running"] = False
+                self._webui_sync_state["state"] = "idle"
+                raise
+            except Exception as exc:
+                fin = time.time()
+                self.ctx.logger.warning("WebUI 手动全量同步失败：%s", exc)
+                self._webui_sync_state = {
+                    "running": False,
+                    "state": "error",
+                    "step": int(self._webui_sync_state.get("step") or 0),
+                    "total": int(self._webui_sync_state.get("total") or 10),
+                    "label": "同步失败",
+                    "started_at": t0,
+                    "finished_at": fin,
+                    "elapsed": round(fin - t0, 1),
+                    "error": str(exc)[:200],
+                    "results": list(self._webui_sync_state.get("results") or []),
+                    "summary": "",
+                }
+
+        self._webui_sync_task = asyncio.create_task(_worker())
+        return self._webui_sync_task
+
+    def _retention_dict(self) -> Dict[str, int]:
+        cfg = cast(ArknightsConfig, self.config)
+        return {
+            "phase_opened_days": max(0, int(cfg.calendar.phase_opened_days)),
+            "phase_upcoming_days": max(1, int(cfg.calendar.phase_upcoming_days)),
+            "permanent_recent_days": max(0, int(cfg.calendar.permanent_recent_days)),
+            "recent_ended_days": max(0, int(cfg.calendar.recent_ended_days)),
+            "poster_cache_days": max(7, int(cfg.calendar.poster_cache_days)),
+            "asset_cache_days": max(14, int(cfg.calendar.asset_cache_days)),
+        }
+
+    def _empty_calendar_payload(self, *, loading: bool = False) -> Dict[str, Any]:
+        from arkmaster.calendar import daily_resources as _daily_resources
+
+        status = self._webui_status_payload()
+        return {
             "updated": "",
+            "loading": loading,
             "activities": {"current": [], "upcoming": [], "ended": []},
             "banners": {"current": [], "upcoming": [], "ended": []},
             "permanent": [],
+            "daily_resources": _daily_resources(),
+            "retention": self._retention_dict(),
+            "avatars": {},
             "highlights": [
                 {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
                 for _ in range(6)
             ],
-            "stats": {"current": 0, "upcoming": 0, "ended": 0, "banners": 0, "permanent": 0},
+            "stats": {
+                "current": 0,
+                "upcoming": 0,
+                "ended": 0,
+                "banners": 0,
+                "permanent": 0,
+                "permanent_recent": 0,
+                "permanent_regular": 0,
+                "phases": 0,
+            },
             "phases": [],
+            "sync_status": status["sync"],
+            "refresh_status": status["refresh"],
+            "last_sync_ts": status["last_sync_ts"],
+            "last_sync_ago": status["last_sync_ago"],
         }
+
+    async def _build_calendar_payload(
+        self,
+        snap: Dict[str, Any],
+        *,
+        asset_timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        from arkmaster.calendar import daily_resources as _daily_resources
+
         try:
-            snap = await self._run(self.svc.calendar_snapshot, bool(refresh))
+            enriched = await self._run(
+                lambda: self.svc.calendar_webui_enrich(snap, asset_timeout=asset_timeout)
+            )
         except Exception as exc:
-            self.ctx.logger.warning("WebUI 日历数据获取失败：%s", exc)
-            return empty
-        if not isinstance(snap, dict):
-            return empty
-        try:
-            enriched = await self._run(self.svc.calendar_webui_enrich, snap)
-        except Exception as exc:
-            self.ctx.logger.warning("WebUI 活动缩略图与头像生成失败：%s", exc)
+            self.ctx.logger.warning("WebUI 活动缩略图与海报生成失败：%s", exc)
             enriched = {}
 
         acts = enriched.get("activities") or snap.get("activities") or {}
         bans = enriched.get("banners") or snap.get("banners") or {}
         perm = enriched.get("permanent") if "permanent" in enriched else list(snap.get("permanent") or [])
+        perm_recent = (
+            enriched.get("permanent_recent")
+            if "permanent_recent" in enriched
+            else [r for r in perm if r.get("is_recent_update")]
+        )
+        perm_regular = (
+            enriched.get("permanent_regular")
+            if "permanent_regular" in enriched
+            else [r for r in perm if not r.get("is_recent_update")]
+        )
+        avatars = enriched.get("avatars") if isinstance(enriched.get("avatars"), dict) else {}
         cur_acts = list(acts.get("current") or [])
-        highlights = [
-            {
-                "name": str(item.get("name") or ""),
-                "full_name": str(item.get("full_name") or item.get("name") or ""),
-                "kind": str(item.get("kind") or ""),
-                "span": str(item.get("span") or ""),
-                "thumb": str(item.get("thumb") or ""),
-                "progress": float(item.get("progress") or 0.0),
-            }
-            for item in cur_acts[:6]
-        ]
-        while len(highlights) < 6:
-            highlights.append({"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0})
+        highlights = enriched.get("highlights")
+        if not isinstance(highlights, list) or len(highlights) != 6:
+            highlights = [
+                {
+                    "name": str(item.get("name") or ""),
+                    "full_name": str(item.get("full_name") or item.get("name") or ""),
+                    "kind": str(item.get("kind") or ""),
+                    "span": str(item.get("span") or ""),
+                    "thumb": str(item.get("thumb") or ""),
+                    "progress": float(item.get("progress") or 0.0),
+                }
+                for item in cur_acts[:6]
+            ]
+            while len(highlights) < 6:
+                highlights.append(
+                    {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
+                )
 
+        phases = list(snap.get("phases") or [])
+        daily_res = snap.get("daily_resources") if isinstance(snap.get("daily_resources"), dict) else _daily_resources()
+        status = self._webui_status_payload()
         return {
             "updated": str(snap.get("updated") or ""),
+            "loading": False,
             "activities": {
                 "current": cur_acts,
                 "upcoming": list(acts.get("upcoming") or []),
@@ -3270,6 +3640,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "ended": list(bans.get("ended") or []),
             },
             "permanent": list(perm or []),
+            "daily_resources": daily_res,
+            "retention": snap.get("retention") if isinstance(snap.get("retention"), dict) else self._retention_dict(),
+            "avatars": avatars,
             "highlights": highlights,
             "stats": {
                 "current": len(cur_acts),
@@ -3277,9 +3650,148 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "ended": len(acts.get("ended") or []),
                 "banners": len(bans.get("current") or []),
                 "permanent": len(perm or []),
+                "permanent_recent": len(perm_recent or []),
+                "permanent_regular": len(perm_regular or []),
+                "phases": len(phases),
             },
-            "phases": list(snap.get("phases") or []),
+            "phases": phases,
+            "sync_status": status["sync"],
+            "refresh_status": status["refresh"],
+            "last_sync_ts": status["last_sync_ts"],
+            "last_sync_ago": status["last_sync_ago"],
         }
+
+    @API(
+        "arknights_calendar",
+        description="版本日历数据：进行中/即将开启/刚结束的活动、常驻更新与常驻玩法、当日资源本、内容节点与官方卡池海报",
+        version="1",
+    )
+    async def api_calendar(self, refresh: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        """给插件 WebUI 页面（webui/calendar.html）用的数据接口（内置超时保护，绝不触发宿主 504）。"""
+        if refresh:
+            # 兼容旧前端直接传 refresh=True：走后台异步刷新并最多等待 4.5s，超时前平稳返回
+            task = self._ensure_webui_refresh_task()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=4.5)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                pass
+
+        # 读缓存快照：冷启动时最多等 5.0s，超时转后台拉取并先返回 loading 态
+        cal_obj = self.svc.calendar
+        has_warm_cache = (
+            cal_obj._read_disk("activities_v2", cal_obj.ttl) is not None
+            and cal_obj._read_disk("banners_v2", cal_obj.ttl) is not None
+        )
+        if not has_warm_cache:
+            task = self._ensure_webui_refresh_task()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            except asyncio.TimeoutError:
+                # 仍在拉取：若磁盘有旧快照则先展示旧数据，否则返回 loading 占位让前端轮询
+                has_stale = cal_obj._read_disk("activities_v2", None) is not None
+                if not has_stale:
+                    return self._empty_calendar_payload(loading=True)
+            except Exception:
+                pass
+
+        try:
+            snap = await asyncio.wait_for(self._run(self.svc.calendar_snapshot, False), timeout=5.5)
+        except Exception as exc:
+            self.ctx.logger.warning("WebUI 日历数据获取失败：%s", exc)
+            return self._empty_calendar_payload(loading=bool(self._webui_refresh_state.get("running")))
+        if not isinstance(snap, dict):
+            return self._empty_calendar_payload()
+        return await self._build_calendar_payload(snap, asset_timeout=3.5 if refresh else 5.0)
+
+    @API(
+        "arknights_calendar_refresh",
+        description="非阻塞强制刷新版本日历：快速完成直接返回新快照，耗时较长时转后台执行避免超时",
+        version="1",
+    )
+    async def api_calendar_refresh(self, **kwargs: Any) -> Dict[str, Any]:
+        task = self._ensure_webui_refresh_task()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=4.5)
+        except asyncio.TimeoutError:
+            return {
+                "done": False,
+                "running": True,
+                "status": self._webui_status_payload(),
+            }
+        except Exception:
+            pass
+
+        status = self._webui_status_payload()
+        if status["refresh"].get("state") == "error":
+            return {
+                "done": True,
+                "running": False,
+                "ok": False,
+                "error": status["refresh"].get("error") or "强制刷新失败",
+                "status": status,
+            }
+        data = await self.api_calendar(refresh=False)
+        return {
+            "done": True,
+            "running": False,
+            "ok": True,
+            "data": data,
+            "status": self._webui_status_payload(),
+        }
+
+    @API(
+        "arknights_sync",
+        description="非阻塞触发全量数据同步（PRTS 干员/敌人/材料索引、一图流、企鹅物流、公招与版本日历）",
+        version="1",
+    )
+    async def api_sync(self, **kwargs: Any) -> Dict[str, Any]:
+        already_running = bool(self._webui_sync_task is not None and not self._webui_sync_task.done())
+        self._ensure_webui_sync_task()
+        return {
+            "started": not already_running,
+            "running": True,
+            "status": self._webui_status_payload(),
+        }
+
+    @API(
+        "arknights_sync_status",
+        description="查询版本日历强制刷新与全量数据同步的后台执行进度（瞬时响应）",
+        version="1",
+    )
+    async def api_sync_status(self, **kwargs: Any) -> Dict[str, Any]:
+        return self._webui_status_payload()
+
+    @API(
+        "arknights_calendar_media",
+        description="按批次获取版本日历官方高清原图海报（card 卡片超清 / modal 弹窗原画，严格控在 512 KiB 内）",
+        version="1",
+    )
+    async def api_calendar_media(
+        self,
+        files: str = "",
+        mode: str = "card",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        mode_norm = "modal" if str(mode or "") == "modal" else "card"
+        raw_list = [line.strip() for line in str(files or "").splitlines() if line.strip()]
+        if not raw_list:
+            return {"items": {}, "mode": mode_norm, "missing": []}
+        try:
+            return await asyncio.wait_for(
+                self._run(
+                    lambda: self.svc.calendar_media_batch(
+                        raw_list,
+                        mode=mode_norm,
+                        timeout=6.5,
+                    )
+                ),
+                timeout=8.5,
+            )
+        except Exception as exc:
+            self.ctx.logger.warning("WebUI 高清海报拉取失败 mode=%s: %s", mode_norm, exc)
+            return {"items": {}, "mode": mode_norm, "missing": raw_list}
 
 
 def create_plugin() -> MaiBotPlugin:

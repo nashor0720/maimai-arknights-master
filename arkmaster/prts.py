@@ -138,6 +138,12 @@ class Prts:
                     blob = json.load(fh)
                 blob_ts = float(blob.get("ts", 0) or 0.0)
                 if allow_stale or now - blob_ts <= eff_ttl:
+                    try:
+                        st = os.stat(path)
+                        if now - st.st_mtime >= 86400.0:
+                            os.utime(path, None)
+                    except OSError:
+                        pass
                     with self._lock:
                         self._mem[key] = blob["data"]
                         self._mem_ts[key] = blob_ts
@@ -145,6 +151,43 @@ class Prts:
             except Exception:
                 pass
         return None
+
+    def prune_cache(self, max_age_days: int = 30) -> Dict[str, int]:
+        """清理长期未命中的 PRTS 磁盘缓存（如按日轮换的 ask 查询与过季活动页面）。"""
+        if not self.cache_dir:
+            return {"removed_files": 0, "freed_bytes": 0}
+        prts_root = os.path.join(self.cache_dir, "prts")
+        if not os.path.isdir(prts_root):
+            return {"removed_files": 0, "freed_bytes": 0}
+        now = time.time()
+        cutoff = now - max(max(1, int(max_age_days)) * 86400.0, float(self.ttl or 0) * 2.0)
+        tmp_cutoff = now - 3600.0
+        removed = 0
+        freed = 0
+        for root_dir, _dirs, files in os.walk(prts_root):
+            for fname in files:
+                fpath = os.path.join(root_dir, fname)
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    continue
+                if ".tmp." in fname:
+                    if st.st_mtime < tmp_cutoff:
+                        try:
+                            os.remove(fpath)
+                            removed += 1
+                            freed += st.st_size
+                        except OSError:
+                            pass
+                    continue
+                if fname.endswith(".json") and st.st_mtime < cutoff:
+                    try:
+                        os.remove(fpath)
+                        removed += 1
+                        freed += st.st_size
+                    except OSError:
+                        pass
+        return {"removed_files": removed, "freed_bytes": freed}
 
     def _cache_write(self, key: str, data: Any) -> None:
         now = time.time()

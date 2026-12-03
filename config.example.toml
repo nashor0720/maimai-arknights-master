@@ -5,7 +5,7 @@
 # 总开关
 enabled = true
 # 配置版本号，请勿手动改小
-config_version = "2.6.6"
+config_version = "2.6.7"
 
 [basic]
 # 指令前缀（可配多个，大小写不敏感；留空则只走自然语言）
@@ -42,6 +42,20 @@ sample_size = 300
 min_samples = 30
 # 刷材料推荐是否包含当期活动关
 include_event_stages = true
+
+[calendar]
+# 活动内容更新节点中「已开放」条目的保留天数（默认 3 天，0 表示开启后不保留）
+phase_opened_days = 3
+# 活动内容更新节点提前预告的天数（默认 30 天）
+phase_upcoming_days = 30
+# 常驻玩法更新后在「常驻近期更新」板块的保留天数（默认 7 天，满期自动移回常驻板块；0 表示全部直接放常驻）
+permanent_recent_days = 7
+# 近期已结束的活动与卡池保留天数（默认 14 天，0 表示隐藏往期）
+recent_ended_days = 14
+# 过季活动与卡池高清海报缓存保留天数（默认 30 天，自动清理）
+poster_cache_days = 30
+# 常规未访问图片缓存保留天数（默认 90 天，自动淘汰）
+asset_cache_days = 90
 
 [sync]
 # 后台定时刷新缓存

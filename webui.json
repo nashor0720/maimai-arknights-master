@@ -8,7 +8,7 @@
     {
       "id": "calendar",
       "title": "版本日历",
-      "description": "明日方舟活动、内容更新节点、常驻玩法与卡池总览，支持一键强制刷新与 60 秒自动同步。",
+      "description": "明日方舟版本活动、官方寻访卡池海报、内容更新节点与常驻玩法总览，支持渐进式高清原图加载、后台非阻塞强制刷新与一键同步全量数据。",
       "icon": "chart",
       "mode": "custom",
       "entry": "webui/calendar.html",
@@ -16,11 +16,34 @@
         "cal": {
           "api": "arknights_calendar",
           "version": "1"
+        },
+        "sync_status": {
+          "api": "arknights_sync_status",
+          "version": "1"
+        },
+        "media": {
+          "api": "arknights_calendar_media",
+          "version": "1",
+          "parameters": {
+            "files": {
+              "type": "string",
+              "required": true,
+              "max_length": 1500
+            },
+            "mode": {
+              "type": "string",
+              "required": false,
+              "choices": [
+                "card",
+                "modal"
+              ]
+            }
+          }
         }
       },
       "actions": {
         "refresh": {
-          "api": "arknights_calendar",
+          "api": "arknights_calendar_refresh",
           "version": "1",
           "parameters": {
             "refresh": {
@@ -28,6 +51,10 @@
               "required": false
             }
           }
+        },
+        "sync": {
+          "api": "arknights_sync",
+          "version": "1"
         }
       }
     }

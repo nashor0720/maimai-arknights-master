@@ -90,18 +90,46 @@ class AssetStore(Assets):
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ark-assets")
 
     # ------------------------------------------------------------ 磁盘缓存
+    @staticmethod
+    def _touch_mtime(path: str, min_interval: float = 86400.0) -> None:
+        """节流更新缓存文件修改时间，为按最近使用时间清理过期资源提供依据。"""
+        try:
+            st = os.stat(path)
+            if time.time() - st.st_mtime >= min_interval:
+                os.utime(path, None)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _has_webp() -> bool:
+        try:
+            from PIL import features as _pil_features
+
+            return bool(_pil_features.check("webp"))
+        except Exception:
+            return False
+
     def _cache_file(self, key: str) -> Optional[str]:
         if not self.cache_dir:
             return None
         safe = hashlib.sha1(key.encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, safe[:2], safe + ".png")
 
+    def _poster_file(self, filename: str) -> Optional[str]:
+        if not self.cache_dir or not filename:
+            return None
+        safe = hashlib.sha1(f"poster:{filename}".encode("utf-8")).hexdigest()
+        ext = ".webp" if self._has_webp() else ".jpg"
+        return os.path.join(self.cache_dir, "posters", safe + ext)
+
     def _load_disk(self, key: str) -> Optional[Image.Image]:
         path = self._cache_file(key)
         if path and os.path.exists(path):
             try:
                 with Image.open(path) as im:
-                    return im.convert("RGBA")
+                    out = im.convert("RGBA")
+                self._touch_mtime(path)
+                return out
             except Exception:
                 try:
                     os.remove(path)
@@ -305,15 +333,245 @@ class AssetStore(Assets):
         *,
         allow_network: bool = True,
     ) -> Optional[Image.Image]:
-        """按 wiki 文件名取图（自动走缩略图，原图过大时也能拿到）。"""
+        """按 wiki 文件名取图（优先指定宽度缩略图，回退原图再回退 240px）。"""
         if not filename:
             return None
         name = filename.strip()
-        if name.lower().startswith("文件:"):
+        low = name.lower()
+        if low.startswith("文件:"):
             name = name[3:].strip()
+        elif low.startswith("file:"):
+            name = name[5:].strip()
         key = f"thumb:{width}:{name}"
-        urls = [media_path(name, width), media_path(name, 240), media_path(name)]
+        urls = [media_path(name, width), media_path(name), media_path(name, 240)]
         return self._get(key, urls, None, allow_network=allow_network)
+
+    @staticmethod
+    def _normalize_filename(filename: str) -> str:
+        name = (filename or "").strip()
+        low = name.lower()
+        if low.startswith("文件:"):
+            name = name[3:].strip()
+        elif low.startswith("file:"):
+            name = name[5:].strip()
+        return name
+
+    def poster(
+        self,
+        filename: str,
+        *,
+        allow_network: bool = True,
+    ) -> Optional[Image.Image]:
+        """拉取 PRTS 官方原图海报（活动预告/寻访卡池），以高画质 WebP 独立缓存在 ``posters/`` 目录。
+
+        与常规 ``thumb()`` 分目录存储，既能保持原图分辨率（1650×900 / 1560×500）且磁盘体积小 10 倍，
+        也便于定期按活动生命周期单独清理过期海报而不影响干员立绘缓存。
+        """
+        name = self._normalize_filename(filename)
+        if not name:
+            return None
+        key = f"poster:{name}"
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return None
+            hit = self._mem.get(key)
+            if hit is not None:
+                self._mem.move_to_end(key)
+                return hit
+            miss_ts = self._missing.get(key)
+            if miss_ts is not None:
+                if now - miss_ts < self._MISSING_TTL:
+                    return None
+                self._missing.pop(key, None)
+
+        path = self._poster_file(name)
+        img: Optional[Image.Image] = None
+        if path and os.path.exists(path):
+            try:
+                with Image.open(path) as im:
+                    img = im.convert("RGB")
+                self._touch_mtime(path)
+            except Exception:
+                img = None
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        if img is None:
+            if not allow_network:
+                return None
+            urls = [media_path(name), media_path(name, 1200), media_path(name, 640)]
+            deadline = time.monotonic() + 14.0
+            for url in urls:
+                if self._closed:
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 1.0:
+                    break
+                try:
+                    raw = net.fetch(url, timeout=max(3, int(min(10.0, rem))), retries=1)
+                    if self._closed:
+                        return None
+                    loaded = Image.open(io.BytesIO(raw))
+                    loaded.load()
+                    img = loaded.convert("RGB")
+                    if self._closed:
+                        img.close()
+                        return None
+                    if path:
+                        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+                        try:
+                            os.makedirs(os.path.dirname(path), exist_ok=True)
+                            if path.endswith(".webp"):
+                                img.save(tmp, format="WEBP", quality=92, method=4)
+                            else:
+                                img.save(tmp, format="JPEG", quality=92, optimize=True)
+                            os.replace(tmp, path)
+                        except Exception:
+                            try:
+                                if os.path.exists(tmp):
+                                    os.remove(tmp)
+                            except OSError:
+                                pass
+                    break
+                except Exception:
+                    img = None
+            if img is None:
+                with self._lock:
+                    if not self._closed:
+                        self._missing[key] = time.time()
+                return None
+
+        px = img.width * img.height
+        with self._lock:
+            if self._closed:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+                return None
+            old = self._mem.pop(key, None)
+            if old is not None:
+                self._mem_pixels = max(0, self._mem_pixels - old.width * old.height)
+            self._mem[key] = img
+            self._mem_pixels += px
+            self._mem.move_to_end(key)
+            while len(self._mem) > 1 and (
+                len(self._mem) > self._max_mem or self._mem_pixels > self._max_pixels
+            ):
+                _ek, evicted = self._mem.popitem(last=False)
+                self._mem_pixels = max(0, self._mem_pixels - evicted.width * evicted.height)
+        return img
+
+    def prune_disk(
+        self,
+        active_posters: Optional[Iterable[str]] = None,
+        *,
+        poster_ttl_days: int = 30,
+        asset_ttl_days: int = 90,
+        max_assets_mb: int = 300,
+    ) -> Dict[str, int]:
+        """清理过期海报、长期未访问图片与遗留临时文件，并按磁盘容量上限做 LRU 兜底。"""
+        if not self.cache_dir or not os.path.isdir(self.cache_dir):
+            return {"removed_files": 0, "freed_bytes": 0, "remaining_files": 0, "remaining_bytes": 0}
+
+        now = time.time()
+        poster_cutoff = now - max(1, int(poster_ttl_days)) * 86400
+        asset_cutoff = now - max(1, int(asset_ttl_days)) * 86400
+        tmp_cutoff = now - 3600
+        max_bytes = max(32, int(max_assets_mb)) * 1024 * 1024
+
+        protected_paths: set = set()
+        for raw_name in active_posters or ():
+            norm = self._normalize_filename(str(raw_name or ""))
+            p = self._poster_file(norm) if norm else None
+            if p:
+                protected_paths.add(os.path.abspath(p))
+
+        removed_files = 0
+        freed_bytes = 0
+        # (mtime, size, abs_path, is_protected)
+        survivors: list[Tuple[float, int, str, bool]] = []
+
+        def _scan_dir(folder: str, cutoff: float) -> None:
+            nonlocal removed_files, freed_bytes
+            if not os.path.isdir(folder):
+                return
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                return
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                abs_p = os.path.abspath(entry.path)
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                # 清理残留临时文件
+                if ".tmp." in entry.name:
+                    if st.st_mtime < tmp_cutoff:
+                        try:
+                            os.remove(abs_p)
+                            removed_files += 1
+                            freed_bytes += st.st_size
+                        except OSError:
+                            pass
+                    continue
+                is_prot = abs_p in protected_paths
+                if not is_prot and st.st_mtime < cutoff:
+                    try:
+                        os.remove(abs_p)
+                        removed_files += 1
+                        freed_bytes += st.st_size
+                        continue
+                    except OSError:
+                        pass
+                survivors.append((st.st_mtime, st.st_size, abs_p, is_prot))
+
+        # 1) 独立海报目录：按 poster_ttl_days（默认 30 天）自动淘汰已过季的活动/卡池海报
+        _scan_dir(os.path.join(self.cache_dir, "posters"), poster_cutoff)
+
+        # 2) 常规图片分桶目录（严格仅扫描两位十六进制目录 00~ff，绝不碰 prts/calendar 等数据目录）
+        try:
+            top_entries = list(os.scandir(self.cache_dir))
+        except OSError:
+            top_entries = []
+        for entry in top_entries:
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if len(name) == 2 and all(ch in "0123456789abcdefABCDEF" for ch in name):
+                _scan_dir(entry.path, asset_cutoff)
+
+        # 3) 总容量上限 LRU 保护：若仍超出 max_assets_mb，按最久未访问顺序清理至 85% 水位
+        total_bytes = sum(row[1] for row in survivors)
+        remaining_files = len(survivors)
+        if total_bytes > max_bytes:
+            target_bytes = int(max_bytes * 0.85)
+            evictable = [row for row in survivors if not row[3]]
+            evictable.sort(key=lambda row: row[0])
+            for _mt, size, abs_p, _prot in evictable:
+                if total_bytes <= target_bytes:
+                    break
+                try:
+                    os.remove(abs_p)
+                    removed_files += 1
+                    freed_bytes += size
+                    total_bytes -= size
+                    remaining_files -= 1
+                except OSError:
+                    pass
+
+        return {
+            "removed_files": removed_files,
+            "freed_bytes": freed_bytes,
+            "remaining_files": remaining_files,
+            "remaining_bytes": max(0, total_bytes),
+        }
 
     # ------------------------------------------------------------ 预热
     def prefetch_operator(self, op) -> None:
