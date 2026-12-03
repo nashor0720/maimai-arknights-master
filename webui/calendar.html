@@ -113,6 +113,61 @@
   --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.65);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --page-bg: #0c1018;
+    --page-dot: rgba(148, 163, 184, 0.06);
+
+    --hero-bg: #111827;
+    --hero-bg-2: #172033;
+    --hero-panel: rgba(255, 255, 255, 0.05);
+    --hero-border: rgba(148, 163, 184, 0.18);
+    --hero-text: #f1f5f9;
+    --hero-sub: #cbd5e1;
+    --hero-dim: #7f8ea6;
+
+    --card-bg: #141a26;
+    --card-elev: #192131;
+    --card-border: #253045;
+    --card-hover: #384a6b;
+    --sub-bg: #1a2232;
+    --sub-bg-2: #222c40;
+    --divider: #222d42;
+    --footer-bg: #141b28;
+
+    --title: #f1f5f9;
+    --text: #dce4f0;
+    --text-dim: #9aa7bd;
+    --text-faint: #6f7e98;
+
+    --accent: #38bdf8;
+    --accent-strong: #0ea5e9;
+    --accent-bg: rgba(56, 189, 248, 0.15);
+
+    --good: #34d399;
+    --good-bg: rgba(52, 211, 153, 0.15);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.16);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.16);
+    --blue: #60a5fa;
+    --blue-bg: rgba(96, 165, 250, 0.16);
+    --gold: #f59e0b;
+    --gold-bright: #fbbf24;
+    --gold-tx: #fcd34d;
+    --gold-bg: rgba(245, 158, 11, 0.17);
+    --purple: #a78bfa;
+    --purple-bg: rgba(167, 139, 250, 0.16);
+    --cyan: #22d3ee;
+    --cyan-bg: rgba(34, 211, 238, 0.16);
+    --weak: #7c899f;
+
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.42);
+    --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.65);
+  }
+}
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 html {
@@ -384,6 +439,13 @@ body {
 :root.dark .tab.active {
   background: var(--accent-strong);
   color: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) .tab.active {
+    background: var(--accent-strong);
+    color: #ffffff;
+  }
 }
 
 .tab-cnt {
@@ -2008,12 +2070,110 @@ body {
   var dismissedSyncFin = 0;
   var lastSyncFin = 0;
   var hdCardCache = {};
+  var hdCardOrder = [];
+  var hdCardBytes = 0;
   var hdModalCache = {};
+  var hdModalOrder = [];
+  var hdModalBytes = 0;
+  var HD_CARD_MAX_ITEMS = 24;
+  var HD_CARD_MAX_BYTES = 12 * 1024 * 1024;
+  var HD_MODAL_MAX_ITEMS = 8;
+  var HD_MODAL_MAX_BYTES = 6 * 1024 * 1024;
   var hdFailed = {};
   var hdQueueBusy = false;
   var hdQueueTimer = null;
   var activeModalFile = "";
   var showAllDaily = false;
+  var calReqSeq = 0;
+  var pendingReload = false;
+  var pendingReloadTimer = null;
+  var silentFailCount = 0;
+  var hostViewport = null;
+  var hostThemePinned = false;
+  var CALL_HOST_TIMEOUT_MS = 12000;
+  var MODAL_HD_MAX_RETRY = 40;
+
+  function applyTheme(mode) {
+    var root = document.documentElement;
+    if (!root || !root.classList) return;
+    if (mode === "dark") {
+      root.classList.add("dark");
+      root.classList.remove("light");
+    } else if (mode === "light") {
+      root.classList.remove("dark");
+      root.classList.add("light");
+    } else if (mode === "auto" || mode === "system") {
+      root.classList.remove("light");
+      var prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      root.classList.toggle("dark", prefersDark);
+    }
+  }
+
+  function initTheme() {
+    var root = document.documentElement;
+    if (!root || !root.classList) return;
+    if (root.classList.contains("dark") || root.classList.contains("light")) {
+      hostThemePinned = true;
+      return;
+    }
+    if (window.matchMedia) {
+      var mq = window.matchMedia("(prefers-color-scheme: dark)");
+      if (mq && mq.matches) {
+        root.classList.add("dark");
+      }
+      var onChange = function (e) {
+        if (!hostThemePinned && document.documentElement && document.documentElement.classList) {
+          document.documentElement.classList.toggle("dark", !!(e && e.matches));
+        }
+      };
+      if (mq && mq.addEventListener) {
+        mq.addEventListener("change", onChange);
+      } else if (mq && mq.addListener) {
+        mq.addListener(onChange);
+      }
+    }
+  }
+
+  function putHdCache(kind, key, url) {
+    if (!key || !url) return;
+    var cache = kind === "modal" ? hdModalCache : hdCardCache;
+    var order = kind === "modal" ? hdModalOrder : hdCardOrder;
+    var maxItems = kind === "modal" ? HD_MODAL_MAX_ITEMS : HD_CARD_MAX_ITEMS;
+    var maxBytes = kind === "modal" ? HD_MODAL_MAX_BYTES : HD_CARD_MAX_BYTES;
+    var bytes = kind === "modal" ? hdModalBytes : hdCardBytes;
+    var newLen = String(url).length;
+
+    if (Object.prototype.hasOwnProperty.call(cache, key)) {
+      bytes -= String(cache[key] || "").length;
+      var prevIdx = order.indexOf(key);
+      if (prevIdx >= 0) order.splice(prevIdx, 1);
+    }
+    cache[key] = url;
+    order.push(key);
+    bytes += newLen;
+
+    while (order.length > 1 && (order.length > maxItems || bytes > maxBytes)) {
+      var oldest = order.shift();
+      if (Object.prototype.hasOwnProperty.call(cache, oldest)) {
+        bytes -= String(cache[oldest] || "").length;
+        delete cache[oldest];
+      }
+    }
+    if (bytes < 0) bytes = 0;
+    if (kind === "modal") {
+      hdModalBytes = bytes;
+    } else {
+      hdCardBytes = bytes;
+    }
+  }
+
+  function updateFooterStaleHint() {
+    var el = document.getElementById("footerStamp");
+    if (!el) return;
+    if (state && state.updated) {
+      el.textContent = "快照时间 " + state.updated + " · 自动更新暂不可用";
+    }
+  }
 
   var KIND_SHORT = {
     "支线故事": "支线故事", "故事集": "故事集", "登录活动": "签到活动",
@@ -2287,9 +2447,10 @@ body {
     var title = item.display_name || item.calendar_name || item.name || "—";
 
     var fn = String(item.image || "").trim();
+    var posterTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
     var posterSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.banner_img || "";
     var posterHtml = posterSrc
-      ? '<img class="banner-poster-img" data-poster-file="' + esc(fn) + '" src="' + esc(posterSrc) + '" alt="' + esc(title) + '" />'
+      ? '<img class="banner-poster-img" data-poster-file="' + esc(fn) + '" data-poster-tier="' + posterTier + '" src="' + esc(posterSrc) + '" alt="' + esc(title) + '" />'
       : '<div class="banner-poster-fallback" data-poster-box="' + esc(fn) + '" data-poster-cls="banner-poster-img"><div class="fb-series">' + esc(series) + '</div><div class="fb-name">' + esc(item.calendar_name || item.name || "寻访卡池") + "</div></div>";
 
     var progHtml = "";
@@ -2430,16 +2591,20 @@ body {
     var pct = (!opts.perm && typeof item.progress === "number") ? Math.max(0, Math.min(100, item.progress)) : null;
 
     var fn = String(item.image || "").trim();
+    var mediaTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
     var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
     var media = mediaSrc
-      ? '<img data-poster-file="' + esc(fn) + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
+      ? '<img data-poster-file="' + esc(fn) + '" data-poster-tier="' + mediaTier + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
       : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
 
     var spanLine = "";
     var extraHtml = "";
     if (opts.perm) {
       var updDate = item.updated ? item.updated.slice(0, 10) : "";
-      spanLine = (opts.permMode === "recent" ? ("更新于 " + updDate) : ("周期：" + (item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""))) +
+      var permSpanText = opts.permMode === "recent"
+        ? ("更新于 " + updDate)
+        : ("周期：" + (item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""));
+      spanLine = esc(permSpanText) +
         (item.new_season ? ' <span class="pill pill-good" style="margin-left:6px">新主题</span>' : "");
       if (opts.permMode === "recent") {
         extraHtml = renderPermUpdateBlock(item);
@@ -2490,9 +2655,10 @@ body {
       : (urgent ? "cd-urgent" : ("cd-" + status));
 
     var fn = String(item.image || "").trim();
+    var mediaTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
     var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
     var media = mediaSrc
-      ? '<img data-poster-file="' + esc(fn) + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
+      ? '<img data-poster-file="' + esc(fn) + '" data-poster-tier="' + mediaTier + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
       : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
 
     var metaHtml = "";
@@ -2770,6 +2936,10 @@ body {
     var rootStyle = document.documentElement.style;
     var rawTop = parseFloat(rootStyle.getPropertyValue("--maibot-viewport-top"));
     var rawH = parseFloat(rootStyle.getPropertyValue("--maibot-viewport-height"));
+    if (hostViewport && hostViewport.height > 80) {
+      rawTop = hostViewport.top;
+      rawH = hostViewport.height;
+    }
     var docH = Math.max(
       Math.ceil(document.body.getBoundingClientRect().height || 0),
       document.documentElement.clientHeight || 0
@@ -2787,15 +2957,21 @@ body {
       return;
     }
 
-    // 兜底：若宿主尚未发送首帧 viewport 事件且处于高 iframe 中，按点击卡片中心对齐
-    if (window.parent && window.parent !== window && triggerEl && triggerEl.getBoundingClientRect) {
-      var rect = triggerEl.getBoundingClientRect();
-      var estH = Math.min(720, Math.max(360, docH));
-      var centerY = rect.top + rect.height / 2;
-      var top = Math.max(0, Math.min(docH - estH, centerY - estH / 2));
-      stage.style.setProperty("--modal-top", top + "px");
-      stage.style.setProperty("--modal-height", estH + "px");
-      return;
+    // 兜底：若宿主尚未发送首帧 viewport 事件且处于高 iframe 中，按点击卡片中心对齐（先确认节点仍在 DOM 内）
+    if (window.parent && window.parent !== window && triggerEl) {
+      if (document.contains(triggerEl) && triggerEl.getBoundingClientRect) {
+        var rect = triggerEl.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          var estH = Math.min(720, Math.max(360, docH));
+          var centerY = rect.top + rect.height / 2;
+          var top = Math.max(0, Math.min(docH - estH, centerY - estH / 2));
+          stage.style.setProperty("--modal-top", top + "px");
+          stage.style.setProperty("--modal-height", estH + "px");
+          return;
+        }
+      } else if (triggerEl === activeTriggerEl) {
+        activeTriggerEl = null;
+      }
     }
 
     // 独立浏览器窗口：position:fixed 默认就是当前视口
@@ -2952,21 +3128,58 @@ body {
     }
     var acts = state.activities || {};
     var bans = state.banners || {};
-    pushList(acts.current);
-    pushList(bans.current);
-    pushList(bans.upcoming);
-    pushList(acts.upcoming);
-    pushList(state.permanent);
-    pushList(acts.ended);
-    pushList(bans.ended);
+    var permRecent = state.permanent_recent || [];
+    var permRegular = state.permanent_regular || [];
+    var permList = (permRecent.length || permRegular.length)
+      ? permRecent.concat(permRegular)
+      : (state.permanent || []);
+
+    if (currentTab === "banners") {
+      pushList(bans.current);
+      pushList(bans.upcoming);
+      pushList(bans.ended);
+    } else if (currentTab === "acts") {
+      pushList(acts.current);
+      pushList(acts.upcoming);
+    } else if (currentTab === "perm") {
+      pushList(permList);
+    } else if (currentTab === "phases") {
+      // 内容更新节点无海报
+    } else if (currentTab === "archive") {
+      pushList(acts.ended);
+      pushList(bans.ended);
+    } else {
+      // 总览页仅优先拉取活跃与常驻海报，避免首屏全量拉取往期归档
+      pushList(acts.current);
+      pushList(bans.current);
+      pushList(bans.upcoming);
+      pushList(acts.upcoming);
+      pushList(permList);
+    }
     return ordered;
   }
 
-  function applyPosterToDom(fn, url) {
+  var HD_MAX_RETRY = 3;
+  var HD_RETRY_BACKOFF = [5000, 15000, 45000];
+
+  function markHdFailed(fn) {
+    if (!fn) return;
+    var prev = hdFailed[fn];
+    var count = (prev && prev.count ? prev.count : 0) + 1;
+    var waitMs = HD_RETRY_BACKOFF[Math.min(count - 1, HD_RETRY_BACKOFF.length - 1)];
+    hdFailed[fn] = { count: count, nextAt: Date.now() + waitMs };
+  }
+
+  function applyPosterToDom(fn, url, tier) {
     if (!fn || !url) return;
+    var nextTier = typeof tier === "number" ? tier : 1;
     document.querySelectorAll("img[data-poster-file]").forEach(function (img) {
       if (img.getAttribute("data-poster-file") === fn) {
-        img.src = url;
+        var curTier = parseInt(img.getAttribute("data-poster-tier") || "0", 10) || 0;
+        if (nextTier >= curTier) {
+          img.src = url;
+          img.setAttribute("data-poster-tier", String(nextTier));
+        }
       }
     });
     document.querySelectorAll("[data-poster-box]").forEach(function (box) {
@@ -2975,6 +3188,7 @@ body {
         var cls = box.getAttribute("data-poster-cls") || "";
         if (cls) img.className = cls;
         img.setAttribute("data-poster-file", fn);
+        img.setAttribute("data-poster-tier", String(nextTier));
         img.src = url;
         img.alt = "";
         box.parentNode.replaceChild(img, box);
@@ -3001,14 +3215,28 @@ body {
     }
     var all = collectPosterFiles();
     var todo = [];
+    var nowMs = Date.now();
+    var minRetryWait = Infinity;
     for (var i = 0; i < all.length; i++) {
       var fn = all[i];
-      if (!hdCardCache[fn] && !hdModalCache[fn] && !hdFailed[fn]) {
-        todo.push(fn);
-        if (todo.length >= 2) break;
+      if (hdCardCache[fn] || hdModalCache[fn]) continue;
+      var failInfo = hdFailed[fn];
+      if (failInfo) {
+        if (failInfo.count >= HD_MAX_RETRY) continue;
+        if (nowMs < failInfo.nextAt) {
+          minRetryWait = Math.min(minRetryWait, failInfo.nextAt - nowMs);
+          continue;
+        }
       }
+      todo.push(fn);
+      if (todo.length >= 2) break;
     }
-    if (!todo.length) return;
+    if (!todo.length) {
+      if (minRetryWait < Infinity) {
+        scheduleHdUpgrade(Math.max(500, minRetryWait));
+      }
+      return;
+    }
 
     hdQueueBusy = true;
     callHost("query", "media", { files: todo.join("\n"), mode: "card" }).then(function (res) {
@@ -3016,23 +3244,30 @@ body {
       var got = 0;
       for (var k in items) {
         if (Object.prototype.hasOwnProperty.call(items, k) && items[k]) {
-          hdCardCache[k] = items[k];
-          applyPosterToDom(k, items[k]);
+          delete hdFailed[k];
           got += 1;
+          // 弹窗已拿到 1560px 原图时只升不降，绝不用 1040px card 图覆盖
+          if (hdModalCache[k]) continue;
+          putHdCache("card", k, items[k]);
+          applyPosterToDom(k, items[k], 1);
         }
       }
       var miss = (res && res.missing) || [];
+      var marked = {};
       for (var j = 0; j < miss.length; j++) {
-        hdFailed[miss[j]] = (hdFailed[miss[j]] || 0) + 1;
+        markHdFailed(miss[j]);
+        marked[miss[j]] = true;
       }
       if (!got) {
         for (var m = 0; m < todo.length; m++) {
-          hdFailed[todo[m]] = (hdFailed[todo[m]] || 0) + 1;
+          if (!marked[todo[m]]) {
+            markHdFailed(todo[m]);
+          }
         }
       }
     }).catch(function () {
       for (var m = 0; m < todo.length; m++) {
-        hdFailed[todo[m]] = (hdFailed[todo[m]] || 0) + 1;
+        markHdFailed(todo[m]);
       }
     }).then(function () {
       hdQueueBusy = false;
@@ -3040,22 +3275,29 @@ body {
     });
   }
 
-  function upgradeModalPoster(fn) {
+  function upgradeModalPoster(fn, attempt) {
+    attempt = attempt || 0;
     if (!fn || hdModalCache[fn] || !window.maibot) return;
     if (inflight >= 2) {
+      if (attempt >= MODAL_HD_MAX_RETRY) {
+        if (activeModalFile === fn) {
+          var limitBadge = document.getElementById("modalHdBadge");
+          if (limitBadge) limitBadge.classList.add("done");
+        }
+        return;
+      }
       setTimeout(function () {
-        if (activeModalFile === fn) upgradeModalPoster(fn);
+        if (activeModalFile === fn) upgradeModalPoster(fn, attempt + 1);
       }, 260);
       return;
     }
     callHost("query", "media", { files: fn, mode: "modal" }).then(function (res) {
       var url = res && res.items && res.items[fn];
       if (url) {
-        hdModalCache[fn] = url;
-        if (!hdCardCache[fn]) {
-          hdCardCache[fn] = url;
-          applyPosterToDom(fn, url);
-        }
+        delete hdFailed[fn];
+        putHdCache("modal", fn, url);
+        putHdCache("card", fn, url);
+        applyPosterToDom(fn, url, 2);
         if (activeModalFile === fn) {
           var img = document.getElementById("modalPosterImg");
           if (img) img.src = url;
@@ -3071,21 +3313,63 @@ body {
     });
   }
 
-  /* ── 后端通信与非阻塞状态轮询（严格限流避免宿主 429） ───────── */
+  function drainPendingReload() {
+    if (!pendingReload || loadingCal || inflight >= 2 || pendingReloadTimer) return;
+    pendingReload = false;
+    pendingReloadTimer = setTimeout(function () {
+      pendingReloadTimer = null;
+      loadCalendar(true);
+    }, 60);
+  }
+
+  /* ── 后端通信与非阻塞状态轮询（严格限流 + 超时保护避免永久降级） ── */
   function callHost(kind, name, args) {
     if (!window.maibot) {
       return Promise.reject(new Error("未检测到 MaiBot WebUI 运行环境（window.maibot 不可用）。"));
     }
+    if (inflight >= 2) {
+      return Promise.reject(new Error("当前在途请求繁忙，请稍候再试"));
+    }
     inflight += 1;
-    var p = kind === "action"
-      ? window.maibot.action(name, args || {})
-      : window.maibot.query(name, args || {});
-    return p.then(function (res) {
-      inflight = Math.max(0, inflight - 1);
-      return res;
-    }, function (err) {
-      inflight = Math.max(0, inflight - 1);
-      throw err;
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        inflight = Math.max(0, inflight - 1);
+        drainPendingReload();
+        reject(new Error("宿主请求超时（" + Math.round(CALL_HOST_TIMEOUT_MS / 1000) + "s）"));
+      }, CALL_HOST_TIMEOUT_MS);
+
+      function finish(isErr, val) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        inflight = Math.max(0, inflight - 1);
+        if (isErr) {
+          reject(val);
+        } else {
+          resolve(val);
+        }
+        drainPendingReload();
+      }
+
+      var p;
+      try {
+        p = Promise.resolve(
+          kind === "action"
+            ? window.maibot.action(name, args || {})
+            : window.maibot.query(name, args || {})
+        );
+      } catch (syncErr) {
+        finish(true, syncErr);
+        return;
+      }
+      p.then(function (res) {
+        finish(false, res);
+      }, function (err) {
+        finish(true, err);
+      });
     });
   }
 
@@ -3108,12 +3392,13 @@ body {
       renderProgressDrawer(status);
     }
 
-    // 后台刷新或同步刚刚完成 → 自动拉取最新日历并弹出提示
+    // 后台刷新或同步刚刚完成 → 清空海报失败退避并拉取最新日历
     if (wasRef && !refreshRunning) {
       if (ref.state === "error") {
         showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
       } else {
         showToast("版本日历已强制刷新（" + (ref.elapsed || 0) + "s）", "");
+        hdFailed = {};
         loadCalendar(true);
       }
     }
@@ -3122,9 +3407,11 @@ body {
         showToast("全量同步失败：" + (syn.error || "请稍后再试"), "error");
       } else if (syn.state === "warn") {
         showToast("全量同步完成，部分数据源存在警告", "warn");
+        hdFailed = {};
         loadCalendar(true);
       } else {
         showToast("全部数据源已同步完成（" + (syn.elapsed || 0) + "s）", "");
+        hdFailed = {};
         loadCalendar(true);
       }
     }
@@ -3158,38 +3445,99 @@ body {
       updateActionButtons();
       return;
     }
-    if (loadingCal || inflight >= 2) return;
+    if (loadingCal || inflight >= 2) {
+      pendingReload = true;
+      if (!silent) {
+        showToast("当前请求繁忙，稍后将自动重试", "warn");
+      }
+      return;
+    }
     if (!silent) setError("");
+    pendingReload = false;
     loadingCal = true;
     updateActionButtons();
 
+    var reqSeq = ++calReqSeq;
+    var prevUpdated = (state && state.updated) ? String(state.updated) : "";
     callHost("query", "cal", {}).then(function (data) {
+      if (reqSeq !== calReqSeq) return;
+      var nextUpdated = (data && data.updated) ? String(data.updated) : "";
+      var isEmptyLoading = !!(data && data.loading && !nextUpdated);
+      if (isEmptyLoading && state && state.updated) {
+        applyStatus({
+          refresh: (data && data.refresh_status) || { running: true },
+          sync: (data && data.sync_status) || {},
+          last_sync_ago: data && data.last_sync_ago
+        });
+        if (!refreshRunning) {
+          refreshRunning = true;
+          updateActionButtons();
+          schedulePoll();
+        }
+        return;
+      }
+      var isDegraded = !!(data && (data.degraded || (!nextUpdated && !data.loading)));
+      // 降级空载荷绝不覆盖已有正常快照（防止 60s 静默轮询超时把整页洗白）
+      if (isDegraded && state && state.updated) {
+        silentFailCount += 1;
+        applyStatus({
+          refresh: (data && data.refresh_status) || {},
+          sync: (data && data.sync_status) || {},
+          last_sync_ago: data && data.last_sync_ago
+        });
+        if (!silent) {
+          showToast("版本日历更新超时，已保留当前快照", "warn");
+        } else if (silentFailCount >= 2) {
+          updateFooterStaleHint();
+        }
+        return;
+      }
+
+      silentFailCount = 0;
       state = data;
+      // 仅在非静默拉取或快照版本变更时清零失败退避，避免 60s 例行轮询架空重试上限
+      if (data && !data.loading && !isDegraded && (!silent || (nextUpdated && nextUpdated !== prevUpdated))) {
+        hdFailed = {};
+      }
       render();
+      if (isDegraded && !silent) {
+        setError("拉取版本日历超时或数据源暂不可用，请稍后点击「强制刷新」重试。");
+      }
       applyStatus({
-        refresh: data.refresh_status || {},
-        sync: data.sync_status || {},
-        last_sync_ago: data.last_sync_ago
+        refresh: (data && data.refresh_status) || {},
+        sync: (data && data.sync_status) || {},
+        last_sync_ago: data && data.last_sync_ago
       });
-      if (data.loading && !refreshRunning) {
+      if (data && data.loading && !refreshRunning) {
         refreshRunning = true;
         updateActionButtons();
         schedulePoll();
-      } else {
+      } else if (!isDegraded) {
         scheduleHdUpgrade(80);
       }
     }).catch(function (err) {
+      if (reqSeq !== calReqSeq) return;
       if (!silent) {
         setError("拉取版本日历失败：" + ((err && err.message) || String(err)));
+      } else {
+        silentFailCount += 1;
+        if (silentFailCount >= 2) {
+          updateFooterStaleHint();
+        }
       }
     }).then(function () {
       loadingCal = false;
       updateActionButtons();
+      drainPendingReload();
     });
   }
 
   function triggerForceRefresh() {
     if (refreshRunning || loadingCal) return;
+    if (inflight >= 2) {
+      showToast("当前请求繁忙，请稍候再点强制刷新", "warn");
+      return;
+    }
     setError("");
     refreshRunning = true;
     updateActionButtons();
@@ -3197,8 +3545,19 @@ body {
 
     callHost("action", "refresh", {}).then(function (res) {
       if (res && res.done && res.ok && res.data) {
+        var resUpdated = res.data.updated ? String(res.data.updated) : "";
+        var resDegraded = !!(res.data.degraded || (!resUpdated && !res.data.loading));
         refreshRunning = false;
+        if (resDegraded && state && state.updated) {
+          updateActionButtons();
+          document.getElementById("progressDrawer").classList.remove("open");
+          showToast("强制刷新超时，已保留当前快照", "warn");
+          return;
+        }
+        calReqSeq += 1;
+        silentFailCount = 0;
         state = res.data;
+        hdFailed = {};
         render();
         document.getElementById("progressDrawer").classList.remove("open");
         var el = res.status && res.status.refresh && res.status.refresh.elapsed;
@@ -3225,6 +3584,10 @@ body {
 
   function triggerFullSync() {
     if (syncRunning) return;
+    if (inflight >= 2) {
+      showToast("当前请求繁忙，请稍候再点全量同步", "warn");
+      return;
+    }
     setError("");
     syncRunning = true;
     updateActionButtons();
@@ -3255,6 +3618,7 @@ body {
       t.classList.toggle("active", t.getAttribute("data-tab") === tab);
     });
     render();
+    scheduleHdUpgrade(80);
   }
 
   document.getElementById("tabBar").addEventListener("click", function (e) {
@@ -3285,9 +3649,36 @@ body {
     if (e.key === "Escape") closeModal();
   });
 
-  // 宿主滚动发送 viewport 消息或窗口尺寸变化时，如果弹窗开着则实时重算居中位置
+  // 宿主发送主题切换 / 滚动 viewport 消息或窗口尺寸变化时实时同步
   window.addEventListener("message", function (ev) {
-    if (ev && ev.data && ev.data.type === "viewport") {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (
+      msg.type === "theme" ||
+      msg.theme === "dark" ||
+      msg.theme === "light" ||
+      msg.theme === "auto" ||
+      msg.theme === "system"
+    ) {
+      var nextTheme = msg.theme || msg.mode || (msg.dark === true ? "dark" : (msg.dark === false ? "light" : ""));
+      if (nextTheme === "dark" || nextTheme === "light") {
+        hostThemePinned = true;
+        applyTheme(nextTheme);
+      } else if (nextTheme === "auto" || nextTheme === "system") {
+        hostThemePinned = false;
+        applyTheme("auto");
+      }
+    }
+    if (msg.type === "viewport") {
+      var rawTop = msg.top != null ? msg.top : msg.scrollTop;
+      var rawH = msg.height != null ? msg.height : msg.viewportHeight;
+      var parsedTop = parseFloat(rawTop);
+      var parsedH = parseFloat(rawH);
+      if (!isNaN(parsedH) && parsedH > 80) {
+        hostViewport = { top: isNaN(parsedTop) ? 0 : parsedTop, height: parsedH };
+      } else {
+        hostViewport = null;
+      }
       if (document.getElementById("modalMask").classList.contains("open")) {
         requestAnimationFrame(function () { syncModalViewport(activeTriggerEl); });
       }
@@ -3299,9 +3690,11 @@ body {
     }
   });
 
+  initTheme();
   loadCalendar(false);
   setInterval(function () {
-    if (!loadingCal && !refreshRunning && !syncRunning && document.visibilityState !== "hidden") {
+    var modalOpen = document.getElementById("modalMask").classList.contains("open");
+    if (!loadingCal && !refreshRunning && !syncRunning && !modalOpen && document.visibilityState !== "hidden") {
       loadCalendar(true);
     }
   }, 60000);

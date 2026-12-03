@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -20,10 +21,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .net import HttpError, atomic_write_text
 from .prts import Prts, PrtsError
+
+_LOG = logging.getLogger(__name__)
 
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -31,6 +34,12 @@ ACTIVITY_PAGE = "活动一览"
 BANNER_PAGE = "卡池一览/限时寻访"
 # 主页面里还有常驻标准寻访 / 常驻中坚寻访&中坚甄选 / 新人特惠寻访
 BANNER_PAGE_ALL = "卡池一览"
+# PRTS 官方维护的国服基础排期（含资源关卡全开起止 cndlystart / cndlyend）
+GAMEINFO_BASE_PAGE = "PRTS:Gameinfo/国服/基础"
+_GAMEINFO_LST_RE = re.compile(
+    r"""<section\b[^>]*\bbegin\s*=\s*["']?([A-Za-z0-9_]+)["']?[^>]*/?>(.*?)<section\b[^>]*\bend\s*=\s*["']?\1["']?[^>]*/?>""",
+    re.S | re.I,
+)
 
 # 活动查询窗口：只关心最近结束、进行中与即将开启的活动
 ACTIVITY_LOOKBACK_DAYS = 120
@@ -65,9 +74,27 @@ _DAILY_CHIP_STAGES: Tuple[Tuple[str, str, str, str, Tuple[int, ...]], ...] = (
 )
 
 
+def parse_gameinfo_resource_all_open(text: str) -> Optional[Tuple[int, int]]:
+    """从 ``PRTS:Gameinfo/国服/基础`` 解析资源关卡限时全开的 ``(start_ts, end_ts)`` 区间。"""
+    if not text:
+        return None
+    fields: Dict[str, str] = {}
+    for m in _GAMEINFO_LST_RE.finditer(text):
+        key = m.group(1).strip().lower()
+        if key in ("cndlystart", "cndlyend"):
+            fields[key] = m.group(2).strip()
+    start_ts = _to_ts(fields.get("cndlystart", ""))
+    end_ts = _to_ts(fields.get("cndlyend", ""))
+    if start_ts and end_ts and end_ts > start_ts:
+        return (start_ts, end_ts)
+    return None
+
+
 def daily_resources(
     now: Optional[float] = None,
     activities: Optional[Sequence["Activity"]] = None,
+    *,
+    all_open_window: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """计算明日方舟国服当日开放的资源本（物资筹备 + 芯片搜索，严格按 04:00 刷新）。"""
     now = time.time() if now is None else now
@@ -83,16 +110,20 @@ def daily_resources(
         reset_left = f"{reset_sec / 3600:.1f} 小时后轮换"
 
     all_open = False
-    for act in activities or ():
-        try:
-            if act.status(now) != "current":
+    if all_open_window is not None:
+        w_start, w_end = all_open_window
+        all_open = bool(w_start and w_end and w_start <= now < w_end)
+    else:
+        for act in activities or ():
+            try:
+                if act.status(now) != "current":
+                    continue
+                blob = f"{act.name} {act.short} {act.kind}"
+                if "资源收集" in blob and any(k in blob for k in ("全天", "全开放", "全部开放")):
+                    all_open = True
+                    break
+            except Exception:
                 continue
-            blob = f"{act.name} {act.short} {act.kind}"
-            if "资源收集" in blob and any(k in blob for k in ("全天", "全开放", "全部开放")):
-                all_open = True
-                break
-        except Exception:
-            continue
 
     def _build(rows: Tuple[Tuple[str, str, str, str, Tuple[int, ...]], ...]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -373,6 +404,17 @@ class Banner:
     image: str = ""
     shop_ops: List[str] = field(default_factory=list)
     limited_ops: List[str] = field(default_factory=list)
+    source_maintenance: bool = False
+
+    @property
+    def is_maintenance(self) -> bool:
+        """来自维护/沙盒/模板页的占位卡池，不参与展示与播报。"""
+        return bool(
+            self.source_maintenance
+            or _NON_CONTENT_NS_RE.match(self.page or "")
+            or _NON_CONTENT_NS_RE.match(self.name or "")
+            or _NON_CONTENT_NS_RE.match(self.section or "")
+        )
 
     @property
     def permanent(self) -> bool:
@@ -579,14 +621,6 @@ def _table_rows(text: str) -> Iterable[List[str]]:
         yield row
 
 
-def _section_of(text: str, position: int) -> str:
-    """取某个位置所属的二级标题。"""
-    title = ""
-    for match in re.finditer(r"^==\s*([^=]+?)\s*==\s*$", text[:position], re.M):
-        title = match.group(1).strip()
-    return title
-
-
 def _clean_link(cell: str) -> Tuple[str, str, str]:
     """从单元格里取出 ``(显示名, 页面名, 系列)``。"""
     display = ""
@@ -626,9 +660,14 @@ def _strip_attrs(cell: str) -> str:
     return text
 
 
-def _split_sections(text: str) -> List[Tuple[str, str]]:
-    """按 ``== 标题 ==`` 切出 ``(标题, 正文)``。"""
-    marks = [(m.start(), m.group(2).strip()) for m in _SECTION_RE.finditer(text)]
+def _split_sections(text: str, level: Optional[int] = None) -> List[Tuple[str, str]]:
+    """按 ``== 标题 ==``（或指定层级）切出 ``(标题, 正文)``。"""
+    if level is not None:
+        eq = "=" * max(1, int(level))
+        pat = re.compile(rf"^{eq}(?!=)\s*([^=\n]+?)\s*{eq}\s*$", re.M)
+        marks = [(m.start(), m.group(1).strip()) for m in pat.finditer(text)]
+    else:
+        marks = [(m.start(), m.group(2).strip()) for m in _SECTION_RE.finditer(text)]
     if not marks:
         return [("", text)]
     out: List[Tuple[str, str]] = []
@@ -742,7 +781,7 @@ def parse_rotating_banners(text: str) -> List[Banner]:
     这些池子按两周轮换，行里通常没有名字，只有序号和图片，所以名字按系列补。
     """
     out: List[Banner] = []
-    for title, body in _split_sections(text):
+    for title, body in _split_sections(text, level=2):
         if "寻访" not in title:
             continue
         is_standard = "标准" in title
@@ -1097,7 +1136,7 @@ def parse_announce_phases(text: str, activity: Activity) -> List[Phase]:
     out: List[Phase] = []
     name = activity.title
     body_text = text.replace("&lt;", "<").replace("&gt;", ">")
-    for section_title, body in _split_sections(body_text):
+    for section_title, body in _top_sections(body_text):
         plain_title = _plain(section_title)
         if name and name not in plain_title and name.replace("「", "").replace("」", "") not in plain_title:
             continue
@@ -1130,11 +1169,24 @@ def parse_announce_phases(text: str, activity: Activity) -> List[Phase]:
     return out
 
 
+def _top_sections(text: str) -> List[Tuple[str, str]]:
+    """公告页的顶级小节：优先按 ``== 标题 ==``（level=2）切分。
+
+    公告页里常见 ``=== 第一阶段 ===`` 这类子标题，通用切分会把它当成同级节，
+    导致父节正文被截断（卡池的六星列表、分段开放时间点都会丢）。整页没有 level-2
+    标题的少数页面回退到通用切分，保持兼容。
+    """
+    sections = _split_sections(text, level=2)
+    if any(title for title, _body in sections):
+        return sections
+    return _split_sections(text)
+
+
 def _announce_sections(text: str) -> List[Tuple[str, str]]:
     """公告页里带 ``寻访`` 且确实是卡池的小节（排除赠送、概率记录之类）。"""
     skip = ("赠送", "概率", "记录", "复刻", "更新说明", "限定寻访", "标准寻访", "中坚寻访")
     out: List[Tuple[str, str]] = []
-    for title, body in _split_sections(text):
+    for title, body in _top_sections(text):
         if "寻访" not in title:
             continue
         if "活动时间" not in body and "开启时间" not in body:
@@ -1165,10 +1217,8 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
             continue
         bracket = re.search(r"【([^】]+)】", plain_title)
         name = bracket.group(1) if bracket else plain_title
-        if name.endswith("寻访"):
-            name = name  # 保留「卫戍寻访」这类完整叫法
-        else:
-            name = f"{name}寻访" if "寻访" not in name else name
+        if "寻访" not in name:
+            name = f"{name}寻访"
 
         six: List[str] = []
         five: List[str] = []
@@ -1193,8 +1243,8 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
                 series="特殊寻访",
                 start=start,
                 end=end,
-                six=six[:6],
-                five=five[:6],
+                six=list(dict.fromkeys(six)),
+                five=list(dict.fromkeys(five)),
                 section=plain_title,
                 note="公告里的专属寻访，干员以卡池内说明为准",
                 special=True,
@@ -1229,10 +1279,41 @@ class Calendar:
         self.phase_opened_days = max(0, int(phase_opened_days))
         self.phase_upcoming_days = max(1, int(phase_upcoming_days))
         self._lock = threading.Lock()
+        self._inflight: Dict[str, Dict[str, Any]] = {}
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_ts: float = 0.0
         if root:
             os.makedirs(root, exist_ok=True)
+
+    def _single_flight(self, key: str, loader: Callable[[], Any], timeout: float = 25.0) -> Any:
+        """锁外执行网络抓取的 single-flight 合并器：同 key 并发请求共享一次抓取，不同 key 完全并行且无死锁风险。"""
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is None:
+                entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
+                self._inflight[key] = entry
+                is_owner = True
+            else:
+                entry = existing
+                is_owner = False
+        if not is_owner:
+            if entry["ev"].wait(timeout=timeout):
+                if entry["err"] is not None:
+                    raise entry["err"]
+                return entry["val"]
+            return loader()
+        try:
+            val = loader()
+            entry["val"] = val
+            return val
+        except BaseException as exc:
+            entry["err"] = exc
+            raise
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is entry:
+                    self._inflight.pop(key, None)
+            entry["ev"].set()
 
     # ---------------------------------------------------------- 原始抓取
     def _ask_query(self, now: float, refresh: bool = False) -> Dict[str, Any]:
@@ -1300,11 +1381,16 @@ class Calendar:
     def activities(self, now: Optional[float] = None, refresh: bool = False) -> List[Activity]:
         now = time.time() if now is None else now
         cache_name = "activities_v2"
-        with self._lock:
+        if not refresh:
+            cached = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
+            if cached is not None:
+                return cached
+
+        def _load() -> List[Activity]:
             if not refresh:
-                cached = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
-                if cached is not None:
-                    return cached
+                cached_inner = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
+                if cached_inner is not None:
+                    return cached_inner
             try:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_main = pool.submit(self._ask_query, now, refresh)
@@ -1319,19 +1405,58 @@ class Calendar:
                 if stale is not None:
                     return stale
                 raise
-            items = parse_activity_ask(data)
+            main_items = parse_activity_ask(data)
+            stale_cache: Optional[List[Activity]] = None
+            used_stale_main = False
+            if not main_items:
+                stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
+                if stale_cache:
+                    items = list(stale_cache)
+                    used_stale_main = True
+                else:
+                    items = []
+            else:
+                items = list(main_items)
+            partial_fail = perm_data is None
             if perm_data:
-                seen_pages = {item.page for item in items if item.page}
+                idx_by_page = {item.page: i for i, item in enumerate(items) if item.page}
                 for p_item in parse_activity_ask(perm_data):
-                    if p_item.page and p_item.page in seen_pages:
+                    if p_item.page and p_item.page in idx_by_page:
+                        if used_stale_main:
+                            # 旧主活动回退时，用本次拉到的新鲜常驻条目覆盖同页旧项
+                            items[idx_by_page[p_item.page]] = p_item
                         continue
                     items.append(p_item)
                     if p_item.page:
-                        seen_pages.add(p_item.page)
+                        idx_by_page[p_item.page] = len(items) - 1
                 items.sort(key=lambda item: (item.start or 0), reverse=True)
+            elif partial_fail and not used_stale_main:
+                if stale_cache is None:
+                    stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
+                if stale_cache:
+                    seen_pages = {item.page for item in items if item.page}
+                    for s_item in stale_cache:
+                        if s_item.permanent and (not s_item.page or s_item.page not in seen_pages):
+                            items.append(s_item)
+                            if s_item.page:
+                                seen_pages.add(s_item.page)
+                    items.sort(key=lambda item: (item.start or 0), reverse=True)
+            if not items:
+                if stale_cache is None:
+                    stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
+                if stale_cache:
+                    return stale_cache
             self._attach_revisions(items, refresh=refresh)
-            self._write_disk(cache_name, [item.__dict__ for item in items])
+            # 落盘策略：
+            # 1. 主查询为空降级用旧快照时不覆写磁盘；
+            # 2. 常驻查询失败（partial_fail）且结果中不含任何常驻项（如冷缓存首次拉取失败）时不写盘，
+            #    避免常驻区整块消失 30 分钟；若已从旧缓存保底合并了常驻项则允许落盘更新主活动。
+            has_perm = any(it.permanent for it in items)
+            if items and not used_stale_main and (not partial_fail or has_perm):
+                self._write_disk(cache_name, [item.__dict__ for item in items])
             return items
+
+        return self._single_flight("activities", _load)
 
     def _attach_revisions(self, items: Sequence[Activity], refresh: bool = False) -> None:
         """给常驻玩法补上「页面最后一次编辑时间」，用于判断近期是否有更新。
@@ -1417,20 +1542,22 @@ class Calendar:
                 return cached
 
         now = time.time() if now is None else now
+        act_fetch_failed = False
         if activities is None:
             try:
                 activities = self.activities(now)
             except PrtsError:
                 activities = []
+                act_fetch_failed = True
 
-        with self._lock:
+        def _load_banners() -> List[Banner]:
             if not refresh:
-                cached = self._hydrate_banners(self._read_disk(cache_name, self.ttl))
-                if cached is not None:
-                    return cached
+                cached_inner = self._hydrate_banners(self._read_disk(cache_name, self.ttl))
+                if cached_inner is not None:
+                    return cached_inner
 
             items: List[Banner] = []
-            partial_fail = False
+            partial_fail = act_fetch_failed
 
             # 1) 并发抓「卡池一览/限时寻访」与「卡池一览」（含轮换/中坚/联合行动）
             def _fetch_banner_source(page_title: str) -> Optional[str]:
@@ -1459,7 +1586,7 @@ class Calendar:
             recent_acts: List[Activity] = []
             end_keep = max(self.recent_ended_days, RECENT_END_DAYS)
             for activity in activities:
-                if not activity.page:
+                if not activity.page or activity.is_maintenance:
                     continue
                 status = activity.status(now)
                 if status == "ended" and now - (activity.end or 0) > end_keep * 86400:
@@ -1471,8 +1598,9 @@ class Calendar:
                 recent_acts.append(activity)
 
             page_cache = _page_cache if _page_cache is not None else {}
+            failed_pages: List[str] = []
             act_pages = [a.page for a in recent_acts if a.page]
-            self._prefetch_pages(act_pages, refresh=refresh, prefetched=page_cache)
+            self._prefetch_pages(act_pages, refresh=refresh, prefetched=page_cache, failed=failed_pages)
 
             announce_jobs: List[Tuple[Activity, str]] = []
             for activity in recent_acts:
@@ -1490,7 +1618,10 @@ class Calendar:
                 [p for _, p in announce_jobs],
                 refresh=refresh,
                 prefetched=page_cache,
+                failed=failed_pages,
             )
+            if failed_pages:
+                partial_fail = True
 
             seen_ann: set = set()
             for activity, ann_page in announce_jobs:
@@ -1502,6 +1633,7 @@ class Calendar:
                     continue
                 for banner in parse_announce_banners(text, activity.start):
                     banner.section = activity.title
+                    banner.source_maintenance = activity.is_maintenance
                     items.append(banner)
 
             if partial_fail:
@@ -1515,12 +1647,28 @@ class Calendar:
             # 或公告「惊奇幻想夜寻访」起止差几小时 vs 正式「惊奇幻想夜」）。
             # 同期并存的不同正式池（含不同编号的同类池如「联合行动24」vs「联合行动25」、限定池 + 联合行动）
             # 绝不互相覆盖。
-            def _norm_bname(raw_name: str, strip_digits: bool = False) -> str:
+            def _norm_bname(raw_name: str) -> str:
                 s = (raw_name or "").strip()
-                if strip_digits:
-                    s = re.sub(r"[\s·・#0-9]+$", "", s)
                 s = re.sub(r"寻访$", "", s).strip()
                 return s or (raw_name or "").strip()
+
+            def _split_bname(raw_name: str) -> Tuple[str, str]:
+                s = (raw_name or "").strip()
+                m = re.search(r"[\s·・#]*([0-9]+)$", s)
+                digits = (m.group(1).lstrip("0") or "0") if m else ""
+                base = s[: m.start()] if m else s
+                base = re.sub(r"寻访$", "", base).strip(" ·・#")
+                return base or (raw_name or "").strip(), digits
+
+            def _special_names_match(name_a: str, name_b: str) -> bool:
+                """公告特殊寻访与正式池名称归并：基名须严格相等，且双方均带尾号时尾号必须一致。"""
+                base_a, dig_a = _split_bname(name_a)
+                base_b, dig_b = _split_bname(name_b)
+                if not base_a or base_a != base_b:
+                    return False
+                if dig_a and dig_b and dig_a != dig_b:
+                    return False
+                return True
 
             def _same_banner(a: Banner, b: Banner) -> bool:
                 if a.is_rotating != b.is_rotating:
@@ -1529,26 +1677,26 @@ class Calendar:
                     return False
                 same_span = (a.start, a.end) == (b.start, b.end)
                 if not same_span:
-                    # 仅当一方来自公告特殊寻访且时间差在 1 天以内时，允许按同名/同六星去重
+                    # 仅当一方来自公告特殊寻访且时间差在 1 天以内时，允许按基名严格相等去重（不跨名盲并）
                     if not (a.special or b.special):
                         return False
                     if abs(a.start - b.start) > 86400 or abs(a.end - b.end) > 86400:
                         return False
-                    na, nb = _norm_bname(a.name, True), _norm_bname(b.name, True)
-                    if na and nb and (na == nb or na in nb or nb in na):
-                        return True
-                    if a.six and b.six and (set(a.six) & set(b.six)):
-                        return True
-                    return False
-                exact_a, exact_b = _norm_bname(a.name, False), _norm_bname(b.name, False)
+                    return _special_names_match(a.name, b.name)
+                exact_a, exact_b = _norm_bname(a.name), _norm_bname(b.name)
                 if exact_a and exact_b and exact_a == exact_b:
                     return True
-                # 仅当至少一方来自公告特殊寻访时，才放宽去尾号匹配（如「卫戍寻访」与「卫戍寻访01」）
+                # 仅当至少一方来自公告特殊寻访时，才放宽单边无尾号归并（如「卫戍寻访」与「卫戍寻访01」）；
+                # 六星集合全等通道同样以基名严格相等且编号不冲突为前置条件，避免同阵容不同期/不同名池互吞
                 if a.special or b.special:
-                    na, nb = _norm_bname(a.name, True), _norm_bname(b.name, True)
-                    if na and nb and (na == nb or na in nb or nb in na):
-                        return True
-                if a.six and b.six and (set(a.six) & set(b.six)):
+                    return _special_names_match(a.name, b.name)
+                if (
+                    (a.series or "") == (b.series or "")
+                    and _special_names_match(a.name, b.name)
+                    and a.six
+                    and b.six
+                    and set(a.six) == set(b.six)
+                ):
                     return True
                 return False
 
@@ -1563,8 +1711,14 @@ class Calendar:
                     win, lose = (new, old) if new.image else (old, new)
                 else:
                     win, lose = (new, old) if len(new.name or "") > len(old.name or "") else (old, new)
-                # 补齐胜出项可能缺失的海报/进店/限定/五星字段
-                if (not win.image and lose.image) or (not win.shop_ops and lose.shop_ops) or (not win.limited_ops and lose.limited_ops) or (not win.five and lose.five):
+                # 补齐胜出项可能缺失的海报/六星/五星/进店/限定字段
+                if (
+                    (not win.image and lose.image)
+                    or (not win.six and lose.six)
+                    or (not win.shop_ops and lose.shop_ops)
+                    or (not win.limited_ops and lose.limited_ops)
+                    or (not win.five and lose.five)
+                ):
                     return Banner(
                         name=win.name,
                         page=win.page or lose.page,
@@ -1579,6 +1733,7 @@ class Calendar:
                         image=win.image or lose.image,
                         shop_ops=list(win.shop_ops or lose.shop_ops),
                         limited_ops=list(win.limited_ops or lose.limited_ops),
+                        source_maintenance=bool(win.source_maintenance),
                     )
                 return win
 
@@ -1595,47 +1750,71 @@ class Calendar:
                 self._write_disk(cache_name, [item.__dict__ for item in unique])
             return unique
 
+        return self._single_flight("banners", _load_banners)
+
     # ------------------------------------------------------------ 磁盘缓存
     def _page_text(self, page: str, refresh: bool = False) -> str:
-        """取页面 wikitext，带磁盘缓存（阶段/公告解析要读好几个页面）。"""
+        """取页面 wikitext，带磁盘缓存与按页 single-flight（阶段/公告解析要读好几个页面）。"""
         key = "page-" + hashlib.md5(page.encode("utf-8")).hexdigest()[:12]
         if not refresh:
             cached = self._read_disk(key, self.ttl)
             if isinstance(cached, str):
                 return cached
-        text = self.prts.wikitext(page, refresh=refresh, max_age=self.ttl)
-        self._write_disk(key, text)
-        return text
+
+        def _load_page() -> str:
+            if not refresh:
+                cached_inner = self._read_disk(key, self.ttl)
+                if isinstance(cached_inner, str):
+                    return cached_inner
+            text = self.prts.wikitext(page, refresh=refresh, max_age=self.ttl)
+            self._write_disk(key, text)
+            return text
+
+        return self._single_flight(f"page:{page}", _load_page)
 
     def _prefetch_pages(
         self,
         pages: Sequence[str],
         refresh: bool = False,
         prefetched: Optional[Dict[str, str]] = None,
+        failed: Optional[List[str]] = None,
     ) -> Dict[str, str]:
-        """并发预取一批 wikitext 页面（跳过已在 prefetched 里的页，避免 refresh 时重复抓取）。"""
+        """并发预取一批 wikitext 页面（按页 single-flight；瞬态失败记入 failed 并打日志，不再静默吞掉）。"""
         out = prefetched if prefetched is not None else {}
         todo = [p for p in dict.fromkeys(pages) if p and p not in out]
         if not todo:
             return out
+        transient_fails: List[str] = []
+
+        def _load(title: str) -> Tuple[str, Optional[str], Optional[str]]:
+            try:
+                return title, self._page_text(title, refresh=refresh), None
+            except PrtsError as exc:
+                return title, None, str(exc)
+
         if len(todo) == 1:
-            p = todo[0]
-            try:
-                out[p] = self._page_text(p, refresh=refresh)
-            except PrtsError:
-                pass
-            return out
+            title, text, err = _load(todo[0])
+            if text is not None:
+                out[title] = text
+            elif err and "页面不存在" not in err:
+                transient_fails.append(title)
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(todo))) as pool:
+                for title, text, err in pool.map(_load, todo):
+                    if text is not None:
+                        out[title] = text
+                    elif err and "页面不存在" not in err:
+                        transient_fails.append(title)
 
-        def _load(title: str) -> Tuple[str, Optional[str]]:
-            try:
-                return title, self._page_text(title, refresh=refresh)
-            except PrtsError:
-                return title, None
-
-        with ThreadPoolExecutor(max_workers=min(6, len(todo))) as pool:
-            for title, text in pool.map(_load, todo):
-                if text is not None:
-                    out[title] = text
+        if transient_fails:
+            if failed is not None:
+                failed.extend(transient_fails)
+            _LOG.warning(
+                "PRTS 活动/公告页面预取失败（%d/%d 页）：%s",
+                len(transient_fails),
+                len(todo),
+                "、".join(transient_fails[:5]),
+            )
         return out
 
     def phases(
@@ -1739,15 +1918,17 @@ class Calendar:
         except Exception:
             pass
 
-    def prune_cache(self, max_age_days: int = 21) -> Dict[str, int]:
-        """清理过期的活动/公告页面缓存（page-*.json）、旧版 banners.json 及残留临时文件。"""
+    def prune_cache(self, max_age_days: int = 21, max_mb: int = 50) -> Dict[str, int]:
+        """清理过期的活动/公告页面缓存（page-*.json）、旧版 banners.json 及残留临时文件，并按容量上限做 LRU 兜底。"""
         if not self.root or not os.path.isdir(self.root):
             return {"removed_files": 0, "freed_bytes": 0}
         now = time.time()
         cutoff = now - max(1, int(max_age_days)) * 86400
         tmp_cutoff = now - 3600
+        max_bytes = max(8, int(max_mb)) * 1024 * 1024
         removed = 0
         freed = 0
+        survivors: List[Tuple[float, int, str]] = []
         try:
             entries = list(os.scandir(self.root))
         except OSError:
@@ -1773,6 +1954,23 @@ class Calendar:
                     os.remove(entry.path)
                     removed += 1
                     freed += st.st_size
+                    continue
+                except OSError:
+                    pass
+            if name.startswith("page-") and name.endswith(".json"):
+                survivors.append((st.st_mtime, st.st_size, entry.path))
+        total_bytes = sum(row[1] for row in survivors)
+        if total_bytes > max_bytes:
+            target_bytes = int(max_bytes * 0.85)
+            survivors.sort(key=lambda row: row[0])
+            for _mt, size, fpath in survivors:
+                if total_bytes <= target_bytes:
+                    break
+                try:
+                    os.remove(fpath)
+                    removed += 1
+                    freed += size
+                    total_bytes -= size
                 except OSError:
                     pass
         return {"removed_files": removed, "freed_bytes": freed}
@@ -1783,13 +1981,26 @@ class Calendar:
         now = time.time() if now is None else now
         activities = self.activities(now, refresh=refresh)
         page_cache: Dict[str, str] = {}
-        banners = self.banners(refresh=refresh, activities=activities, now=now, _page_cache=page_cache)
+        # 将 PRTS:Gameinfo/国服/基础 与卡池抓取并发执行，避免冷缓存下额外串行网络往返
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_banners = pool.submit(
+                self.banners,
+                refresh=refresh,
+                activities=activities,
+                now=now,
+                _page_cache=page_cache,
+            )
+            fut_all_open = pool.submit(self._resource_all_open_window, refresh=refresh)
+            banners = fut_banners.result()
+            all_open_win = fut_all_open.result()
 
         def bucket(items: Sequence[Any], *, sort_banners: bool = False) -> Dict[str, List[Any]]:
             out: Dict[str, List[Any]] = {"current": [], "upcoming": [], "ended": []}
             grouped: Dict[str, List[Any]] = {"current": [], "upcoming": [], "ended": []}
             for item in items:
                 if isinstance(item, Activity) and not item.keep(now):
+                    continue
+                if isinstance(item, Banner) and item.is_maintenance:
                     continue
                 status = item.status(now)
                 if status == "ended":
@@ -1818,7 +2029,7 @@ class Calendar:
             "permanent": perm_rows,
             "permanent_recent": perm_recent,
             "permanent_regular": perm_regular,
-            "daily_resources": daily_resources(now, activities),
+            "daily_resources": daily_resources(now, activities, all_open_window=all_open_win),
             "phases": self.phases(activities, now, refresh=refresh, _page_cache=page_cache),
             "retention": {
                 "phase_opened_days": self.phase_opened_days,
@@ -1827,6 +2038,23 @@ class Calendar:
                 "recent_ended_days": self.recent_ended_days,
             },
         }
+
+    def _resource_all_open_window(
+        self,
+        *,
+        refresh: bool = False,
+        page_cache: Optional[Dict[str, str]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """从 ``PRTS:Gameinfo/国服/基础`` 读取资源收集限时全开排期区间（离线/异常时静默降级为 None）。"""
+        text = page_cache.get(GAMEINFO_BASE_PAGE) if page_cache is not None else None
+        if text is None:
+            try:
+                text = self._page_text(GAMEINFO_BASE_PAGE, refresh=refresh)
+                if page_cache is not None:
+                    page_cache[GAMEINFO_BASE_PAGE] = text
+            except Exception:
+                return None
+        return parse_gameinfo_resource_all_open(text)
 
     def _permanent_rows(
         self,
@@ -1899,6 +2127,7 @@ class Calendar:
             days_left = max(1, int(self.permanent_recent_days - days_ago)) if is_recent else 0
 
             row = item.to_dict(now)
+            row["start_ts"] = item.start or 0
             row["updated"] = fmt_ts(upd_ts, True)
             row["update_ts"] = upd_ts
             row["days_ago"] = days_ago
@@ -1958,7 +2187,7 @@ class Calendar:
         except Exception:
             bans = []
         for banner in bans:
-            if banner.permanent or not wanted(banner.end):
+            if banner.permanent or banner.is_maintenance or not wanted(banner.end):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"
@@ -1968,36 +2197,42 @@ class Calendar:
         return out
 
     def starting_soon(self, now: Optional[float] = None, grace_hours: float = 12.0) -> List[Dict[str, Any]]:
-        """已经开始、且开始时间在 grace 窗口内的活动/卡池（供开播提醒用）。
+        """已经开始、且开始时间在 grace 窗口内、尚未结束的活动/卡池（供开播提醒用）。
 
         窗口的存在让机器人开播时若刚好不在线，恢复后也能补一句「已开启」，
-        而不是整条提醒消失。常驻玩法不算「开始」。
+        而不是整条提醒消失。常驻玩法与已结束的短活动不算「开播」。
         """
         now = time.time() if now is None else now
         floor = now - grace_hours * 3600
 
-        def wanted(start: Optional[float]) -> bool:
-            return bool(start) and floor <= start <= now
+        def wanted(start: Optional[float], end: Optional[float]) -> bool:
+            if not start or not (floor <= start <= now):
+                return False
+            if end and end <= now:
+                return False
+            return True
 
         out: List[Dict[str, Any]] = []
         acts = self.activities(now)
         for item in acts:
-            if item.permanent or item.is_maintenance or not wanted(item.start):
+            if item.permanent or item.is_maintenance or not wanted(item.start, item.end):
                 continue
             row = item.to_dict(now)
             row["type"] = "activity"
             row["start_ts"] = item.start
+            row["end_ts"] = item.end
             out.append(row)
         try:
             bans = self.banners(activities=acts)
         except Exception:
             bans = []
         for banner in bans:
-            if banner.permanent or not wanted(banner.start):
+            if banner.permanent or banner.is_maintenance or not wanted(banner.start, banner.end):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"
             row["start_ts"] = banner.start
+            row["end_ts"] = banner.end
             out.append(row)
         out.sort(key=lambda row: row.get("start_ts") or 0, reverse=True)
         return out

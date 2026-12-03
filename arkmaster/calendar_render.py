@@ -475,34 +475,56 @@ def render_calendar(
     cur_acts: List[Dict[str, Any]] = (acts.get("current") or [])[:max_events]
     up_acts: List[Dict[str, Any]] = (acts.get("upcoming") or [])[:max_events]
     end_acts: List[Dict[str, Any]] = (acts.get("ended") or [])[:max_events]
-    perm_acts: List[Dict[str, Any]] = (snapshot.get("permanent") or [])[:4]
+    all_perm_recent: List[Dict[str, Any]] = list(snapshot.get("permanent_recent") or [])
+    all_perm_regular: List[Dict[str, Any]] = list(snapshot.get("permanent_regular") or [])
+    all_perm: List[Dict[str, Any]] = (
+        (all_perm_recent + all_perm_regular)
+        if (all_perm_recent or all_perm_regular)
+        else list(snapshot.get("permanent") or [])
+    )
+    perm_acts: List[Dict[str, Any]] = all_perm[:4]
     phases: List[Dict[str, Any]] = (snapshot.get("phases") or [])[:6]
     cur_bans: List[Dict[str, Any]] = (bans.get("current") or [])[:max_banners]
     up_bans: List[Dict[str, Any]] = (bans.get("upcoming") or [])[:max_banners]
+
+    retention = snapshot.get("retention") or {}
+    recent_days = int(retention.get("recent_ended_days") or RECENT_END_DAYS)
+    phase_up_days = int(retention.get("phase_upcoming_days") or 30)
+    phase_open_raw = retention.get("phase_opened_days")
+    phase_open_days = int(phase_open_raw) if phase_open_raw is not None else 3
 
     updated = snapshot.get("updated") or "—"
     hero = _render_hero(
         updated,
         len(acts.get("current") or []),
         len(bans.get("current") or []),
-        len(perm_acts),
+        len(all_perm),
     )
 
     def _count_sub(shown: int, total_cnt: int) -> str:
         return f"显示 {shown}/{total_cnt} 个" if shown < total_cnt else f"{total_cnt} 个"
+
+    phase_sub = (
+        f"最近 {phase_open_days} 天已开放 · 未来 {phase_up_days} 天预告"
+        if phase_open_days > 0
+        else f"未来 {phase_up_days} 天即将开放"
+    )
+    perm_sub = _count_sub(len(perm_acts), len(all_perm))
+    if all_perm_recent:
+        perm_sub += f"（近期更新 {len(all_perm_recent)} 项）"
 
     # (标题, 备注, 主题色, 行数据, 行高, 是否含缩略图, 是否常驻, 渲染器)
     blocks: List[Tuple[str, str, Color, List[Dict[str, Any]], int, bool, bool, str]] = []
     if cur_acts:
         blocks.append(("进行中活动", _count_sub(len(cur_acts), len(acts.get("current") or [])), GOOD, cur_acts, EVENT_ROW_H, True, False, "event"))
     if phases:
-        blocks.append(("活动内容更新", "近期与未来一个月节点", UPCOMING, phases, PHASE_ROW_H, False, False, "phase"))
+        blocks.append(("活动内容更新", phase_sub, UPCOMING, phases, PHASE_ROW_H, False, False, "phase"))
     if up_acts:
         blocks.append(("即将开启", _count_sub(len(up_acts), len(acts.get("upcoming") or [])), UPCOMING, up_acts, EVENT_ROW_H, True, False, "event"))
     if end_acts:
-        blocks.append(("刚结束", f"最近 {RECENT_END_DAYS} 天内", WEAK, end_acts, EVENT_ROW_H, True, False, "event"))
+        blocks.append(("刚结束", f"最近 {recent_days} 天内", WEAK, end_acts, EVENT_ROW_H, True, False, "event"))
     if perm_acts:
-        blocks.append(("常驻玩法更新", _count_sub(len(perm_acts), len(snapshot.get("permanent") or [])), PURPLE, perm_acts, PERM_ROW_H, True, True, "event"))
+        blocks.append(("常驻玩法更新", perm_sub, PURPLE, perm_acts, PERM_ROW_H, True, True, "event"))
     if cur_bans:
         blocks.append(("当前卡池", _count_sub(len(cur_bans), len(bans.get("current") or [])), GOLD, cur_bans, BANNER_ROW_H, False, False, "banner"))
     if up_bans:

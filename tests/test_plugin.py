@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
+from pathlib import Path
 
 
 class Skipped(Exception):
@@ -716,9 +717,10 @@ async def test_auto_sync(p) -> None:
     assert p._sync_task is None, "on_unload 应停掉自动更新任务"
     print("  ✓ on_load 起任务 / on_unload 收任务")
 
-    # 还原现场，别污染后面的联网用例
+    # 还原现场，别污染后面的用例（重新 on_load 恢复已加载生命周期状态）
     p.config.basic.cache_dir = orig_cache
     p.config.sync.enabled = True
+    await p.on_load()
     p._service = orig_service
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -818,30 +820,19 @@ async def test_calendar(p) -> None:
         "permanent",
         "stats",
         "phases",
-        "highlights",
         "avatars",
+        "daily_resources",
         "sync_status",
         "refresh_status",
         "last_sync_ago",
     } <= set(api), sorted(api.keys())
+    # highlights 是声明式页面时代的死字段（前端从未引用），已移除，避免每次多编 6 张 JPEG
+    assert "highlights" not in api, "highlights 死字段仍在返回"
     assert api["stats"]["current"] == len(api["activities"]["current"])
     for b in api["banners"]["current"]:
         if b.get("image"):
             assert b.get("banner_img", "").startswith("data:image/"), b.get("display_name")
-    # 缩略图槽位固定 6 个（声明式页面没有循环，只能按下标绑定）
-    slots = api["highlights"]
-    assert len(slots) == 6, len(slots)
-    assert all({"name", "thumb", "progress", "span"} <= set(s) for s in slots), slots
-    filled = [s for s in slots if s["name"]]
-    assert len(filled) == min(6, len(api["activities"]["current"])), slots
-    for slot in filled:
-        assert slot["thumb"].startswith("data:image/jpeg;base64,"), slot["thumb"][:40]
-        # 宿主限制 data URL ≤ 24KB
-        assert len(slot["thumb"]) < 24000, len(slot["thumb"])
-        assert 0 <= slot["progress"] <= 100, slot["progress"]
-    blanks = [s for s in slots if not s["name"]]
-    assert all(not s["thumb"] for s in blanks), blanks
-    print(f"  ✓ WebUI API 返回结构完整（缩略图 {len(filled)} 个）")
+    print(f"  ✓ WebUI API 返回结构完整（当期活动 {len(api['activities']['current'])} 个）")
 
     # 4. 阶段节点与特殊卡池（含卫戍寻访这类只在公告里的池子）
     snap = p.svc.calendar_snapshot()
@@ -990,17 +981,18 @@ async def test_broadcast(p) -> None:
     assert p.ctx.send.images[-1][0] == "learned-session", p.ctx.send.images[-1]
     print("  ✓ 优先使用学到的群会话号")
 
-    # 4b. 状态文案：不暴露具体群号，只提示本群是否在白名单
+    # 4b. 状态文案：不暴露具体群号，只提示本群是否在白名单（严格按显式 chat_id，不借用 _last_chat_id）
     p._last_chat_id = "828684887"
-    text = p._broadcast_status_text()
+    text_no_ctx = p._broadcast_status_text()
+    assert "本群：" not in text_no_ctx, f"缺 chat_id 时误借了 _last_chat_id：{text_no_ctx}"
+    text = p._broadcast_status_text(chat_id="828684887")
     assert "828684887" not in text, "播报状态不能列出具体群号"
     assert "本群：在播报白名单内" in text and "16:00" in text, text
-    p._last_chat_id = "别的群"
-    assert "本群：不在播报白名单内" in p._broadcast_status_text()
+    assert "本群：不在播报白名单内" in p._broadcast_status_text(chat_id="别的群")
     p.config.broadcast.group_ids = []
-    assert "没有配置播报白名单群" in p._broadcast_status_text()
+    assert "没有配置播报白名单群" in p._broadcast_status_text(chat_id="828684887")
     p.config.broadcast.group_ids = orig_ids
-    print("  ✓ 播报状态文案脱敏（只提示本群是否在名单）")
+    print("  ✓ 播报状态文案脱敏（只提示本群是否在名单，且严禁借用 _last_chat_id）")
 
     # 4c. 指令： 播报 / 播报 测试
     assert p._parse_command("播报")[0] == "broadcast"
@@ -1008,12 +1000,14 @@ async def test_broadcast(p) -> None:
     p._announced = {}
     _reset_send(p)
     p._last_stream_id = "learned-session"
-    body, image = await p._answer("broadcast", {"action": "test"})
+    body_no_ctx, img_no_ctx = await p._answer("broadcast", {"action": "test"})
+    assert img_no_ctx is None and "缺少会话上下文" in body_no_ctx and not p.ctx.send.images
+    body, image = await p._answer("broadcast", {"action": "test", "_ctx": {"stream_id": "learned-session"}})
     assert image is None and body == "", (body, image)
     assert p.ctx.send.images and p.ctx.send.images[-1][0] == "learned-session"
     assert p.ctx.send.texts, "测试播报没有文字"
     p._last_stream_id = ""
-    print("  ✓ /ark 播报 测试 在当前会话立刻试发")
+    print("  ✓ /ark 播报 测试 在当前会话立刻试发（无上下文不串台）")
 
     # 5. 开播播报：刚开启的活动即时提醒
     saved_rows = fake.rows
@@ -1427,6 +1421,1442 @@ async def test_v266_audit_regressions(p) -> None:
     print("  ✓ 共享 Store 隔离、并发工具发图、连接池防重建、纯内存解析与会话上限回归通过")
 
 
+async def test_v267_fixlist_regressions(p) -> None:
+    """验证 v2.6.7 审查清单全部修复项的回归断言。"""
+    import threading
+    from pathlib import Path
+    from PIL import Image as _PILImage
+    from arkmaster import net as ark_net
+    from arkmaster import render as op_render
+    from arkmaster.assets import AssetStore
+    from arkmaster.calendar import (
+        Activity,
+        Banner,
+        Calendar,
+        _to_ts,
+        daily_resources,
+        parse_announce_banners,
+        parse_gameinfo_resource_all_open,
+    )
+    from arkmaster.model import Operator, StatBlock
+    from arkmaster.prts import Prts, PrtsError
+    from arkmaster.service import ArkService, ServiceConfig
+    from arkmaster.theme import FontLibrary
+
+    tmp = tempfile.mkdtemp(prefix="ark-v267-")
+    try:
+        # #1 PRTS error 响应不落盘、降级旧缓存、忽略既有坏缓存，且 activities() 空结果不覆盖旧快照
+        prts_tmp = Prts(tmp, ttl=3600)
+        key = "test:ask:err"
+        good_payload = {"query": {"results": {"某活动": {"printouts": {"名称": ["某活动"]}}}}}
+        prts_tmp._cache_write(key, good_payload)
+        # 构造一个历史坏缓存文件，确认 _cache_read 拒收且 prune_cache 会清理
+        bad_key = "test:legacy:bad"
+        bad_path = prts_tmp._cache_path(bad_key)
+        assert bad_path is not None
+        os.makedirs(os.path.dirname(bad_path), exist_ok=True)
+        Path(bad_path).write_text(
+            json.dumps({"ts": time.time(), "data": {"error": {"code": "internal_api_error_MWException", "info": "boom"}}}),
+            encoding="utf-8",
+        )
+        assert prts_tmp._cache_read(bad_key) is None, "历史错误缓存被当作命中返回"
+        assert prts_tmp._cache_read(bad_key, allow_stale=True) is None, "历史错误缓存被当作旧缓存降级返回"
+
+        orig_fj = ark_net.fetch_json
+        ark_net.fetch_json = lambda *_a, **_kw: {"error": {"code": "ratelimited", "info": "slow down"}}  # type: ignore[assignment]
+        try:
+            # 有旧缓存时，强制刷新遇到 error JSON 必须降级回旧缓存，且磁盘缓存不被 error 覆盖
+            fallback = prts_tmp.api({"action": "ask"}, cache_key=key, refresh=True)
+            assert fallback == good_payload, fallback
+            raw_disk = json.loads(Path(prts_tmp._cache_path(key)).read_text(encoding="utf-8"))
+            assert raw_disk["data"] == good_payload, "错误响应覆盖了旧缓存"
+            # 无旧缓存时必须抛出 PrtsError 且不写盘
+            raised = False
+            try:
+                prts_tmp.api({"action": "ask"}, cache_key="test:no:stale", refresh=True)
+            except PrtsError:
+                raised = True
+            assert raised, "无旧缓存时错误响应未抛 PrtsError"
+            assert not os.path.exists(prts_tmp._cache_path("test:no:stale")), "无旧缓存的错误响应被写入磁盘"
+        finally:
+            ark_net.fetch_json = orig_fj  # type: ignore[assignment]
+
+        pruned = prts_tmp.prune_cache(max_age_days=30)
+        assert pruned["removed_files"] >= 1 and not os.path.exists(bad_path), pruned
+
+        # activities() 遇到空主查询时保留旧快照并合并本次新常驻；主查询有新数据且 perm 失败时仍保留旧常驻并落盘
+        cal_tmp = Calendar(prts_tmp, os.path.join(tmp, "cal"), ttl=1800)
+        old_act = Activity(name="旧活动", short="旧活动", kind="支线故事", start=1000, end=2000, page="旧活动")
+        old_perm = Activity(name="旧常驻", short="旧常驻", kind="集成战略", start=500, end=500 + 300 * 86400, page="旧常驻")
+        cal_tmp._write_disk("activities_v2", [old_act.__dict__, old_perm.__dict__])
+        orig_ask, orig_perm = cal_tmp._ask_query, cal_tmp._ask_permanent_query
+        cal_tmp._ask_query = lambda _n, refresh=False: {"query": {"results": {}}}  # type: ignore[assignment]
+        cal_tmp._ask_permanent_query = lambda refresh=False: {
+            "query": {"results": {"新常驻页": {"printouts": {
+                "名称": ["新常驻"], "活动类型": ["生息演算"],
+                "活动开始时间": ["2026-01-01 16:00"], "活动结束时间": ["2027-01-01 03:59"],
+            }}}}
+        }  # type: ignore[assignment]
+        try:
+            kept = cal_tmp.activities(now=1500, refresh=True)
+            kept_names = {a.name for a in kept}
+            assert "旧活动" in kept_names and "新常驻" in kept_names, kept_names
+            # 主查询为空时绝不覆写磁盘旧快照
+            assert len(cal_tmp._read_disk("activities_v2", None) or []) == 2
+
+            # 主查询成功但 perm 抛错：合并旧常驻并落盘，避免新鲜主活动永远无法缓存
+            cal_tmp._ask_query = lambda _n, refresh=False: {
+                "query": {"results": {"新活动页": {"printouts": {
+                    "名称": ["新主活动"], "活动类型": ["支线故事"],
+                    "活动开始时间": ["2026-11-01 16:00"], "活动结束时间": ["2026-11-15 03:59"],
+                }}}}
+            }  # type: ignore[assignment]
+            def _fail_perm(refresh=False):
+                raise PrtsError("perm down")
+            cal_tmp._ask_permanent_query = _fail_perm  # type: ignore[assignment]
+            fresh_with_old_perm = cal_tmp.activities(now=1500, refresh=True)
+            names_fp = {a.name for a in fresh_with_old_perm}
+            assert "新主活动" in names_fp and "旧常驻" in names_fp, names_fp
+            disk_after = cal_tmp._read_disk("activities_v2", None) or []
+            assert any(r.get("name") == "新主活动" for r in disk_after), disk_after
+        finally:
+            cal_tmp._ask_query, cal_tmp._ask_permanent_query = orig_ask, orig_perm  # type: ignore[assignment]
+        print("  ✓ [#1/R2小项#6] PRTS 错误响应不落盘、自愈，空主查询合并新常驻，单边 perm 失败允许主活动落盘")
+
+        # #3 / R2-3 卡池归并：共享六星不同池不覆盖；联合行动24 vs 公告联合行动25不误并；子串名不误并；
+        #    空六星公告壳与正式池归并；公告10人 vs 正式6人按基名归并
+        from arkmaster import calendar as cal_mod
+        b_a = Banner(name="不羁逆流·返场", page="不羁逆流", series="", start=5000, end=9000, six=["耀骑士临光", "玛恩纳"])
+        b_b = Banner(name="燃钢之心·返场", page="燃钢之心", series="", start=5000, end=9000, six=["玛恩纳", "赫德雷"])
+        b_c = Banner(name="限定池", page="限定池", series="限定寻访·庆典", start=5000, end=9000, six=["异客", "逻各斯"])
+        b_shell_empty = Banner(name="限定池寻访", page="", series="特殊寻访", start=5000, end=9000, six=[], special=True)
+        b_j24 = Banner(name="联合行动24", page="联合行动24", series="", start=5000, end=9000, six=["林", "焰影苇草"])
+        b_j25_ann = Banner(name="联合行动25", page="", series="特殊寻访", start=5000, end=9000, six=["逻各斯", "维什戴尔"], special=True)
+        b_j25_off = Banner(name="联合行动25", page="联合行动25", series="", start=5400, end=9000, six=["逻各斯", "维什戴尔"])
+        b_sub_a = Banner(name="星夜", page="星夜", series="", start=5000, end=9000, six=["阿米娅"])
+        b_sub_b = Banner(name="星夜狂想曲", page="", series="特殊寻访", start=5000, end=9000, six=["迷迭香"], special=True)
+        b_ws_off = Banner(name="卫戍寻访01", page="卫戍寻访01", series="", start=5000, end=9000, six=["甲", "乙", "丙", "丁", "戊", "己"])
+        b_ws_ann10 = Banner(name="卫戍寻访", page="", series="特殊寻访", start=5000, end=9000, six=["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"], special=True)
+        orig_wt = prts_tmp.wikitext
+        orig_pb, orig_pr = cal_mod.parse_banners, cal_mod.parse_rotating_banners
+        prts_tmp.wikitext = lambda page, refresh=False, max_age=None: ""  # type: ignore[assignment]
+        cal_mod.parse_banners = lambda _t: [
+            b_a, b_b, b_c, b_shell_empty, b_j24, b_j25_ann, b_j25_off, b_sub_a, b_sub_b, b_ws_off, b_ws_ann10
+        ]  # type: ignore[assignment]
+        cal_mod.parse_rotating_banners = lambda _t: []  # type: ignore[assignment]
+        try:
+            res_bans = cal_tmp.banners(refresh=True, activities=[])
+            kept_names = {b.name for b in res_bans}
+            assert kept_names == {
+                "不羁逆流·返场", "燃钢之心·返场", "限定池", "联合行动24", "联合行动25", "星夜", "星夜狂想曲", "卫戍寻访01"
+            }, kept_names
+        finally:
+            cal_mod.parse_banners, cal_mod.parse_rotating_banners = orig_pb, orig_pr
+            prts_tmp.wikitext = orig_wt  # type: ignore[assignment]
+        print("  ✓ [#3/R2-3] 共享六星/编号不同/子串名不同池全部保留，空壳与 10vs6 公告池正常归并")
+
+        # #7 短活动（<12h 且已结束）不得同时进开播与结束；#8 维护页过滤覆盖 recent_acts 与卡池
+        now_t = 100000.0
+        short_ended = Activity(name="短测试活动", kind="支线故事", start=int(now_t - 7200), end=int(now_t - 1800), page="短测试活动")
+        short_active = Activity(name="刚开活动", kind="支线故事", start=int(now_t - 3600), end=int(now_t + 7200), page="刚开活动")
+        maint_act = Activity(name="沙盒测试", kind="支线故事", start=int(now_t - 3600), end=int(now_t + 7200), page="用户:测试/沙盒")
+        maint_ban = Banner(name="沙盒寻访", page="模板:测试寻访", series="特殊寻访", start=int(now_t - 3600), end=int(now_t + 1800), source_maintenance=True)
+        ended_ban = Banner(name="短卡池", page="短卡池", series="", start=int(now_t - 7200), end=int(now_t - 600))
+        orig_acts_fn, orig_bans_fn = cal_tmp.activities, cal_tmp.banners
+        cal_tmp.activities = lambda now=None, refresh=False: [short_ended, short_active, maint_act]  # type: ignore[assignment]
+        cal_tmp.banners = lambda refresh=False, activities=None, now=None, _page_cache=None: [maint_ban, ended_ban]  # type: ignore[assignment]
+        try:
+            starts = cal_tmp.starting_soon(now=now_t, grace_hours=12.0)
+            start_names = [r["name"] for r in starts]
+            assert start_names == ["刚开活动"], f"已结束短活动或维护页混入开播列表：{start_names}"
+            ends = cal_tmp.ending_soon(now=now_t, hours=24.0, missed_grace=12 * 3600)
+            end_names = [r["name"] for r in ends]
+            assert "沙盒寻访" not in end_names and "沙盒测试" not in end_names, end_names
+            assert "短测试活动" in end_names and "短卡池" in end_names, end_names
+        finally:
+            cal_tmp.activities, cal_tmp.banners = orig_acts_fn, orig_bans_fn  # type: ignore[assignment]
+        print("  ✓ [#7/#8] 已结束短内容不进开播提醒，维护/沙盒页活动与卡池同步过滤")
+
+        # #9 / R2-1 真实多线程 single-flight 超时接管 + 回退路径绝不作废在途有效结果（无手动改 gen）
+        # 鸽巢原理保证必然触发回退路径：tA 占 call 0；tB/tC/tD 三等待者同等 ev0 超时 ->
+        # 1 个接管 call 1，另 2 个进第 2 轮等待 ev1 -> 超时后 1 个接管 call 2，另 1 个必走回退 call 3！
+        svc_sf = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "sf")))
+        svc_sf._STAGE_WAIT_TIMEOUT = 0.08
+        ev_enter = [threading.Event() for _ in range(5)]
+        ev_release = [threading.Event() for _ in range(5)]
+        call_no = 0
+        call_lock = threading.Lock()
+
+        def _real_race_stage_values():
+            nonlocal call_no
+            with call_lock:
+                idx = call_no
+                call_no += 1
+            if idx < len(ev_enter):
+                ev_enter[idx].set()
+                ev_release[idx].wait(timeout=5.0)
+            return [{"stage": f"CALL_{idx}"}]
+
+        svc_sf.stage_values = _real_race_stage_values  # type: ignore[assignment]
+        tA = threading.Thread(target=svc_sf._stages_cached)
+        tA.start()
+        assert ev_enter[0].wait(timeout=2.0)
+        tB = threading.Thread(target=svc_sf._stages_cached)
+        tC = threading.Thread(target=svc_sf._stages_cached)
+        tD = threading.Thread(target=svc_sf._stages_cached)
+        for th in (tB, tC, tD):
+            th.start()
+        assert ev_enter[1].wait(timeout=2.0), "等待者未触发真实超时接管"
+        assert ev_enter[2].wait(timeout=2.0), "第二轮等待者未触发接管"
+        assert ev_enter[3].wait(timeout=2.0), "回退路径未按预期触发（必须无条件验证）"
+        # 先放行回退线程 call 3 -> 不应落盘缓存，更不得作废在途接管者 call 2
+        ev_release[3].set()
+        time.sleep(0.03)
+        assert svc_sf._stage_cache is None, f"回退线程结果误写入了缓存：{svc_sf._stage_cache}"
+        # 放行有效最新接管者 call 2 -> 必须成功落入 _stage_cache
+        ev_release[2].set()
+        time.sleep(0.05)
+        assert svc_sf._stage_cache == [{"stage": "CALL_2"}], f"在途接管者结果被回退路径作废：{svc_sf._stage_cache}"
+        # 最后放行更早启动的旧 owner（call 1 与 call 0）-> 绝不能后写覆盖 CALL_2
+        ev_release[1].set()
+        ev_release[0].set()
+        ev_release[4].set()
+        for th in (tA, tB, tC, tD):
+            th.join(timeout=3.0)
+        assert svc_sf._stage_cache == [{"stage": "CALL_2"}], f"旧 owner 后写覆盖了新缓存：{svc_sf._stage_cache}"
+        svc_sf.close()
+        print("  ✓ [#9/R2-1] 真实多线程超时接管与回退路径无条件验证通过，旧 owner 绝不后写覆盖")
+
+        # #13 / R2小项#2 / P2-11 Bento _render_stat_card 无潜能 + 有潜能双路径严格闭合吸收 extra_h
+        op_nopot = Operator(
+            char_id="char_test_nopot",
+            name="无潜能干员",
+            elite={"e0": StatBlock(level=50, hp=1000, atk=300, defense=200, res=0)},
+            trust={"hp": 100, "atk": 50, "def": 0},
+            potentials=[],
+        )
+        c0 = op_render._render_stat_card(op_nopot, 440, extra_h=0)
+        c72 = op_render._render_stat_card(op_nopot, 440, extra_h=72)
+        assert c72.height - c0.height == 72, f"无潜能区未完全吸收 extra_h：{c72.height - c0.height}"
+        # 扫描末行非背景像素 y 坐标（跳过圆角边框），验证内容已随 extra_h 下移且未越界
+        def _last_content_y(im) -> int:
+            px = im.load()
+            bg = op_render.CARD_BG
+            for yy in range(im.height - 6, 60, -1):
+                for xx in range(12, im.width - 12, 4):
+                    r, g, b, a = px[xx, yy]
+                    if a > 200 and (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2])) > 20:
+                        return yy
+            return 0
+        y0_last, y72_last = _last_content_y(c0), _last_content_y(c72)
+        assert 38 <= y72_last - y0_last <= 56, f"无潜能区内容下移不在合理区间：y0={y0_last} y72={y72_last}"
+        # P2-11：有潜能分支跨全区间 extra_h 验证精确闭合（绝不侵蚀底边距 CARD_PAD）
+        op_pot = Operator(
+            char_id="char_test_pot",
+            name="有潜能干员",
+            elite={
+                "e0": StatBlock(level=50, hp=1000, atk=300, defense=200, res=0),
+                "e1": StatBlock(level=80, hp=1500, atk=500, defense=300, res=10),
+                "e2": StatBlock(level=90, hp=2200, atk=750, defense=380, res=15),
+            },
+            trust={"hp": 100, "atk": 50, "def": 0},
+            potentials=["部署费用-1", "攻击力+25", "第一天赋效果增强", "再部署时间-4秒"],
+        )
+        cp0 = op_render._render_stat_card(op_pot, 440, extra_h=0)
+        yp0 = _last_content_y(cp0)
+        assert yp0 <= cp0.height - op_render.CARD_PAD, f"extra_h=0 有潜能底边距被侵蚀：y={yp0}, h={cp0.height}"
+        for eh in (8, 12, 16, 18, 20, 48, 72):
+            cp = op_render._render_stat_card(op_pot, 440, extra_h=eh)
+            assert cp.height - cp0.height == eh, f"extra_h={eh} 高度不匹配：{cp.height - cp0.height}"
+            yp = _last_content_y(cp)
+            assert yp <= cp.height - op_render.CARD_PAD, f"extra_h={eh} 有潜能吃掉底边距：y={yp}, h={cp.height}"
+            assert yp - yp0 == eh, f"extra_h={eh} 有潜能底部未精确闭合：delta={yp - yp0}"
+        # Hero 底部渐隐末行 alpha 必须为 0
+        solid = _PILImage.new("RGBA", (600, 600), (255, 255, 255, 255))
+        faded = op_render._prepare_hero_portrait(solid, op_nopot, 500, 336, compact=False)
+        assert faded.getpixel((499, 335))[3] == 0, f"Hero 底部末行存在硬切残留：{faded.getpixel((499, 335))}"
+        print("  ✓ [#13/R2小项#2/P2-11/Hero渐隐] 无潜能与有潜能区均精确闭合扩高，Hero 底部渐隐至 0")
+
+        # #14 AssetStore 并发 close/save 竞态：close() 返回后绝不再产生新落盘或同名覆盖写
+        store_dir = os.path.join(tmp, "assets")
+        st = AssetStore(store_dir)
+        sample_img = _PILImage.new("RGBA", (32, 32), (100, 150, 200, 255))
+        sample_rgb = sample_img.convert("RGB")
+        stop_ev = threading.Event()
+        w_counter = [0]
+
+        def _hammer_save(wid: int) -> None:
+            for seq in range(60):
+                if stop_ev.is_set() and seq > 10:
+                    break
+                # 同时压测新 key 与固定同名 key 覆盖写
+                k = f"race_{wid}_{seq % 8}"
+                st._save_disk(k, sample_img)
+                pf = st._poster_file(f"race_{wid}_{seq % 8}.png")
+                if pf:
+                    st._save_poster_disk(pf, sample_rgb)
+                w_counter[0] += 1
+
+        writers = [threading.Thread(target=_hammer_save, args=(i,)) for i in range(4)]
+        for w in writers:
+            w.start()
+        time.sleep(0.02)
+        st.close()
+        # 紧随 close() 返回后记录所有文件 (mtime_ns, size) 快照，等全部写线程退出后严禁任何新增或同名修改
+        def _file_snapshot(root_d: str) -> dict[str, tuple[int, int]]:
+            out_s: dict[str, tuple[int, int]] = {}
+            for r, _, fs in os.walk(root_d):
+                for fn in fs:
+                    full = os.path.join(r, fn)
+                    stt = os.stat(full)
+                    out_s[os.path.relpath(full, root_d)] = (stt.st_mtime_ns, stt.st_size)
+            return out_s
+
+        snap_at_close = _file_snapshot(store_dir)
+        stop_ev.set()
+        for w in writers:
+            w.join(timeout=5.0)
+        snap_after_join = _file_snapshot(store_dir)
+        assert snap_after_join == snap_at_close, (
+            f"AssetStore.close() 返回后仍有并发写线程落盘或覆盖："
+            f"new={set(snap_after_join) - set(snap_at_close)}, "
+            f"modified={[k for k in snap_after_join if snap_at_close.get(k) != snap_after_join[k]]}"
+        )
+        st._save_disk("after_close_key", sample_img)
+        p_after = st._cache_file("after_close_key")
+        assert p_after and not os.path.exists(p_after), "AssetStore 关闭后顺序写仍落盘"
+        print("  ✓ [#14] AssetStore 并发 close/save 竞态（含同名覆盖）与关闭后写盘均严禁落盘")
+
+        # 缺口 #8：Prts.prune_cache 容量 LRU 上限 + net.fetch closed 回退边界
+        lru_dir = os.path.join(tmp, "prts_lru")
+        prts_lru = Prts(lru_dir, ttl=3600)
+        sub_d = os.path.join(lru_dir, "prts", "00")
+        os.makedirs(sub_d, exist_ok=True)
+        blob_1m = json.dumps({"ts": time.time(), "data": {"pad": "x" * (1024 * 1024)}}).encode("utf-8")
+        now_m = time.time()
+        for idx in range(19):
+            fp = os.path.join(sub_d, f"item_{idx:02d}.json")
+            Path(fp).write_bytes(blob_1m)
+            os.utime(fp, (now_m - (19 - idx) * 10, now_m - (19 - idx) * 10))
+        res_lru = prts_lru.prune_cache(max_age_days=30, max_mb=16)
+        assert res_lru["removed_files"] >= 5, f"prune_cache 16MB LRU 未淘汰旧文件：{res_lru}"
+        assert not os.path.exists(os.path.join(sub_d, "item_00.json"))
+        assert os.path.exists(os.path.join(sub_d, "item_18.json"))
+
+        orig_get_cli = ark_net._get_http_client
+        orig_uopen = ark_net._urlopen_fetch
+        try:
+            ark_net._urlopen_fetch = lambda *_a, **_kw: b"URLOPEN_OK"  # type: ignore[assignment]
+
+            class _ClosedCli:
+                is_closed = True
+                def request(self, *_a, **_kw):
+                    raise AssertionError("is_closed=True 时不应再调用 client.request")
+
+            ark_net._get_http_client = lambda: _ClosedCli()  # type: ignore[assignment]
+            assert ark_net.fetch("https://prts.wiki/test", retries=1) == b"URLOPEN_OK"
+
+            class _CloseRaceCli:
+                is_closed = False
+                def request(self, *_a, **_kw):
+                    raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+            ark_net._get_http_client = lambda: _CloseRaceCli()  # type: ignore[assignment]
+            assert ark_net.fetch("https://prts.wiki/test", retries=1) == b"URLOPEN_OK"
+
+            class _PeerClosedCli:
+                is_closed = False
+                def request(self, *_a, **_kw):
+                    raise RuntimeError("connection closed by peer")
+
+            ark_net._get_http_client = lambda: _PeerClosedCli()  # type: ignore[assignment]
+            err_propagated = False
+            try:
+                ark_net.fetch("https://prts.wiki/test", retries=1)
+            except RuntimeError as rexc:
+                err_propagated = "peer" in str(rexc)
+            assert err_propagated, "普通 RuntimeError('connection closed by peer') 不应被误判为连接池关闭"
+        finally:
+            ark_net._get_http_client = orig_get_cli  # type: ignore[assignment]
+            ark_net._urlopen_fetch = orig_uopen  # type: ignore[assignment]
+        print("  ✓ [R2小项#1/缺口#8] Prts.prune_cache LRU 容量淘汰与 net.fetch 连接池关闭精准回退通过")
+
+        # Minor #1/#2/#3：常驻 start_ts 排序、公告 10 六星不截断、Gameinfo 资源全开解析
+        now_perm = 20_000_000
+        p_old = Activity(name="旧常驻", kind="集成战略", start=1_000_000, end=now_perm + 300 * 86400, page="旧常驻", revision=5_000_000)
+        p_new = Activity(name="新常驻", kind="生息演算", start=2_000_000, end=now_perm + 300 * 86400, page="新常驻", revision=4_000_000)
+        p_rows = Calendar(prts_tmp)._permanent_rows([p_old, p_new], now=now_perm)
+        assert [r["name"] for r in p_rows] == ["新常驻", "旧常驻"] and p_rows[0]["start_ts"] == 2_000_000, p_rows
+
+        ann_10 = (
+            "== 【卫戍寻访】限时开启 ==\n"
+            "活动时间：11月08日 16:00 - 11月22日 03:59\n"
+            "★★★★★★（6★出率：2%）：甲 / 乙 / 丙 / 丁 / 戊 / 己 / 庚 / 辛 / 壬 / 癸\n"
+        )
+        b10 = parse_announce_banners(ann_10, year_hint=_to_ts("2026-11-01 00:00"))
+        assert len(b10) == 1 and len(b10[0].six) == 10, b10
+
+        gi_txt = (
+            '*资源关卡全开-起始：<section class="lst" begin=cndlystart />2026-09-29 16:00<section class="lst" end=cndlystart />\n'
+            '*资源关卡全开-结束：<section class="lst" begin=cndlyend />2026-10-20 03:59<section class="lst" end=cndlyend />\n'
+        )
+        win = parse_gameinfo_resource_all_open(gi_txt)
+        assert win == (_to_ts("2026-09-29 16:00"), _to_ts("2026-10-20 03:59")), win
+        dr_in = daily_resources(now=_to_ts("2026-10-01 12:00"), all_open_window=win)
+        dr_out = daily_resources(now=_to_ts("2026-10-25 12:00"), all_open_window=win)
+        assert dr_in["all_open"] is True and all(s["open"] for s in dr_in["supply"] + dr_in["chip"])
+        assert dr_out["all_open"] is False
+        print("  ✓ [小项#1/#2/#3] 常驻 start_ts 排序、公告 10 六星保留、PRTS Gameinfo 资源全开解析通过")
+
+        # Minor #7：损坏字体文件跳过并继续加载下一个可用候选
+        bad_font = os.path.join(tmp, "corrupt.ttf")
+        Path(bad_font).write_bytes(b"NOT_A_VALID_FONT")
+        fl = FontLibrary()
+        fl._vf = None
+        fl._REGULAR_CANDIDATES = (bad_font,) + fl._REGULAR_CANDIDATES
+        loaded_font = fl.get(16, 400)
+        assert loaded_font is not None
+        print("  ✓ [小项#7] 损坏字体候选自动跳过并回退可用字体")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # #4 / 缺口 #6 中文重叠前缀按长度降序 + 中英文标点边界校验
+    orig_prefixes = list(p.config.basic.command_prefixes)
+    try:
+        p.config.basic.command_prefixes = ["方舟", "方舟助手", "/方舟", "/方舟助手", "!"]
+        assert p._match_prefix("方舟助手 逻各斯") == ("方舟助手", "逻各斯")
+        assert p._match_prefix("方舟助手！逻各斯") == ("方舟助手", "逻各斯")
+        assert p._match_prefix("方舟助手") == ("方舟助手", "")
+        assert p._match_prefix("/方舟助手 逻各斯") == ("/方舟助手", "逻各斯")
+        assert p._match_prefix("方舟：逻各斯") == ("方舟", "逻各斯")
+        assert p._match_prefix("方舟！逻各斯") == ("方舟", "逻各斯")
+        assert p._match_prefix("方舟，逻各斯") == ("方舟", "逻各斯")
+        assert p._match_prefix("方舟今天维护吗") is None
+        assert p._match_prefix("方舟的剧情真好") is None
+        assert p._match_prefix("!逻各斯") == ("!", "逻各斯")
+        p.config.basic.command_prefixes = ["方舟"]
+        assert p._match_prefix("方舟助手 逻各斯") is None
+    finally:
+        p.config.basic.command_prefixes = orig_prefixes
+    print("  ✓ [#4/缺口#6] 中文重叠前缀长度降序匹配与中英文标点词边界校验通过")
+
+    # #5 全路径会话隔离（help / debug / broadcast 不借用 _last_*）
+    orig_last = (p._last_stream_id, p._last_user_id, p._last_is_group, p._last_platform, p._last_chat_id)
+    orig_b_en = p.config.broadcast.enabled
+    orig_b_ids = list(p.config.broadcast.group_ids)
+    try:
+        p.config.broadcast.enabled = True
+        p.config.broadcast.group_ids = ["777777"]
+        p._last_stream_id = "stolen-stream"
+        p._last_user_id = "admin-999"
+        p._last_is_group = True
+        p._last_platform = "qq"
+        p._last_chat_id = "777777"
+        help_no_ctx, _ = await p._answer("help", {})
+        assert "已加入活动提醒播报" not in help_no_ctx, help_no_ctx
+        dbg_no_ctx, _ = await p._answer("debug", {})
+        assert "777777" not in dbg_no_ctx and "stolen-stream" not in dbg_no_ctx, dbg_no_ctx
+    finally:
+        (p._last_stream_id, p._last_user_id, p._last_is_group, p._last_platform, p._last_chat_id) = orig_last
+        p.config.broadcast.enabled = orig_b_en
+        p.config.broadcast.group_ids = orig_b_ids
+    print("  ✓ [#5] help/debug/broadcast 等全路径严禁借用全局 _last_*")
+
+    # #2 WebUI 日历接口单一 deadline 总预算不串行叠加（含 permanent_recent / permanent_regular 字段）
+    emp = p._empty_calendar_payload(loading=True)
+    assert "permanent_recent" in emp and "permanent_regular" in emp, sorted(emp.keys())
+    orig_ref_fn = p._ensure_webui_refresh_task
+    orig_svc = p._service
+    try:
+        async def _hang():
+            await asyncio.sleep(30.0)
+
+        t_hang = asyncio.create_task(_hang())
+        p._ensure_webui_refresh_task = lambda: t_hang  # type: ignore[assignment]
+        t0 = time.monotonic()
+        # 传紧缩 deadline 验证所有阶段共享同一总预算，绝不叠加等待
+        res_dl = await p._api_calendar_with_deadline(refresh=True, deadline=time.monotonic() + 0.6)
+        elapsed_dl = time.monotonic() - t0
+        assert elapsed_dl < 1.5, f"共享 deadline 失效，耗时 {elapsed_dl:.2f}s"
+        assert "permanent_recent" in res_dl and "permanent_regular" in res_dl
+        t_hang.cancel()
+        try:
+            await t_hang
+        except asyncio.CancelledError:
+            pass
+    finally:
+        p._ensure_webui_refresh_task = orig_ref_fn  # type: ignore[assignment]
+        p._service = orig_svc
+    print("  ✓ [#2/小项#15] WebUI 日历共享总预算不叠加，且补齐 permanent_recent/permanent_regular")
+
+    # #6 / 缺口 #5 播报图文投递对称性：图失败走文字兜底；图成功+文失败不写去重且下轮恢复只补发文字不重复刷图
+    tmp_b = tempfile.mkdtemp(prefix="arkbcast-sym-")
+    orig_cache = p.config.basic.cache_dir
+    orig_service = p._service
+    orig_ids = list(p.config.broadcast.group_ids)
+    orig_enabled = p.config.broadcast.enabled
+    orig_fallback = p.config.render.text_fallback
+    orig_send_img, orig_send_txt = p.ctx.send.image, p.ctx.send.text
+    orig_persona = p.ctx.persona_text
+    try:
+        p.config.basic.cache_dir = os.path.join(tmp_b, "cache")
+        p.config.broadcast.enabled = True
+        p.config.broadcast.group_ids = ["828684887"]
+        end_ts = time.time() + 4 * 3600
+        p._service = _FakeCalendarSvc(rows=[{
+            "type": "activity", "name": "对称测试", "left": "剩 4.0 小时",
+            "end": "12-04 04:00", "end_ts": end_ts, "key": f"activity:对称测试:{int(end_ts)}",
+        }])  # type: ignore[assignment]
+        p.ctx.persona_text = ""
+
+        # 场景 A：图失败 + text_fallback=True + 文成功 -> 发送文字且记录去重
+        p._announced = {}
+        p._broadcast_backoff.clear()
+        p._broadcast_img_sent.clear()
+        p.config.render.text_fallback = True
+        _reset_send(p)
+        p.ctx.send.image = lambda *_a, **_kw: asyncio.sleep(0, result=False)  # type: ignore[assignment]
+        fired_a = await p._broadcast_once(now=end_ts - 4 * 3600)
+        assert fired_a and p.ctx.send.texts and p._announced, "图失败+text_fallback=True 未走文字兜底"
+
+        # 场景 B：图成功 + 文失败 -> 绝不能写 _announced；恢复后补发只发文字，不重复发送图片
+        p._announced = {}
+        p._broadcast_backoff.clear()
+        p._broadcast_img_sent.clear()
+        _reset_send(p)
+        p.ctx.send.image = orig_send_img  # type: ignore[assignment]
+        p.ctx.send.text = lambda *_a, **_kw: asyncio.sleep(0, result=False)  # type: ignore[assignment]
+        fired_b1 = await p._broadcast_once(now=end_ts - 4 * 3600)
+        assert not fired_b1 and not p._announced and len(p.ctx.send.images) == 1, "图成功但文失败时误写了 _announced"
+        p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
+        fired_b2 = await p._broadcast_once(now=end_ts - 4 * 3600 + 60)
+        assert fired_b2 and p._announced and len(p.ctx.send.texts) == 1, "文字恢复后未成功补发"
+        assert len(p.ctx.send.images) == 1, f"文字重试补发时重复发送了图片：{len(p.ctx.send.images)}"
+    finally:
+        p.ctx.send.image = orig_send_img  # type: ignore[assignment]
+        p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
+        p.ctx.persona_text = orig_persona
+        p.config.render.text_fallback = orig_fallback
+        p.config.broadcast.enabled = orig_enabled
+        p.config.broadcast.group_ids = orig_ids
+        p.config.basic.cache_dir = orig_cache
+        p._service = orig_service
+        p._announced = {}
+        p._broadcast_backoff.clear()
+        p._broadcast_img_sent.clear()
+        shutil.rmtree(tmp_b, ignore_errors=True)
+    print("  ✓ [#6/缺口#5] 播报图文投递对称，图成文败不写去重且补发不重复刷图")
+
+    # R2-2 / 缺口 #7：on_unload 等待在途 _run 任务收敛，并原子拒收新提交不泄漏线程池
+    p_iso = make_plugin()
+    await p_iso.on_load()
+    job_done: list[str] = []
+    job_started = threading.Event()
+
+    def _slow_bg() -> None:
+        job_started.set()
+        time.sleep(0.18)
+        job_done.append("ok")
+
+    bg_task = asyncio.create_task(p_iso._run(_slow_bg))
+    assert await asyncio.get_running_loop().run_in_executor(None, lambda: job_started.wait(2.0))
+    await p_iso.on_unload()
+    assert job_done == ["ok"], f"on_unload 未等在途线程池任务收敛：{job_done}"
+    assert p_iso._executor is None and p_iso._unloading is True
+    rejected = False
+    try:
+        await p_iso._run(lambda: 1)
+    except RuntimeError:
+        rejected = True
+    assert rejected and p_iso._executor is None, "卸载后 _run 未拒收或泄漏新建了线程池"
+    try:
+        await bg_task
+    except Exception:
+        pass
+    # 恢复主测试实例所需 HTTP 连接池状态（on_unload 关了全局池）
+    ark_net.reopen_http_pool()
+    print("  ✓ [R2-2/缺口#7] on_unload 完整收敛在途线程池任务并原子阻止新池泄漏")
+
+    # 小项 #11：plugin.enabled 切 False 时取消三个后台协程，切回 True 时重建
+    orig_plg_en = p.config.plugin.enabled
+    try:
+        p.config.plugin.enabled = False
+        await p.on_config_update("plugin", {}, p.config.plugin.config_version)
+        assert p._warmup_task is None and p._sync_task is None and p._broadcast_task is None
+        p.config.plugin.enabled = True
+        await p.on_config_update("plugin", {}, p.config.plugin.config_version)
+        assert p._sync_task is not None and p._broadcast_task is not None
+    finally:
+        p.config.plugin.enabled = orig_plg_en
+    print("  ✓ [小项#11] 禁用插件停止后台空转协程、重新启用自动重建")
+
+    # 小项 #14：webui.json actions.refresh 不再声明无用参数
+    decl = json.loads((Path(ROOT) / "webui.json").read_text(encoding="utf-8"))
+    assert "parameters" not in decl["pages"][0]["actions"]["refresh"], decl["pages"][0]["actions"]["refresh"]
+    print("  ✓ [小项#14] webui.json refresh action 契约与后端参数一致")
+
+
+async def test_v267_round3_audit_regressions(p: ArknightsMasterPlugin) -> None:
+    """第三轮独立审计（AUDIT_v2.6.7.md）P0/P1/P2 后端回归测试。"""
+    import shutil
+    import tempfile
+    import threading
+    from PIL import Image as _PILImage
+    import arkmaster.calendar as cal_mod
+    from arkmaster.calendar import Activity, Banner, Calendar, parse_rotating_banners
+    from arkmaster.calendar_render import render_calendar
+    from arkmaster.assets import AssetStore
+    from arkmaster.prts import Prts, PrtsError
+    from arkmaster.service import ArkService, ServiceConfig
+    import arkmaster.net as ark_net
+    import arkmaster.render as op_render
+
+    tmp = tempfile.mkdtemp(prefix="arkr3-")
+    try:
+        # P0-1：超时/降级返回 degraded=True，api_calendar_refresh 在降级时返回 ok=False
+        emp_deg = p._empty_calendar_payload(loading=False, degraded=True)
+        assert emp_deg["degraded"] is True and emp_deg["loading"] is False
+        emp_load = p._empty_calendar_payload(loading=True, degraded=False)
+        assert emp_load["degraded"] is False and emp_load["loading"] is True
+
+        orig_ref_fn = p._ensure_webui_refresh_task
+        orig_build = p._build_calendar_payload
+        try:
+            async def _hang_ref():
+                await asyncio.sleep(30.0)
+
+            t_hang = asyncio.create_task(_hang_ref())
+            p._ensure_webui_refresh_task = lambda: t_hang  # type: ignore[assignment]
+            p._build_calendar_payload = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[assignment]
+            res_timeout = await p._api_calendar_with_deadline(refresh=True, deadline=time.monotonic() + 0.15)
+            assert res_timeout.get("degraded") is True, res_timeout
+            t_hang.cancel()
+            try:
+                await t_hang
+            except asyncio.CancelledError:
+                pass
+        finally:
+            p._ensure_webui_refresh_task = orig_ref_fn  # type: ignore[assignment]
+            p._build_calendar_payload = orig_build  # type: ignore[assignment]
+
+        orig_with_dl = p._api_calendar_with_deadline
+        orig_ref_task = p._webui_refresh_task
+        orig_ensure_ref = p._ensure_webui_refresh_task
+        try:
+            # 关键：必须把「启动刷新」也打桩成已完成的协程。
+            # 只置 _webui_refresh_task = None 会让 api_calendar_refresh 真的启动一次联网刷新，
+            # 断言就变成「PRTS 能否在 4.5s 内返回」——网络慢或限流时必挂（本测试不依赖网络）。
+            p._webui_refresh_task = None
+
+            async def _instant_ref() -> None:
+                return None
+
+            t_instant = asyncio.create_task(_instant_ref())
+            p._ensure_webui_refresh_task = lambda: t_instant  # type: ignore[assignment]
+
+            async def _fake_degraded(*_a, **_kw):
+                return p._empty_calendar_payload(loading=False, degraded=True)
+            p._api_calendar_with_deadline = _fake_degraded  # type: ignore[assignment]
+            ref_res = await p.api_calendar_refresh()
+            assert ref_res.get("done") is True and ref_res.get("ok") is False, ref_res
+        finally:
+            p._api_calendar_with_deadline = orig_with_dl  # type: ignore[assignment]
+            p._ensure_webui_refresh_task = orig_ensure_ref  # type: ignore[assignment]
+            p._webui_refresh_task = orig_ref_task
+        print("  ✓ [P0-1] 降级载荷显式标记 degraded=True，api_calendar_refresh 返回 ok=False")
+
+        # P0-2：api_sync 触发瞬间即同步置 running=True（零事件循环竞态窗口）
+        p_sync = make_plugin()
+        await p_sync.on_load()
+        sync_gate = threading.Event()
+        sync_started = threading.Event()
+
+        def _fake_sync(verbose=True, on_progress=None):
+            sync_started.set()
+            if on_progress:
+                on_progress({"step": 1, "total": 11, "label": "进行中", "done": []})
+            sync_gate.wait(timeout=3.0)
+            return ""
+
+        p_sync._service = p_sync.svc  # 服务是懒加载的：先物化，再替换同步实现
+        p_sync._service.sync = _fake_sync  # type: ignore[assignment]
+        res_sync = await p_sync.api_sync()
+        assert res_sync["status"]["sync"]["running"] is True, f"api_sync 未立即暴露 running=True：{res_sync}"
+
+        # P1-5：模拟超时/错误收敛后旧世代迟到 _on_progress 回调绝不能把状态改回 running
+        assert await asyncio.get_running_loop().run_in_executor(None, lambda: sync_started.wait(2.0))
+        # 先把当前任务取消并记录 error 状态，再验证迟到的 progress 不会篡改
+        p_sync._webui_sync_gen += 1
+        p_sync._webui_sync_state = {
+            "running": False, "state": "error", "error": "模拟超时",
+            "step": 1, "total": 11, "label": "同步超时", "results": [], "elapsed": 1.0,
+            "started_at": 0.0, "finished_at": time.time(),
+        }
+        sync_gate.set()
+        if p_sync._webui_sync_task is not None:
+            try:
+                await asyncio.wait_for(p_sync._webui_sync_task, timeout=3.0)
+            except Exception:
+                pass
+        assert p_sync._webui_sync_state["state"] == "error" and p_sync._webui_sync_state["running"] is False, (
+            f"旧世代回调篡改了 sync 状态：{p_sync._webui_sync_state}"
+        )
+        await p_sync.on_unload()
+        ark_net.reopen_http_pool()
+        print("  ✓ [P0-2/P1-5] api_sync 零窗口置 running=True，同步进度回调受世代号保护")
+
+        # P0-3：Calendar 锁与网络 I/O 分离 + 单飞去重
+        cal_sf = Calendar(Prts(os.path.join(tmp, "cal_sf")))
+        ev_act_in = threading.Event()
+        ev_ban_in = threading.Event()
+        ev_both = threading.Event()
+        ask_calls = [0]
+        ask_lock = threading.Lock()
+
+        def _slow_ask(now, refresh=False):
+            with ask_lock:
+                ask_calls[0] += 1
+            ev_act_in.set()
+            ev_both.wait(timeout=2.5)
+            return {}
+
+        def _slow_perm(refresh=False):
+            with ask_lock:
+                ask_calls[0] += 1
+            ev_act_in.set()
+            ev_both.wait(timeout=2.5)
+            return {}
+
+        def _slow_wikitext(page, refresh=False, max_age=None):
+            ev_ban_in.set()
+            ev_both.wait(timeout=2.5)
+            return ""
+
+        cal_sf._ask_query = _slow_ask  # type: ignore[assignment]
+        cal_sf._ask_permanent_query = _slow_perm  # type: ignore[assignment]
+        cal_sf.prts.wikitext = _slow_wikitext  # type: ignore[assignment]
+        t_act = threading.Thread(target=cal_sf.activities, kwargs={"refresh": True})
+        t_ban = threading.Thread(target=cal_sf.banners, kwargs={"refresh": True, "activities": []})
+        t_act.start()
+        t_ban.start()
+        assert ev_act_in.wait(timeout=2.0) and ev_ban_in.wait(timeout=2.0), "activities 与 banners 被 self._lock 互相阻塞"
+        ev_both.set()
+        t_act.join(timeout=3.0)
+        t_ban.join(timeout=3.0)
+
+        # 并发 3 个同 key activities(refresh=True) 只执行 1 次网络请求（single-flight）
+        ask_calls[0] = 0
+        ev_go = threading.Event()
+        ev_entered = threading.Event()
+
+        def _sf_ask(now, refresh=False):
+            with ask_lock:
+                ask_calls[0] += 1
+            ev_entered.set()
+            ev_go.wait(timeout=2.0)
+            return {}
+
+        def _sf_perm(refresh=False):
+            with ask_lock:
+                ask_calls[0] += 1
+            ev_entered.set()
+            ev_go.wait(timeout=2.0)
+            return {}
+
+        cal_sf._ask_query = _sf_ask  # type: ignore[assignment]
+        cal_sf._ask_permanent_query = _sf_perm  # type: ignore[assignment]
+        # 2 个并发查（每次 activities 内部调 2 次 _ask_query：主活动 + 常驻，3 线程单飞应仅 1*2 = 2 次，而非 3*2 = 6 次）
+        ths = [threading.Thread(target=cal_sf.activities, kwargs={"refresh": True}) for _ in range(3)]
+        for th in ths:
+            th.start()
+        assert ev_entered.wait(timeout=2.0)
+        time.sleep(0.05)
+        ev_go.set()
+        for th in ths:
+            th.join(timeout=3.0)
+        assert ask_calls[0] == 2, f"activities single-flight 未生效，ask 调用次数={ask_calls[0]}"
+        print("  ✓ [P0-3] Calendar 锁外执行网络 I/O，activities/banners 并发互不阻塞且同 key 单飞去重")
+
+        # P0-4 + P1-10：_stages_cached 超时且有旧缓存立即返回旧缓存；sync/close 递增 _stage_gen
+        svc_st = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "st_stale")))
+        svc_st._STAGE_WAIT_TIMEOUT = 0.08
+        svc_st._stage_cache = [{"stage": "OLD_OK"}]
+        svc_st._stage_cache_ts = time.time() - 999999  # 已过期，但仍有旧缓存
+        ev_owner_in = threading.Event()
+        ev_owner_go = threading.Event()
+        sv_calls = [0]
+
+        def _slow_sv():
+            sv_calls[0] += 1
+            ev_owner_in.set()
+            ev_owner_go.wait(timeout=3.0)
+            return [{"stage": "FRESH"}]
+
+        svc_st.stage_values = _slow_sv  # type: ignore[assignment]
+        t_owner = threading.Thread(target=svc_st._stages_cached)
+        t_owner.start()
+        assert ev_owner_in.wait(timeout=2.0)
+        t0_w = time.monotonic()
+        waiter_res = svc_st._stages_cached()
+        dt_w = time.monotonic() - t0_w
+        assert waiter_res == [{"stage": "OLD_OK"}], f"超时有旧缓存未直接返回旧缓存：{waiter_res}"
+        assert dt_w < 0.6 and sv_calls[0] == 1, f"超时有旧缓存仍额外跑了 fallback：dt={dt_w:.2f}s calls={sv_calls[0]}"
+        # P1-10：sync() 清缓存必须递增 _stage_gen，防止在途旧计算回写覆盖
+        gen_before = svc_st._stage_gen
+        svc_st.prts.clear_cache = lambda: None  # type: ignore[assignment]
+        svc_st.yituliu.refresh = lambda: None  # type: ignore[assignment]
+        svc_st.penguin.refresh = lambda: None  # type: ignore[assignment]
+        svc_st.sync()
+        assert svc_st._stage_gen > gen_before, "sync() 清缓存未递增 _stage_gen"
+        ev_owner_go.set()
+        t_owner.join(timeout=3.0)
+        assert svc_st._stage_cache is None, f"sync() 之前在途计算回写了旧缓存：{svc_st._stage_cache}"
+        gen_before_close = svc_st._stage_gen
+        svc_st.close()
+        assert svc_st._stage_gen > gen_before_close, "close() 清缓存未递增 _stage_gen"
+        print("  ✓ [P0-4/P1-10] _stages_cached 有旧缓存超时直返，sync/close 递增 _stage_gen 防旧值回写")
+
+        # P0-5：calendar_media_batch fail-closed（无磁盘快照时严禁联网且拒绝任意文件）
+        svc_fc = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "fc")))
+        net_called = [0]
+        svc_fc.calendar.snapshot = lambda *a, **kw: (net_called.__setitem__(0, net_called[0] + 1) or {})  # type: ignore[assignment]
+        res_fc = svc_fc.calendar_media_batch(["任意外部图片.png"])
+        assert res_fc["items"] == {} and res_fc["missing"] == ["任意外部图片.png"], res_fc
+        assert net_called[0] == 0, f"fail-closed 路径意外触发了 snapshot() 联网：{net_called[0]}"
+        # 写入合法磁盘快照记录后，白名单应只放行快照内图片
+        svc_fc._record_allowed_images({
+            "activities": {"current": [{"image": "活动横幅_测试.png"}], "upcoming": [], "ended": []},
+            "banners": {"current": [], "upcoming": [], "ended": []},
+            "permanent": [],
+        })
+        assert "活动横幅_测试.png" in svc_fc._allowed_snapshot_images()
+        assert "非法外链图.png" not in svc_fc._allowed_snapshot_images()
+        svc_fc.close()
+        print("  ✓ [P0-5] calendar_media_batch 严格 fail-closed 且绝不触发联网快照")
+
+        # P0-6 + P1-11：AssetStore.submit 关池返回 None 不抛异常；WebUI 预取走独立 _webui_pool 且海报上限 <= 12
+        svc_pool = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "pool")))
+        webui_calls: list[str] = []
+        main_pool_called = [0]
+        orig_main_submit = svc_pool.store.submit
+        orig_webui_submit = svc_pool._webui_submit
+
+        def _spy_main_submit(fn, *a, **kw):
+            main_pool_called[0] += 1
+            return orig_main_submit(fn, *a, **kw)
+
+        def _spy_webui_submit(fn, *a, **kw):
+            if a:
+                webui_calls.append(str(a[0]))
+            return None
+
+        svc_pool.store.submit = _spy_main_submit  # type: ignore[assignment]
+        svc_pool._webui_submit = _spy_webui_submit  # type: ignore[assignment]
+        big_snap = {
+            "activities": {
+                "current": [{"image": f"act_{i}.png"} for i in range(20)],
+                "upcoming": [],
+                "ended": [{"image": f"end_{i}.png"} for i in range(10)],
+            },
+            "banners": {"current": [], "upcoming": [], "ended": []},
+            "permanent": [],
+        }
+        svc_pool._calendar_assets(big_snap, webui=True, timeout=0.5)
+        assert main_pool_called[0] == 0, "WebUI 预取误占用了聊天侧主 store._pool"
+        assert len(webui_calls) <= 12, f"WebUI 预取海报未限额 <=12：{len(webui_calls)}"
+        svc_pool.store.submit = orig_main_submit  # type: ignore[assignment]
+        svc_pool._webui_submit = orig_webui_submit  # type: ignore[assignment]
+        svc_pool.close()
+        # ArkService.close() 默认不关闭共享 AssetStore（close_store=False 是设计），
+        # 所以这里单独建一个 store 验证「关池后 submit 原子返回 None」的契约。
+        store_closed = AssetStore(os.path.join(tmp, "store_closed"))
+        store_closed.close()
+        assert store_closed.submit(lambda: 1) is None, "AssetStore 关闭后 submit 未返回 None"
+        print("  ✓ [P0-6/P1-11] WebUI 预取隔离至独立池且 <=12 上限，AssetStore.submit 关池原子返回 None")
+
+        # P1-4 + P1-9：页面预取瞬态失败不覆盖 banners 缓存；冷启动 perm_data 失败不写无常驻 activities 缓存
+        cal_pf = Calendar(Prts(os.path.join(tmp, "cal_pf")), root=os.path.join(tmp, "cal_pf", "calendar"))
+        os.makedirs(cal_pf.root, exist_ok=True)
+        # P1-9 冷启动 perm 失败不落盘
+        def _ask_main_ok(now, refresh=False):
+            return {
+                "query": {
+                    "results": {
+                        "活动A": {
+                            "printouts": {
+                                "活动类型": ["支线故事"],
+                                "活动开始时间": [{"timestamp": "1760000000"}],
+                                "活动结束时间": [{"timestamp": "1761000000"}],
+                            }
+                        }
+                    }
+                }
+            }
+
+        def _ask_perm_fail(refresh=False):
+            raise PrtsError("simulated perm failure")
+
+        cal_pf._ask_query = _ask_main_ok  # type: ignore[assignment]
+        cal_pf._ask_permanent_query = _ask_perm_fail  # type: ignore[assignment]
+        acts_pf = cal_pf.activities(now=1760500000.0, refresh=True)
+        assert len(acts_pf) == 1
+        assert cal_pf._read_disk("activities_v2", 86400) is None, "冷启动常驻失败仍把缺常驻快照落盘了"
+
+        # P1-4 页面预取瞬态失败置 partial_fail，不落盘 banners_v2
+        cal_pf.prts.wikitext = lambda page, refresh=False, max_age=None: (  # type: ignore[assignment]
+            (_ for _ in ()).throw(PrtsError("network timeout"))
+            if page not in ("卡池一览", "卡池一览/限时寻访")
+            else "占位正文：解析函数已被打桩"
+        )
+        orig_pb2, orig_pr2 = cal_mod.parse_banners, cal_mod.parse_rotating_banners
+        now_pf = time.time()
+        try:
+            cal_mod.parse_banners = lambda _t: [Banner(name="池A", page="池A", series="", start=int(now_pf - 3600), end=int(now_pf + 86400), six=["甲"])]  # type: ignore[assignment]
+            cal_mod.parse_rotating_banners = lambda _t: []  # type: ignore[assignment]
+            cal_pf.banners(
+                refresh=True,
+                # 公告页必须在「进行中/即将开启/近期结束」窗口内，否则会被 recent_acts 过滤掉，prefetch 根本不发生
+                activities=[Activity(name="公告活动", kind="支线故事", start=int(now_pf - 3600), end=int(now_pf + 86400), page="某公告活动页")],
+            )
+        finally:
+            cal_mod.parse_banners, cal_mod.parse_rotating_banners = orig_pb2, orig_pr2
+        assert cal_pf._read_disk("banners_v2", 86400) is None, "页面预取瞬态失败仍把残缺 banners 落盘了"
+        print("  ✓ [P1-4/P1-9] 页面预取瞬态失败与常驻查询失败均不落盘污染 30 分钟缓存")
+
+        # P1-8：同期同六星但编号/名称不同的卡池绝不错误归并（走真实 banners() 去重链路）
+        now_b = time.time()
+        b_same6_a = Banner(name="联合行动24", page="联合行动24", series="联合行动", start=int(now_b - 86400), end=int(now_b + 86400), six=["银灰", "玛恩纳", "逻各斯", "维什戴尔"], special=True)
+        b_same6_b = Banner(name="联合行动25", page="联合行动25", series="联合行动", start=int(now_b - 86400), end=int(now_b + 86400), six=["银灰", "玛恩纳", "逻各斯", "维什戴尔"], special=True)
+        b_same6_diff = Banner(name="特别寻访甲", page="特别寻访甲", series="特殊寻访", start=int(now_b - 86400), end=int(now_b + 86400), six=["能天使", "陈"], special=True)
+        b_same6_diff2 = Banner(name="特别寻访乙", page="特别寻访乙", series="特殊寻访", start=int(now_b - 86400), end=int(now_b + 86400), six=["能天使", "陈"], special=True)
+        orig_pb3, orig_pr3 = cal_mod.parse_banners, cal_mod.parse_rotating_banners
+        try:
+            cal_mod.parse_banners = lambda _t: [b_same6_a, b_same6_b]  # type: ignore[assignment]
+            cal_mod.parse_rotating_banners = lambda _t: [b_same6_diff, b_same6_diff2]  # type: ignore[assignment]
+            merged_b = cal_pf.banners(refresh=True, activities=[])
+        finally:
+            cal_mod.parse_banners, cal_mod.parse_rotating_banners = orig_pb3, orig_pr3
+        merged_names = {b.name for b in merged_b}
+        assert {"联合行动24", "联合行动25"} <= merged_names, f"不同编号同六星卡池被误吞：{sorted(merged_names)}"
+        assert {"特别寻访甲", "特别寻访乙"} <= merged_names, f"不同名称同六星卡池被误吞：{sorted(merged_names)}"
+        print("  ✓ [P1-8] 同期同六星但名称/编号不同的卡池严格保留不误吞")
+
+        # P1-Annex：E2 对焦负缓存防重复 ZNCC 计算
+        op_render._FOCUS_CACHE.clear()
+        op_render._FOCUS_MISS_CACHE.clear()
+        sp_blank = _PILImage.new("RGBA", (200, 200), (20, 30, 40, 255))
+        bu_blank = _PILImage.new("RGBA", (60, 120), (200, 10, 10, 255))
+        fft_calls = [0]
+        orig_fft = op_render._locate_e2_focus_fft
+
+        def _spy_fft(sp, bu, *, cache_key=""):
+            fft_calls[0] += 1
+            return orig_fft(sp, bu, cache_key=cache_key)
+
+        op_render._locate_e2_focus_fft = _spy_fft  # type: ignore[assignment]
+        try:
+            r1 = op_render._locate_e2_focus(sp_blank, bu_blank, cache_key="miss_test_op")
+            r2 = op_render._locate_e2_focus(sp_blank, bu_blank, cache_key="miss_test_op")
+            assert r1 is None and r2 is None and fft_calls[0] == 1, f"E2 负缓存未生效：fft_calls={fft_calls[0]}"
+        finally:
+            op_render._locate_e2_focus_fft = orig_fft  # type: ignore[assignment]
+        print("  ✓ [P1-Annex] E2 对焦未命中写入短 TTL 负缓存，重复请求 0 次重算")
+
+        # P2-1 + P2-3 + P2-4 + P2-13 + P2-14
+        # P2-1 Calendar.prune_cache 容量 LRU 上限
+        c_dir = os.path.join(tmp, "cal_lru", "calendar")
+        cal_lru = Calendar(Prts(os.path.join(tmp, "cal_lru")), root=c_dir)
+        os.makedirs(c_dir, exist_ok=True)
+        # prune_cache 的容量 LRU 只治理 page-*.json（v2 快照各只有一份、靠覆盖控制体积），
+        # 且 max_mb 有 8MB 安全下限，所以这里按 8MB 上限造 11MB 页面缓存。
+        big_json = json.dumps({"ts": time.time(), "data": "x" * (2200 * 1024)}).encode("utf-8")
+        now_l = time.time()
+        for i in range(5):
+            fp = os.path.join(c_dir, f"page-{i:04d}.json")
+            Path(fp).write_bytes(big_json)
+            os.utime(fp, (now_l - (5 - i) * 10, now_l - (5 - i) * 10))
+        cal_pruned = cal_lru.prune_cache(max_age_days=30, max_mb=8)
+        assert cal_pruned["removed_files"] >= 2, cal_pruned
+        assert not os.path.exists(os.path.join(c_dir, "page-0000.json")), cal_pruned
+
+        # P2-3 net.fetch 严格遵守 deadline 不跨重试放大
+        orig_get_cli2 = ark_net._get_http_client
+        try:
+            class _SlowFailCli:
+                is_closed = False
+                def request(self, *_a, **_kw):
+                    time.sleep(0.06)
+                    raise RuntimeError("transient fail")
+
+            ark_net._get_http_client = lambda: _SlowFailCli()  # type: ignore[assignment]
+            t0_net = time.monotonic()
+            failed_net = False
+            try:
+                ark_net.fetch("https://prts.wiki/test", retries=3, backoff=2.0, deadline=time.monotonic() + 0.12)
+            except Exception:
+                failed_net = True
+            assert failed_net and (time.monotonic() - t0_net) < 0.5, "net.fetch deadline 未限制重试耗时"
+        finally:
+            ark_net._get_http_client = orig_get_cli2  # type: ignore[assignment]
+
+        # P2-4 Prts.api 空 ask results 不写 7 天磁盘缓存
+        prts_empty = Prts(os.path.join(tmp, "prts_empty"))
+        orig_fj = ark_net.fetch_json
+        try:
+            ark_net.fetch_json = lambda *_a, **_kw: {"query": {"results": []}}  # type: ignore[assignment]
+            res_empty = prts_empty.api({"action": "ask", "query": "[[分类:测试]]"})
+            assert res_empty == {"query": {"results": []}}
+            p_dir = os.path.join(tmp, "prts_empty", "prts")
+            cached_files = [fn for _r, _d, fs in os.walk(p_dir) for fn in fs] if os.path.isdir(p_dir) else []
+            assert not cached_files, f"空 ask results 仍被写入 7 天磁盘缓存：{cached_files}"
+        finally:
+            ark_net.fetch_json = orig_fj  # type: ignore[assignment]
+
+        # P2-13 render_calendar 遵循 retention 配置与常驻未截断计数
+        cal_snap_r = {
+            "updated": "2026-12-03 22:00",
+            "activities": {
+                "current": [{"name": "活动1", "kind": "支线故事", "span": "12-01 → 12-15", "left": "剩 5 天", "status": "current", "progress": 50.0}],
+                "upcoming": [],
+                "ended": [{"name": "旧活动", "kind": "故事集", "span": "11-10 → 11-20", "left": "已结束", "status": "ended"}],
+            },
+            "banners": {"current": [], "upcoming": [], "ended": []},
+            "phases": [{"name": "二阶段", "activity": "活动1", "time": "12-08 16:00", "left": "5 天后", "status": "upcoming"}],
+            "permanent_recent": [{"name": "近期肉鸽", "kind": "集成战略", "span": "常驻", "left": "1天前更新", "status": "current"}],
+            "permanent_regular": [{"name": f"常驻{i}", "kind": "生息演算", "span": "常驻", "left": "长期开放", "status": "current"} for i in range(5)],
+            "permanent": [],
+            "retention": {"recent_ended_days": 20, "phase_opened_days": 5, "phase_upcoming_days": 45},
+        }
+        cal_img = render_calendar(cal_snap_r)
+        assert cal_img.width == 1080 and cal_img.height > 400
+
+        # P2-14 父节里带 === 子标题 === 时，子标题不得截断父节正文（表格行仍要解析出来）
+        rot_wiki = (
+            "== 常驻标准寻访 ==\n"
+            "=== 2026年 ===\n"
+            '{| class="wikitable"\n'
+            "|-\n"
+            "| [[文件:轮换197.png]] || 2026-01-01 04:00 - 2026-01-15 03:59 || {{干员头像|银灰}} || {{干员头像|德克萨斯}}\n"
+            "|}\n"
+            "=== 2025年 ===\n"
+            '{| class="wikitable"\n'
+            "|-\n"
+            "| [[文件:轮换196.png]] || 2025-12-18 04:00 - 2026-01-01 03:59 || {{干员头像|艾雅法拉}} || {{干员头像|临光}}\n"
+            "|}\n"
+        )
+        rot_bans = parse_rotating_banners(rot_wiki)
+        assert len(rot_bans) == 2, rot_bans
+        assert {b.six[0] for b in rot_bans if b.six} == {"银灰", "艾雅法拉"}, rot_bans
+
+        # P2-14（公告侧）带 === 子标题 === 的公告小节同样不能被截断，否则特殊寻访整条丢失
+        from arkmaster.calendar import parse_announce_banners, _to_ts
+
+        ann_wiki = (
+            "== 卫戍寻访【联合行动】 ==\n"
+            "=== 开启说明 ===\n"
+            "活动时间：1月1日 16:00 - 1月15日 03:59\n"
+            "★★★★★★：银灰 / 玛恩纳\n"
+        )
+        ann_bans = parse_announce_banners(ann_wiki, year_hint=_to_ts("2026-01-01 00:00"))
+        assert len(ann_bans) == 1, ann_bans
+        assert "联合行动" in ann_bans[0].name, ann_bans[0].name
+        assert ann_bans[0].six == ["银灰", "玛恩纳"], ann_bans[0].six
+        print("  ✓ [P2-1/P2-3/P2-4/P2-13/P2-14] 日历容量淘汰、net deadline、空 ask 防投毒、日历图口径与子标题解析通过")
+
+        # P2-7：/ark逻各斯 无空格直连中文可触发，但 /arknights 与 arknights 绝不误触
+        orig_pf = list(p.config.basic.command_prefixes)
+        try:
+            p.config.basic.command_prefixes = ["/ark", "ark", "方舟"]
+            assert p._match_prefix("/ark逻各斯") == ("/ark", "逻各斯")
+            assert p._match_prefix("/ark 逻各斯") == ("/ark", "逻各斯")
+            assert p._match_prefix("/arknights") is None
+            assert p._match_prefix("arknights") is None
+            assert p._match_prefix("ark逻各斯") is None  # 无符号引导的裸 ASCII 前缀仍要求分隔防误触
+        finally:
+            p.config.basic.command_prefixes = orig_pf
+        print("  ✓ [P2-7] 符号引导前缀 /ark逻各斯 无空格触发且不误触 /arknights")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def test_webui_calendar_js(p: ArknightsMasterPlugin) -> None:
+    """在 Node.js 沙盒中实跑 webui/calendar.html 脚本，验证全部前端状态机与安全回归。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    if not shutil.which("node"):
+        raise Skipped("未检测到 node，跳过 WebUI JS 沙盒测试")
+
+    js_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(m, "missing script tag");
+
+// 最小 DOM + 计时器 + window.maibot 模拟环境，驱动真实 calendar.html 逻辑
+class FakeEl {
+  constructor(id = "", tag = "div") {
+    this.id = id;
+    this.tagName = tag.toUpperCase();
+    this.attrs = {};
+    this._cls = new Set();
+    this._innerHTML = "";
+    this.textContent = "";
+    this.disabled = false;
+    this.src = "";
+    this.alt = "";
+    this.className = "";
+    this.connected = true;
+    this.listeners = {};
+    this.children = [];
+    this.parentNode = { replaceChild() {} };
+    this._props = {};
+    this.style = {
+      setProperty: (k, v) => { this._props[k] = v; },
+      getPropertyValue: (k) => this._props[k] || "",
+      removeProperty: (k) => { delete this._props[k]; },
+    };
+    this.classList = {
+      add: (c) => this._cls.add(c),
+      remove: (c) => this._cls.delete(c),
+      contains: (c) => this._cls.has(c),
+      toggle: (c, f) => (f === undefined ? (this._cls.has(c) ? this._cls.delete(c) : this._cls.add(c)) : (f ? this._cls.add(c) : this._cls.delete(c))),
+    };
+  }
+  set innerHTML(v) { this._innerHTML = String(v); }
+  get innerHTML() { return this._innerHTML; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  dispatch(ev, e = {}) { (this.listeners[ev] || []).forEach(fn => fn.call(this, e)); }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return this.connected ? { top: 200, height: 120, width: 300 } : { top: 0, height: 0, width: 0 }; }
+}
+
+const byId = {};
+for (const id of [
+  "tabBar", "btnRefresh", "btnSync", "pdClose", "modalClose", "modalMask", "modalStage",
+  "modalTitle", "modalSubtitle", "modalBody", "modalPosterImg", "modalHdBadge",
+  "content", "errBox", "toast", "progressDrawer", "pdTitle", "pdMeta", "pdFill", "pdList",
+  "stCur", "stBan", "stUp", "stPerm", "stPermLab", "cntBanners", "cntActs", "cntPerm",
+  "cntPhases", "cntArchive", "updatedText", "footerStamp", "lastSyncText",
+]) {
+  byId[id] = new FakeEl(id);
+}
+
+const posterImgs = [];
+const intervals = [];
+const timeouts = [];
+let nowFake = 1000000;
+
+const fakeDoc = {
+  visibilityState: "visible",
+  documentElement: Object.assign(new FakeEl("html", "html"), { clientHeight: 800 }),
+  body: Object.assign(new FakeEl("body", "body"), { getBoundingClientRect: () => ({ height: 2000, width: 1200 }) }),
+  getElementById: (id) => byId[id] || (byId[id] = new FakeEl(id)),
+  createElement: (tag) => new FakeEl("", tag),
+  contains: (el) => !!(el && el.connected),
+  addEventListener() {},
+  querySelectorAll(sel) {
+    if (sel === "img[data-poster-file]") return posterImgs;
+    return [];
+  },
+};
+
+const pendingDeferreds = {};
+let calUpdated = "2026-12-03 22:00";
+let calOverride = null;
+let calCallCount = 0;
+let mediaCalls = [];
+let actionCalls = [];
+let forceSyncThrow = false;
+
+function mkDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const samplePayload = () => ({
+  updated: calUpdated,
+  loading: false,
+  degraded: false,
+  activities: {
+    current: [{ name: "A1", full_name: "A1", kind: "支线故事", status: "current", span: "12-01 → 12-15", left: "剩 5 天", image: "p1.png", thumb: "data:low" }],
+    upcoming: [],
+    ended: [{ name: "E1", full_name: "E1", kind: "故事集", status: "ended", span: "11-01 → 11-10", left: "已结束", image: "ended1.png", thumb: "data:low" }],
+  },
+  banners: { current: [], upcoming: [], ended: [{ name: "BEnd", image: "bend1.png", status: "ended" }] },
+  permanent: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: "data:low" }],
+  permanent_recent: [],
+  permanent_regular: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: "data:low" }],
+  phases: [],
+  stats: { current: 1, upcoming: 0, ended: 1, banners: 0, permanent: 1, permanent_recent: 0, permanent_regular: 1, phases: 0 },
+  refresh_status: {},
+  sync_status: {},
+});
+
+const win = {
+  parent: {}, // 模拟 iframe
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  addEventListener(ev, fn) { (win._listeners[ev] = win._listeners[ev] || []).push(fn); },
+  dispatch(ev, e) { (win._listeners[ev] || []).forEach(fn => fn(e)); },
+  _listeners: {},
+  maibot: {
+    query(name, args) {
+      if (name === "cal") {
+        calCallCount += 1;
+        if (pendingDeferreds.cal) return pendingDeferreds.cal.promise;
+        if (typeof calOverride === "function") return calOverride();
+        return Promise.resolve(samplePayload());
+      }
+      if (name === "media") {
+        mediaCalls.push(args);
+        if (pendingDeferreds[args.mode]) return pendingDeferreds[args.mode].promise;
+        return Promise.resolve({ items: {}, missing: String(args.files || "").split("\n").filter(Boolean) });
+      }
+      return Promise.resolve({});
+    },
+    action(name, args) {
+      actionCalls.push({ name, args });
+      if (forceSyncThrow) throw new Error("sync bridge failure");
+      if (pendingDeferreds["action_" + name]) return pendingDeferreds["action_" + name].promise;
+      return Promise.resolve({ done: true, ok: true, data: samplePayload(), status: { refresh: { elapsed: 0.2 } } });
+    },
+  },
+};
+
+const ctx = vm.createContext({
+  window: win,
+  document: fakeDoc,
+  console,
+  Date: { now: () => nowFake },
+  Math,
+  Array,
+  Object,
+  String,
+  Number,
+  Promise,
+  Error,
+  isNaN,
+  parseInt,
+  parseFloat,
+  requestAnimationFrame: (fn) => fn(),
+  setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timeouts.push(t); return t; },
+  clearTimeout: (t) => { if (t) t.cleared = true; },
+  setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+  clearInterval() {},
+});
+
+// 暴露内部测试钩子（只附加在 IIFE 尾部前，不修改任何业务逻辑）
+const instrumented = m[1].replace(
+  /\}\)\(\);\s*$/,
+  'window.__TEST__ = { applyPosterToDom, runHdUpgradeStep, upgradeModalPoster, callHost, loadCalendar, triggerForceRefresh, triggerFullSync, syncModalViewport, renderActivitySpotlight, putHdCache, collectPosterFiles, switchTab, getState: () => ({ state, inflight, hdFailed, hdCardCache, hdModalCache, pendingReload, silentFailCount, activeModalFile }) };\n})();'
+);
+
+async function runChecks() {
+  vm.runInContext(instrumented, ctx);
+  await new Promise(r => setImmediate(r));
+  const T = win.__TEST__;
+
+  // 1) perm 分支 spanLine 转义 XSS
+  const spotHtml = T.renderActivitySpotlight(
+    { name: "P1", full_name: "P1", kind: "集成战略", span: "<script>alert(1)</script>", updated: "2026-11-01<img onerror=x>" },
+    { perm: true, permMode: "regular" }
+  );
+  assert(!spotHtml.includes("<script>"), "perm spanLine 未转义 <script>");
+  assert(!spotHtml.includes("<img onerror"), "perm updated 未转义 <img>");
+  assert(spotHtml.includes("&lt;script&gt;"), "缺少转义后文本");
+
+  // 2) 高清图 tier 竞态：modal (tier 2) 先落位，随后返回的 card (tier 1) 绝不降级
+  const imgEl = new FakeEl("", "img");
+  imgEl.setAttribute("data-poster-file", "p1.png");
+  imgEl.setAttribute("data-poster-tier", "0");
+  imgEl.src = "data:low";
+  posterImgs.push(imgEl);
+
+  const dCard = mkDeferred();
+  const dModal = mkDeferred();
+  pendingDeferreds.card = dCard;
+  pendingDeferreds.modal = dModal;
+  T.runHdUpgradeStep();
+  T.upgradeModalPoster("p1.png");
+  dModal.resolve({ items: { "p1.png": "data:modal-1560px" } });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(imgEl.src, "data:modal-1560px");
+  assert.strictEqual(imgEl.getAttribute("data-poster-tier"), "2");
+  dCard.resolve({ items: { "p1.png": "data:card-1040px" } });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(imgEl.src, "data:modal-1560px", "card 覆盖了已加载的 modal 原图");
+  assert.strictEqual(T.getState().hdCardCache["p1.png"], "data:modal-1560px");
+  delete pendingDeferreds.card;
+  delete pendingDeferreds.modal;
+
+  // 3) hdFailed 3 次上限 + 60s 静默轮询（同 updated）不清空，变更 updated 才清空
+  mediaCalls = [];
+  for (let attempt = 0; attempt < 4; attempt++) {
+    nowFake += 60000;
+    T.runHdUpgradeStep();
+    await new Promise(r => setImmediate(r));
+  }
+  assert.strictEqual(mediaCalls.length, 3, "hdFailed 未在 3 次失败后停止：" + mediaCalls.length);
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  nowFake += 60000;
+  T.runHdUpgradeStep();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(mediaCalls.length, 3, "60s 同版本静默轮询架空了 hdFailed 上限");
+  calUpdated = "2026-12-03 22:05";
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  T.runHdUpgradeStep();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(mediaCalls.length, 4, "新快照版本未重置 hdFailed");
+
+  // 4) callHost 同步抛错不泄漏 inflight + inflight >= 2 拦截强刷/同步 + P1-1 12s 超时恢复（迟到 resolve 不二次递减）
+  forceSyncThrow = true;
+  let caughtSync = false;
+  try { await T.callHost("action", "refresh", {}); } catch (e) { caughtSync = true; }
+  assert(caughtSync && T.getState().inflight === 0, "同步抛错泄漏了 inflight");
+  forceSyncThrow = false;
+
+  const dHang = mkDeferred();
+  pendingDeferreds.action_hang = dHang;
+  const beforeTimers = timeouts.length;
+  const pHang = T.callHost("action", "hang", {});
+  assert.strictEqual(T.getState().inflight, 1);
+  const timeoutEntry = timeouts.slice(beforeTimers).find(t => t.ms === 12000 && !t.cleared);
+  assert(timeoutEntry, "callHost 未注册 12s 超时定时器");
+  timeoutEntry.fn();
+  let timedOut = false;
+  try { await pHang; } catch (e) { timedOut = String(e.message || "").includes("超时"); }
+  assert(timedOut && T.getState().inflight === 0, "callHost 超时未释放 inflight");
+  // 迟到 resolve 不应把 inflight 扣成负数或影响后续请求
+  dHang.resolve({ ok: true });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(T.getState().inflight, 0);
+  delete pendingDeferreds.action_hang;
+
+  const d1 = mkDeferred(), d2 = mkDeferred();
+  pendingDeferreds.action_a1 = d1;
+  pendingDeferreds.action_a2 = d2;
+  const p1 = T.callHost("action", "a1", {});
+  const p2 = T.callHost("action", "a2", {});
+  assert.strictEqual(T.getState().inflight, 2);
+  let overLimitRejected = false;
+  try { await T.callHost("query", "sync_status", {}); } catch (e) { overLimitRejected = true; }
+  assert(overLimitRejected, "inflight >= 2 未在 callHost 内被拒绝");
+  const prevActLen = actionCalls.length;
+  T.triggerForceRefresh();
+  T.triggerFullSync();
+  assert.strictEqual(actionCalls.length, prevActLen, "inflight >= 2 时强刷/同步仍发出了请求");
+  // P1-1：弹窗重试超过 40 次自动止损并隐藏 badge，不再死循环
+  const prevTCount = timeouts.length;
+  T.upgradeModalPoster("busy_modal.png", 40);
+  assert.strictEqual(timeouts.length, prevTCount, "upgradeModalPoster 达到上限后仍在调度 260ms 定时器");
+  // P1-1 / P1-3：inflight >= 2 时非静默 loadCalendar 给 busy toast 且置 pendingReload
+  T.loadCalendar(false);
+  assert.strictEqual(T.getState().pendingReload, true, "闸门拦截未置 pendingReload");
+  assert(byId.toast.textContent.includes("繁忙"), "非静默 loadCalendar 被拦截时未给出提示");
+  d1.resolve({}); d2.resolve({});
+  await Promise.all([p1, p2]);
+  assert.strictEqual(T.getState().inflight, 0);
+  // 触发 drainPendingReload 调度的 60ms 补拉定时器
+  const drainTimer = timeouts.find(t => t.ms === 60 && !t.cleared);
+  assert(drainTimer, "inflight 释放后未调度 pendingReload 补拉");
+  const prevCalCalls = calCallCount;
+  drainTimer.fn();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(calCallCount, prevCalCalls + 1, "pendingReload 未触发自动补拉");
+
+  // 5) P0-1 降级空载荷与空 loading 载荷绝不覆盖已有有效快照 + P2-10 连续静默失败提示
+  calOverride = () => Promise.resolve({
+    updated: "", loading: false, degraded: true,
+    activities: { current: [], upcoming: [], ended: [] },
+    banners: { current: [], upcoming: [], ended: [] },
+    permanent: [], permanent_recent: [], permanent_regular: [], phases: [],
+    stats: { current: 0, upcoming: 0, ended: 0, banners: 0, permanent: 0, phases: 0 },
+  });
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(T.getState().state.updated, "2026-12-03 22:05", "degraded 空载荷覆盖洗白了有效快照");
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  assert(byId.footerStamp.textContent.includes("自动更新暂不可用"), "连续静默降级未在页脚提示：" + byId.footerStamp.textContent);
+  // 强刷返回 degraded 也必须保留旧快照
+  pendingDeferreds.action_refresh = mkDeferred();
+  T.triggerForceRefresh();
+  pendingDeferreds.action_refresh.resolve({
+    done: true, ok: true,
+    data: { updated: "", loading: false, degraded: true, activities: { current: [] }, banners: { current: [] } },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(T.getState().state.updated, "2026-12-03 22:05", "强刷降级载荷覆盖了有效快照");
+  delete pendingDeferreds.action_refresh;
+  // 恢复正常拉取应清除页脚失败提示
+  calOverride = null;
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  assert(!byId.footerStamp.textContent.includes("自动更新暂不可用"), "恢复正常后未清除页脚提示");
+
+  // 6) P1-2 高清图缓存有界淘汰（card <= 24，modal <= 8）+ 按当前标签过滤收集
+  for (let i = 0; i < 28; i++) {
+    T.putHdCache("card", "c_" + i + ".png", "data:card_" + i);
+  }
+  assert.strictEqual(Object.keys(T.getState().hdCardCache).length, 24, "hdCardCache 未按 24 张上限淘汰");
+  assert(!T.getState().hdCardCache["c_0.png"] && !!T.getState().hdCardCache["c_27.png"]);
+  for (let i = 0; i < 11; i++) {
+    T.putHdCache("modal", "m_" + i + ".png", "data:modal_" + i);
+  }
+  assert.strictEqual(Object.keys(T.getState().hdModalCache).length, 8, "hdModalCache 未按 8 张上限淘汰");
+  assert(!T.getState().hdModalCache["m_0.png"] && !!T.getState().hdModalCache["m_10.png"]);
+
+  T.switchTab("all");
+  const allFiles = T.collectPosterFiles();
+  assert(allFiles.includes("p1.png") && !allFiles.includes("ended1.png") && !allFiles.includes("bend1.png"), "all 标签误收集了往期归档海报：" + allFiles);
+  T.switchTab("archive");
+  const archFiles = T.collectPosterFiles();
+  assert(archFiles.includes("ended1.png") && archFiles.includes("bend1.png") && !archFiles.includes("p1.png"), "archive 标签未精确收集归档海报：" + archFiles);
+
+  // 7) P2-8 主题 postMessage 切换 :root.dark + P2-9 viewport postMessage 居中定位 + 游离节点保护
+  win.dispatch("message", { data: { type: "theme", theme: "dark" } });
+  assert(fakeDoc.documentElement.classList.contains("dark"), "theme=dark 未激活 :root.dark");
+  win.dispatch("message", { data: { type: "theme", theme: "light" } });
+  assert(!fakeDoc.documentElement.classList.contains("dark") && fakeDoc.documentElement.classList.contains("light"), "theme=light 未切换回浅色");
+
+  byId.modalMask.classList.add("open");
+  win.dispatch("message", { data: { type: "viewport", top: 320, height: 640 } });
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "320px", "viewport postMessage top 被丢弃");
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-height"), "640px", "viewport postMessage height 被丢弃");
+  // 重置无数字 viewport 后，游离 triggerEl 不得写入 0-rect 定位
+  win.dispatch("message", { data: { type: "viewport" } });
+  const detached = new FakeEl("oldCard");
+  detached.connected = false;
+  byId.modalStage.style.removeProperty("--modal-top");
+  T.syncModalViewport(detached);
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "", "游离节点误写入了 0-rect --modal-top");
+
+  console.log("JS_HARNESS_OK");
+}
+
+runChecks().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_harness, str(Path(ROOT) / "webui" / "calendar.html")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert proc.returncode == 0 and "JS_HARNESS_OK" in proc.stdout, (
+        f"WebUI JS 自动化沙盒校验失败 rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    print("  ✓ [R2-4/P0-1/P1-1..3/P2-8..10] WebUI 全部前端状态机与安全修复通过 Node.js 沙盒实跑回归")
+
+
 async def main(argv) -> int:
     quick = "quick" in argv
     p = make_plugin()
@@ -1436,7 +2866,8 @@ async def main(argv) -> int:
              test_prefix_and_group, test_access, test_schema_labels, test_keyword_reply,
              test_auto_sync, test_fuzzy_item, test_natural_language,
              test_single_char_and_followup_suppression, test_v266_audit_regressions,
-             test_riic_removed, test_broadcast]
+             test_v267_fixlist_regressions, test_v267_round3_audit_regressions,
+             test_webui_calendar_js, test_riic_removed, test_broadcast]
     if not quick:
         cases += [test_operator, test_no_double_send, test_drop, test_drop_rules,
                   test_recruit_scan, test_recruit_scan_gold, test_recruit_scan_gold5,

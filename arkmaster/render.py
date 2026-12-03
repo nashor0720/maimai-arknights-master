@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -31,6 +33,8 @@ from .textutil import (
     wrap_plain,
     wrap_runs,
 )
+
+_LOG = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ 常量
 
@@ -253,6 +257,9 @@ def _skill_progression(sk) -> List[str]:
 
 
 _FOCUS_CACHE: "OrderedDict[str, Tuple[float, float, float, float]]" = OrderedDict()
+_FOCUS_MISS_CACHE: "OrderedDict[str, float]" = OrderedDict()
+_FOCUS_MISS_TTL = 3600.0
+_E2_FOCUS_MIN_SCORE = 0.48
 _FOCUS_DISK_LOCK = threading.Lock()
 _FOCUS_DISK_LOADED: Dict[str, "OrderedDict[str, Tuple[float, float, float, float]]"] = {}
 
@@ -296,16 +303,21 @@ def _save_focus_disk(cache_dir: str, key: str, val: Tuple[float, float, float, f
 def _locate_e2_focus_fft(
     splash: Image.Image,
     bust: Image.Image,
-) -> Optional[Tuple[float, float, float, float]]:
-    """Alpha 掩码多尺度归一化互相关（ZNCC + FFT）定位官方半身像在精二立绘中的精确区域。"""
+    *,
+    cache_key: str = "",
+) -> Tuple[Optional[Tuple[float, float, float, float]], bool]:
+    """Alpha 掩码多尺度归一化互相关（ZNCC + FFT）定位官方半身像在精二立绘中的精确区域。
+
+    返回 ``(bbox_or_none, numpy_available)``，调用方仅在 ``numpy_available=False`` 时走纯 Python 兜底。
+    """
     try:
         import numpy as np  # type: ignore[import-not-found]
-    except ImportError:
-        return None
+    except Exception:
+        return None, False
     try:
         from scipy import fft as _fft  # type: ignore[import-not-found]
         _next_len = _fft.next_fast_len
-    except ImportError:
+    except Exception:
         _fft = np.fft
         _next_len = lambda n: 1 << max(1, (int(n) - 1)).bit_length()
 
@@ -418,10 +430,18 @@ def _locate_e2_focus_fft(
         best = best2
 
     sc_final, x0_f, y0_f, bw_f = best
-    if sc_final < 0.48:
-        return None
+    if sc_final < _E2_FOCUS_MIN_SCORE:
+        _LOG.debug(
+            "E2 focus miss key=%s size=%dx%d score=%.3f (<%.2f)",
+            cache_key or "-",
+            sw_orig,
+            sh_orig,
+            sc_final,
+            _E2_FOCUS_MIN_SCORE,
+        )
+        return None, True
     bh_f = bw_f * (bh_orig / float(bw_orig)) * (sw_orig / float(sh_orig))
-    return (x0_f, y0_f, bw_f, bh_f)
+    return (x0_f, y0_f, bw_f, bh_f), True
 
 
 def _locate_e2_focus(
@@ -433,8 +453,9 @@ def _locate_e2_focus(
     """利用官方精二半身像（180×360）在精二立绘大图中的匹配，定位官方半身像精确边界。
 
     返回 ``(x0_frac, y0_frac, bw_frac, bh_frac)``：
-    优先使用 Alpha 掩码多尺度 ZNCC（约 70ms，极境/黑键/塔露拉等大背景图互相关 >0.93），
-    并持久化缓存至磁盘（命中 0ms）；缺 numpy 时回退纯 Python 采样匹配。
+    优先使用 Alpha 掩码多尺度 ZNCC（约 70ms 含 scipy / 约 350ms 纯 numpy，
+    极境/黑键/塔露拉等大背景图互相关 >0.93），命中结果持久化缓存至磁盘（0ms），
+    未命中结果按尺寸指纹做 1 小时内存负缓存；缺 numpy 时回退纯 Python 采样匹配。
     """
     bw, bh = bust.size
     if bw < 32 or bh < 32 or splash.width < 64 or splash.height < 64:
@@ -446,6 +467,12 @@ def _locate_e2_focus(
             if full_key in _FOCUS_CACHE:
                 _FOCUS_CACHE.move_to_end(full_key)
                 return _FOCUS_CACHE[full_key]
+            miss_ts = _FOCUS_MISS_CACHE.get(full_key)
+            if miss_ts is not None:
+                if (time.monotonic() - miss_ts) < _FOCUS_MISS_TTL:
+                    _FOCUS_MISS_CACHE.move_to_end(full_key)
+                    return None
+                _FOCUS_MISS_CACHE.pop(full_key, None)
             if cache_dir:
                 disk_data = _load_focus_disk(cache_dir)
                 disk_hit = disk_data.get(full_key)
@@ -457,9 +484,9 @@ def _locate_e2_focus(
                         _FOCUS_CACHE.popitem(last=False)
                     return disk_hit
 
-    result = _locate_e2_focus_fft(splash, bust)
-    if result is None:
-        # 兜底：无 numpy 环境时退回纯 Python Alpha 门控稀疏匹配
+    result, np_available = _locate_e2_focus_fft(splash, bust, cache_key=cache_key)
+    if result is None and not np_available:
+        # 兜底：仅在无 numpy 环境时退回纯 Python Alpha 门控稀疏匹配，避免 ZNCC 未命中时白跑 O(百万) 循环
         b_rgba = bust.convert("RGBA")
         b_px = b_rgba.load()
         samples: List[Tuple[float, float, int, int, int]] = []
@@ -511,12 +538,19 @@ def _locate_e2_focus(
 
     if result is not None and full_key:
         with _FOCUS_DISK_LOCK:
+            _FOCUS_MISS_CACHE.pop(full_key, None)
             _FOCUS_CACHE[full_key] = result
             _FOCUS_CACHE.move_to_end(full_key)
             while len(_FOCUS_CACHE) > 512:
                 _FOCUS_CACHE.popitem(last=False)
         if cache_dir:
             _save_focus_disk(cache_dir, full_key, result)
+    elif result is None and full_key:
+        with _FOCUS_DISK_LOCK:
+            _FOCUS_MISS_CACHE[full_key] = time.monotonic()
+            _FOCUS_MISS_CACHE.move_to_end(full_key)
+            while len(_FOCUS_MISS_CACHE) > 512:
+                _FOCUS_MISS_CACHE.popitem(last=False)
     return result
 
 
@@ -611,7 +645,7 @@ def _prepare_hero_portrait(
         fade_b = Image.new("L", (art_w, h), 255)
         fdb = ImageDraw.Draw(fade_b)
         for yy in range(h - 28, h):
-            v = int(255 * (1.0 - (yy - (h - 28)) / 36.0))
+            v = int(255 * (1.0 - (yy - (h - 28)) / 27.0))
             fdb.line((0, yy, art_w, yy), fill=min(255, max(0, v)))
         fade = ImageChops.multiply(fade, fade_b)
     layer.putalpha(ImageChops.multiply(alpha, fade))
@@ -750,7 +784,21 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
     top_key = elite_keys[-1] if elite_keys else ""
     has_trust = any(op.trust.values())
     pot_rows = (len(op.potentials) + 1) // 2 if op.potentials else 0
-    row_step = min(40, 34 + (extra_h // max(2, len(elite_keys) + 2) if extra_h > 0 else 0))
+    extra = max(0, int(extra_h))
+    if pot_rows:
+        row_step = min(40, 34 + (extra // max(2, len(elite_keys) + 2) if extra > 0 else 0))
+        trust_step = 32
+        used_rows = len(elite_keys) * (row_step - 34)
+        # 保证留给分隔线的余量 rem = 18 + (extra - used_rows - head_extra) 恒 >= 18
+        head_extra = 4 if (extra - used_rows) >= 12 else 0
+    else:
+        rows_cnt = len(elite_keys) + (1 if has_trust else 0)
+        row_step = min(50, 34 + (extra // max(1, rows_cnt + 1) if extra > 0 else 0))
+        trust_step = 32 + max(0, row_step - 34)
+        used_rows = len(elite_keys) * (row_step - 34) + ((trust_step - 32) if has_trust else 0)
+        rem = max(0, extra - used_rows)
+        # 剩余高度在表头上方与卡片底部均分，保持上下留白对称且总高精确等于 base_h + extra
+        head_extra = rem // 2
     base_h = (
         CARD_PAD
         + 36
@@ -760,13 +808,8 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
         + (18 + pot_rows * 30 if pot_rows else 0)
         + CARD_PAD
     )
-    # 无潜能区时仅按实际消耗的行距增量扩高，避免底部多出未使用的空白
-    used_extra = (
-        max(0, extra_h)
-        if pot_rows
-        else (len(elite_keys) * (row_step - 34) + (4 if extra_h >= 16 else 0))
-    )
-    total_h = base_h + used_extra
+    # 无论有无潜能区，都严格吸收全部 extra_h，确保 Bento 双栏底边像素级齐平
+    total_h = base_h + extra
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -784,17 +827,19 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
     for i, head in enumerate(("生命", "攻击", "防御", "法抗")):
         cx = CARD_PAD + label_w + col_w * i + col_w / 2
         d.text((cx, y + 8), head, font=fh, fill=T.TEXT_FAINT, anchor="mm")
-    y += 24 + (4 if extra_h >= 16 else 0)
+    y += 24 + head_extra
 
+    row_y_off = max(0, (row_step - 34) // 2) if not pot_rows else 0
     for key, label in (("e0", "精英0满级"), ("e1", "精英1满级"), ("e2", "精英2满级")):
         blk = op.elite.get(key)
         if blk is None:
             continue
         is_top = key == top_key
+        ry = y + row_y_off
         if is_top:
-            d.rounded_rectangle((CARD_PAD - 6, y - 2, width - CARD_PAD + 6, y + 30), radius=8, fill=HI_ROW_BG)
+            d.rounded_rectangle((CARD_PAD - 6, ry - 2, width - CARD_PAD + 6, ry + 30), radius=8, fill=HI_ROW_BG)
         d.text(
-            (CARD_PAD + 2, y + 14),
+            (CARD_PAD + 2, ry + 14),
             label,
             font=T.fonts().bold(13) if is_top else fl,
             fill=T.TEXT_STRONG if is_top else T.TEXT_DIM,
@@ -803,28 +848,33 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
         for i, val in enumerate((blk.hp, blk.atk, blk.defense, blk.res)):
             cx = CARD_PAD + label_w + col_w * i + col_w / 2
             d.text(
-                (cx, y + 14),
+                (cx, ry + 14),
                 str(val),
                 font=T.fonts().bold(16) if is_top else fn,
                 fill=T.TEXT_STRONG if is_top else T.TEXT,
                 anchor="mm",
             )
-        y += min(40, row_step)
+        y += row_step
 
     if has_trust:
-        d.text((CARD_PAD + 2, y + 13), "信赖加成", font=fl, fill=T.BLUE, anchor="lm")
+        ty = y + (max(0, (trust_step - 32) // 2) if not pot_rows else 0)
+        d.text((CARD_PAD + 2, ty + 13), "信赖加成", font=fl, fill=T.BLUE, anchor="lm")
         for i, val in enumerate((op.trust.get("hp", 0), op.trust.get("atk", 0), op.trust.get("def", 0), 0)):
             cx = CARD_PAD + label_w + col_w * i + col_w / 2
             txt = f"+{val}" if val else "—"
-            d.text((cx, y + 13), txt, font=fn, fill=T.BLUE if val else T.TEXT_FAINT, anchor="mm")
-        y += 32
+            d.text((cx, ty + 13), txt, font=fn, fill=T.BLUE if val else T.TEXT_FAINT, anchor="mm")
+        y += trust_step
 
     if op.potentials:
         rem = max(0, total_h - CARD_PAD - (pot_rows * 30) - y)
-        div_pad = max(6, min(16, rem // 2))
+        if rem >= 18:
+            div_pad = max(6, min(rem // 2, rem - 12))
+        else:
+            div_pad = rem // 2
+        after_pad = rem - div_pad
         y += div_pad
         d.line((CARD_PAD, y, width - CARD_PAD, y), fill=T.DIVIDER, width=1)
-        y += max(12, rem - div_pad)
+        y += after_pad
         fp = T.fonts().regular(12)
         fb = T.fonts().bold(11)
         col2 = (inner - 8) // 2

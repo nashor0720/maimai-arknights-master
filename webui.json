@@ -44,13 +44,7 @@
       "actions": {
         "refresh": {
           "api": "arknights_calendar_refresh",
-          "version": "1",
-          "parameters": {
-            "refresh": {
-              "type": "boolean",
-              "required": false
-            }
-          }
+          "version": "1"
         },
         "sync": {
           "api": "arknights_sync",

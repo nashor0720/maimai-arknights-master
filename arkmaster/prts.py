@@ -71,6 +71,10 @@ class PrtsError(RuntimeError):
     pass
 
 
+class _MissingTitleError(PrtsError):
+    pass
+
+
 class Prts:
     """PRTS 访问器。
 
@@ -114,6 +118,10 @@ class Prts:
             return self.ttl
         return min(self.ttl, max(0.0, float(max_age)))
 
+    @staticmethod
+    def _is_error_payload(data: Any) -> bool:
+        return isinstance(data, dict) and "error" in data
+
     def _cache_read(
         self,
         key: str,
@@ -130,13 +138,18 @@ class Prts:
         with self._lock:
             ts = self._mem_ts.get(key)
             if ts is not None and (allow_stale or now - ts <= eff_ttl):
-                return self._mem[key]
+                cached = self._mem[key]
+                if not self._is_error_payload(cached):
+                    return cached
         path = self._cache_path(key)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
                 blob_ts = float(blob.get("ts", 0) or 0.0)
+                data = blob.get("data")
+                if self._is_error_payload(data):
+                    return None
                 if allow_stale or now - blob_ts <= eff_ttl:
                     try:
                         st = os.stat(path)
@@ -145,15 +158,15 @@ class Prts:
                     except OSError:
                         pass
                     with self._lock:
-                        self._mem[key] = blob["data"]
+                        self._mem[key] = data
                         self._mem_ts[key] = blob_ts
-                    return blob["data"]
+                    return data
             except Exception:
                 pass
         return None
 
-    def prune_cache(self, max_age_days: int = 30) -> Dict[str, int]:
-        """清理长期未命中的 PRTS 磁盘缓存（如按日轮换的 ask 查询与过季活动页面）。"""
+    def prune_cache(self, max_age_days: int = 30, max_mb: int = 100) -> Dict[str, int]:
+        """清理长期未命中或历史残留错误响应的 PRTS 磁盘缓存，并按容量上限做 LRU 兜底。"""
         if not self.cache_dir:
             return {"removed_files": 0, "freed_bytes": 0}
         prts_root = os.path.join(self.cache_dir, "prts")
@@ -162,8 +175,10 @@ class Prts:
         now = time.time()
         cutoff = now - max(max(1, int(max_age_days)) * 86400.0, float(self.ttl or 0) * 2.0)
         tmp_cutoff = now - 3600.0
+        max_bytes = max(16, int(max_mb)) * 1024 * 1024
         removed = 0
         freed = 0
+        survivors: List[Tuple[float, int, str]] = []
         for root_dir, _dirs, files in os.walk(prts_root):
             for fname in files:
                 fpath = os.path.join(root_dir, fname)
@@ -180,13 +195,40 @@ class Prts:
                         except OSError:
                             pass
                     continue
-                if fname.endswith(".json") and st.st_mtime < cutoff:
+                if not fname.endswith(".json"):
+                    continue
+                is_corrupt_err = False
+                if st.st_size <= 65536:
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as fh:
+                            blob = json.load(fh)
+                        if isinstance(blob, dict) and self._is_error_payload(blob.get("data")):
+                            is_corrupt_err = True
+                    except Exception:
+                        pass
+                if is_corrupt_err or st.st_mtime < cutoff:
                     try:
                         os.remove(fpath)
                         removed += 1
                         freed += st.st_size
+                        continue
                     except OSError:
                         pass
+                survivors.append((st.st_mtime, st.st_size, fpath))
+        total_bytes = sum(row[1] for row in survivors)
+        if total_bytes > max_bytes:
+            target_bytes = int(max_bytes * 0.85)
+            survivors.sort(key=lambda row: row[0])
+            for _mt, size, fpath in survivors:
+                if total_bytes <= target_bytes:
+                    break
+                try:
+                    os.remove(fpath)
+                    removed += 1
+                    freed += size
+                    total_bytes -= size
+                except OSError:
+                    pass
         return {"removed_files": removed, "freed_bytes": freed}
 
     def _cache_write(self, key: str, data: Any) -> None:
@@ -218,14 +260,27 @@ class Prts:
                 return hit
         try:
             data = net.fetch_json(API, params=params)
+            if self._is_error_payload(data):
+                err = data.get("error")
+                code = err.get("code") if isinstance(err, dict) else ""
+                info = err.get("info") if isinstance(err, dict) else str(err)
+                raise PrtsError(f"PRTS API 错误（{code or 'error'}）：{info or 'unknown'}")
         except Exception as exc:
             stale = self._cache_read(key, allow_stale=True)
             if stale is not None:
                 self._stale_hits += 1
                 _LOG.warning("PRTS API 请求失败（key=%s），降级使用旧缓存：%s", key[:60], exc)
                 return stale
+            if isinstance(exc, PrtsError):
+                raise
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
-        self._cache_write(key, data)
+        action = str(params.get("action") or "").lower()
+        empty_query = (
+            (action == "ask" and not ((data.get("query") or {}).get("results")))
+            or (action == "cargoquery" and not (data.get("cargoquery") or []))
+        )
+        if not empty_query:
+            self._cache_write(key, data)
         return data
 
     # ------------------------------------------------------------ 搜索
@@ -282,15 +337,25 @@ class Prts:
         }
         try:
             data = net.fetch_json(API, params=params)
+            if self._is_error_payload(data):
+                err = data.get("error")
+                code = str(err.get("code") or "") if isinstance(err, dict) else ""
+                info = str(err.get("info") or "") if isinstance(err, dict) else str(err)
+                if code == "missingtitle":
+                    return_missing = info or page
+                    raise _MissingTitleError(return_missing)
+                raise PrtsError(f"PRTS 页面解析失败（{code or 'error'}）：{info or 'unknown'}")
+        except _MissingTitleError as exc:
+            raise PrtsError(f"PRTS 页面不存在：{exc}") from None
         except Exception as exc:
             stale = self._cache_read(key, allow_stale=True)
             if isinstance(stale, str) and stale:
                 self._stale_hits += 1
                 _LOG.warning("PRTS 页面 %s 拉取失败，降级使用旧缓存：%s", page, exc)
                 return stale
+            if isinstance(exc, PrtsError):
+                raise
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
-        if "error" in data:
-            raise PrtsError(f"PRTS 页面解析失败：{data['error'].get('info')}")
         text = (data.get("parse") or {}).get("wikitext") or ""
         if not text:
             raise PrtsError(f"PRTS 页面没有 wikitext：{page}")

@@ -58,6 +58,8 @@ class FontLibrary:
     _VF_CANDIDATES = (
         r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         r"C:\Windows\Fonts\NotoSansSC-Regular.otf",
+        "/usr/share/fonts/google-noto-vf/NotoSansSC-VF.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-VF.ttf.ttc",
     )
     _REGULAR_CANDIDATES = (
         r"C:\Windows\Fonts\msyh.ttc",
@@ -77,19 +79,15 @@ class FontLibrary:
         self._lock = threading.Lock()
         self._vf = None
         for d in extra_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            self._VF_CANDIDATES = (os.path.join(d, "NotoSansSC-VF.ttf"),) + self._VF_CANDIDATES
             self._REGULAR_CANDIDATES = (os.path.join(d, "NotoSansSC-Regular.otf"),) + self._REGULAR_CANDIDATES
             self._BOLD_CANDIDATES = (os.path.join(d, "NotoSansSC-Bold.otf"),) + self._BOLD_CANDIDATES
         for p in self._VF_CANDIDATES:
             if os.path.exists(p):
                 self._vf = p
                 break
-
-    @staticmethod
-    def _first_existing(paths) -> str | None:
-        for p in paths:
-            if p and os.path.exists(p):
-                return p
-        return None
 
     # 最后兜底：扫描常见字体目录里任何名字像 CJK 字体的文件，避免落到
     # load_default()（它画不了中文，会抛 UnicodeEncodeError 或出豆腐块）。
@@ -105,7 +103,7 @@ class FontLibrary:
     )
 
     @classmethod
-    def _fallback_cjk(cls) -> str | None:
+    def _iter_fallback_cjk(cls):
         for directory in cls._FALLBACK_DIRS:
             if not directory or not os.path.isdir(directory):
                 continue
@@ -116,10 +114,9 @@ class FontLibrary:
                         if not low.endswith((".ttf", ".ttc", ".otf")):
                             continue
                         if any(hint in low for hint in cls._CJK_HINTS):
-                            return os.path.join(root, fn)
+                            yield os.path.join(root, fn)
             except OSError:
                 continue
-        return None
 
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:
         key = (size, weight)
@@ -138,14 +135,31 @@ class FontLibrary:
 
             if font is None:
                 bold = weight >= 600
-                path = self._first_existing(self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES)
-                if path is None:
-                    path = self._fallback_cjk()
-                if path is None:
-                    # 实在找不到任何 CJK 字体：宁可抛明确异常让上层降级为纯文本，
+                candidates = self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES
+                seen: set[str] = set()
+                for path in candidates:
+                    if not path or path in seen or not os.path.exists(path):
+                        continue
+                    seen.add(path)
+                    try:
+                        font = ImageFont.truetype(path, size)
+                        break
+                    except OSError:
+                        continue
+                if font is None:
+                    for path in self._iter_fallback_cjk():
+                        if path in seen:
+                            continue
+                        seen.add(path)
+                        try:
+                            font = ImageFont.truetype(path, size)
+                            break
+                        except OSError:
+                            continue
+                if font is None:
+                    # 实在找不到任何可用 CJK 字体：宁可抛明确异常让上层降级为纯文本，
                     # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
                     raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
-                font = ImageFont.truetype(path, size)
 
             self._cache[key] = font
             return font

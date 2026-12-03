@@ -85,9 +85,33 @@ class AssetStore(Assets):
         self._mem_pixels: int = 0
         self._mem: "OrderedDict[str, Image.Image]" = OrderedDict()
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._missing: Dict[str, float] = {}
+        self._touched_at: Dict[str, float] = {}
         self._closed: bool = False
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ark-assets")
+
+    def submit(self, fn, *args, **kwargs):
+        """线程安全地向内部图片预取池提交任务；store 已关闭或线程池已停机时返回 None 而不抛 RuntimeError。"""
+        with self._lock:
+            if self._closed:
+                return None
+            try:
+                return self._pool.submit(fn, *args, **kwargs)
+            except RuntimeError:
+                return None
+
+    def _maybe_touch_disk(self, key: str, path: Optional[str], min_interval: float = 86400.0) -> None:
+        """节流刷新磁盘缓存 mtime（内存命中时同样续命，避免热门海报/图片因长期内存命中而被磁盘清理淘汰）。"""
+        if not path:
+            return
+        now = time.time()
+        last = self._touched_at.get(key, 0.0)
+        if now - last < min_interval:
+            return
+        self._touched_at[key] = now
+        if os.path.exists(path):
+            self._touch_mtime(path, min_interval=min_interval)
 
     # ------------------------------------------------------------ 磁盘缓存
     @staticmethod
@@ -138,20 +162,49 @@ class AssetStore(Assets):
         return None
 
     def _save_disk(self, key: str, img: Image.Image) -> None:
+        if self._closed:
+            return
         path = self._cache_file(key)
         if not path:
             return
-        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            img.save(tmp, format="PNG")
-            os.replace(tmp, path)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            payload = buf.getvalue()
         except Exception:
+            return
+        self._write_bytes_atomic(path, payload)
+
+    def _save_poster_disk(self, path: str, img: Image.Image) -> None:
+        if self._closed or not path:
+            return
+        try:
+            buf = io.BytesIO()
+            if path.endswith(".webp"):
+                img.save(buf, format="WEBP", quality=92, method=4)
+            else:
+                img.save(buf, format="JPEG", quality=92, optimize=True)
+            payload = buf.getvalue()
+        except Exception:
+            return
+        self._write_bytes_atomic(path, payload)
+
+    def _write_bytes_atomic(self, path: str, payload: bytes) -> None:
+        with self._io_lock:
+            if self._closed:
+                return
+            tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
             try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(tmp, "wb") as fh:
+                    fh.write(payload)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
 
     def _get(
         self,
@@ -168,6 +221,7 @@ class AssetStore(Assets):
             hit = self._mem.get(key)
             if hit is not None:
                 self._mem.move_to_end(key)
+                self._maybe_touch_disk(key, self._cache_file(key))
                 return hit
             miss_ts = self._missing.get(key)
             if miss_ts is not None:
@@ -189,7 +243,12 @@ class AssetStore(Assets):
                 if rem <= 1.0:
                     break
                 try:
-                    raw = net.fetch(url, timeout=max(3, int(min(10.0, rem))), retries=per_retries)
+                    raw = net.fetch(
+                        url,
+                        timeout=max(3, int(min(10.0, rem))),
+                        retries=per_retries,
+                        deadline=deadline,
+                    )
                     if self._closed:
                         return None
                     img = Image.open(io.BytesIO(raw))
@@ -378,6 +437,7 @@ class AssetStore(Assets):
             hit = self._mem.get(key)
             if hit is not None:
                 self._mem.move_to_end(key)
+                self._maybe_touch_disk(key, self._poster_file(name))
                 return hit
             miss_ts = self._missing.get(key)
             if miss_ts is not None:
@@ -411,7 +471,12 @@ class AssetStore(Assets):
                 if rem <= 1.0:
                     break
                 try:
-                    raw = net.fetch(url, timeout=max(3, int(min(10.0, rem))), retries=1)
+                    raw = net.fetch(
+                        url,
+                        timeout=max(3, int(min(10.0, rem))),
+                        retries=1,
+                        deadline=deadline,
+                    )
                     if self._closed:
                         return None
                     loaded = Image.open(io.BytesIO(raw))
@@ -421,20 +486,7 @@ class AssetStore(Assets):
                         img.close()
                         return None
                     if path:
-                        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
-                        try:
-                            os.makedirs(os.path.dirname(path), exist_ok=True)
-                            if path.endswith(".webp"):
-                                img.save(tmp, format="WEBP", quality=92, method=4)
-                            else:
-                                img.save(tmp, format="JPEG", quality=92, optimize=True)
-                            os.replace(tmp, path)
-                        except Exception:
-                            try:
-                                if os.path.exists(tmp):
-                                    os.remove(tmp)
-                            except OSError:
-                                pass
+                        self._save_poster_disk(path, img)
                     break
                 except Exception:
                     img = None
@@ -473,7 +525,7 @@ class AssetStore(Assets):
         asset_ttl_days: int = 90,
         max_assets_mb: int = 300,
     ) -> Dict[str, int]:
-        """清理过期海报、长期未访问图片与遗留临时文件，并按磁盘容量上限做 LRU 兜底。"""
+        """清理过期海报、长期未访问图片与遗留临时文件，并按图片资源总容量上限（``max_assets_mb``，仅计 ``posters/`` 与 ``00~ff`` 图片分桶；JSON 数据缓存由 ``prts.prune_cache`` / ``calendar.prune_cache`` 独立管理）做 LRU 兜底。"""
         if not self.cache_dir or not os.path.isdir(self.cache_dir):
             return {"removed_files": 0, "freed_bytes": 0, "remaining_files": 0, "remaining_bytes": 0}
 
@@ -615,26 +667,39 @@ class AssetStore(Assets):
                 continue
             seen.add(key)
             fn = getattr(self, meth, self.icon)
-            futs.append(self._pool.submit(fn, *args))
+            fut = self.submit(fn, *args)
+            if fut is not None:
+                futs.append(fut)
         if futs:
-            _futures_wait(futs, timeout=18.0)
+            _done, not_done = _futures_wait(futs, timeout=18.0)
+            for f in not_done:
+                f.cancel()
 
     def prefetch_avatars(self, names: Iterable[str]) -> None:
         """并发预取公招结果里的干员头像（共享总超时预算）。"""
         if self._closed:
             return
-        futs = [self._pool.submit(self.avatar, n) for n in dict.fromkeys(names) if n]
+        futs = []
+        for n in dict.fromkeys(names):
+            if not n:
+                continue
+            fut = self.submit(self.avatar, n)
+            if fut is not None:
+                futs.append(fut)
         if futs:
-            _futures_wait(futs, timeout=12.0)
+            _done, not_done = _futures_wait(futs, timeout=12.0)
+            for f in not_done:
+                f.cancel()
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._mem.clear()
-            self._mem_pixels = 0
-            self._missing.clear()
+        with self._io_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._mem.clear()
+                self._mem_pixels = 0
+                self._missing.clear()
         try:
             self._pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:

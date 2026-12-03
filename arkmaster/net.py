@@ -152,8 +152,9 @@ def fetch(
     timeout: int = 18,
     retries: int = 2,
     backoff: float = 1.0,
+    deadline: Optional[float] = None,
 ) -> bytes:
-    """GET/POST 原始字节。``data`` 非空时用 POST（JSON body）。"""
+    """GET/POST 原始字节。``data`` 非空时用 POST（JSON body）。``deadline`` 为单调时钟总截止时间。"""
     if params:
         sep = "&" if urllib.parse.urlparse(url).query else "?"
         url = url + sep + urllib.parse.urlencode(params, safe=":/%")
@@ -171,32 +172,45 @@ def fetch(
     retries = max(1, int(retries))
     last: Optional[Exception] = None
     for attempt in range(retries):
+        eff_timeout = float(timeout)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                break
+            eff_timeout = max(1.0, min(eff_timeout, rem))
         try:
             client = _get_http_client()
-            if client is not None:
+            if client is not None and not getattr(client, "is_closed", False):
                 try:
                     resp = client.request(
                         "POST" if body else "GET",
                         url,
                         content=body,
                         headers=hdrs,
-                        timeout=float(timeout),
+                        timeout=eff_timeout,
                     )
                 except RuntimeError as rerr:
                     # 卸载/热重载并发关闭连接池时，用单次 urllib 兜底当前请求，
-                    # 避免抛出 "client has been closed" 或误重建常驻池。
-                    if getattr(client, "is_closed", False) or "has been closed" in str(rerr):
-                        return _urlopen_fetch(url, body, hdrs, timeout)
+                    # 优先检查连接池关闭状态标志，避免把普通网络错误误判为池已关闭。
+                    if (
+                        _HTTP_POOL_CLOSED
+                        or getattr(client, "is_closed", False)
+                        or "client has been closed" in str(rerr).lower()
+                    ):
+                        return _urlopen_fetch(url, body, hdrs, max(1, int(eff_timeout)))
                     raise
                 if resp.status_code >= 400:
                     payload = resp.content[:2000]
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                         last = HttpError(url, resp.status_code, payload)
-                        time.sleep(backoff * (attempt + 1))
+                        sleep_s = backoff * (attempt + 1)
+                        if deadline is not None and deadline - time.monotonic() <= sleep_s + 0.5:
+                            break
+                        time.sleep(sleep_s)
                         continue
                     raise HttpError(url, resp.status_code, payload)
                 return resp.content
-            return _urlopen_fetch(url, body, hdrs, timeout)
+            return _urlopen_fetch(url, body, hdrs, max(1, int(eff_timeout)))
         except HttpError:
             raise
         except urllib.error.HTTPError as exc:
@@ -207,17 +221,23 @@ def fetch(
                 pass
             if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                 last = HttpError(url, exc.code, payload)
-                time.sleep(backoff * (attempt + 1))
+                sleep_s = backoff * (attempt + 1)
+                if deadline is not None and deadline - time.monotonic() <= sleep_s + 0.5:
+                    break
+                time.sleep(sleep_s)
                 continue
             raise HttpError(url, exc.code, payload) from None
         except Exception as exc:  # 网络抖动
             last = exc
             if attempt < retries - 1:
-                time.sleep(backoff * (attempt + 1))
+                sleep_s = backoff * (attempt + 1)
+                if deadline is not None and deadline - time.monotonic() <= sleep_s + 0.5:
+                    break
+                time.sleep(sleep_s)
                 continue
     if last is not None:
         raise last from None
-    raise RuntimeError("unknown http failure")
+    raise RuntimeError("http request deadline exceeded")
 
 
 def fetch_json(url: str, **kwargs: Any) -> Any:
