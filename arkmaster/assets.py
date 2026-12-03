@@ -162,9 +162,14 @@ class AssetStore(Assets):
                     break
                 try:
                     raw = net.fetch(url, timeout=max(3, int(min(10.0, rem))), retries=per_retries)
+                    if self._closed:
+                        return None
                     img = Image.open(io.BytesIO(raw))
                     img.load()
                     img = img.convert("RGBA")
+                    if self._closed:
+                        img.close()
+                        return None
                     self._save_disk(key, img)
                     break
                 except Exception:

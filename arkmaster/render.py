@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageChops, ImageDraw
@@ -251,15 +252,15 @@ def _skill_progression(sk) -> List[str]:
 # ------------------------------------------------------------------ 1. Hero 顶栏
 
 
-_FOCUS_CACHE: Dict[str, Tuple[float, float, float, float]] = {}
+_FOCUS_CACHE: "OrderedDict[str, Tuple[float, float, float, float]]" = OrderedDict()
 _FOCUS_DISK_LOCK = threading.Lock()
-_FOCUS_DISK_LOADED: Dict[str, Dict[str, Tuple[float, float, float, float]]] = {}
+_FOCUS_DISK_LOADED: Dict[str, "OrderedDict[str, Tuple[float, float, float, float]]"] = {}
 
 
-def _load_focus_disk(cache_dir: str) -> Dict[str, Tuple[float, float, float, float]]:
+def _load_focus_disk(cache_dir: str) -> "OrderedDict[str, Tuple[float, float, float, float]]":
     if cache_dir in _FOCUS_DISK_LOADED:
         return _FOCUS_DISK_LOADED[cache_dir]
-    data: Dict[str, Tuple[float, float, float, float]] = {}
+    data: "OrderedDict[str, Tuple[float, float, float, float]]" = OrderedDict()
     path = os.path.join(cache_dir, "e2_focus_v2.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -278,9 +279,10 @@ def _save_focus_disk(cache_dir: str, key: str, val: Tuple[float, float, float, f
     try:
         with _FOCUS_DISK_LOCK:
             data = _load_focus_disk(cache_dir)
-            if len(data) > 1024:
-                data.clear()
             data[key] = val
+            data.move_to_end(key)
+            while len(data) > 1024:
+                data.popitem(last=False)
             os.makedirs(cache_dir, exist_ok=True)
             path = os.path.join(cache_dir, "e2_focus_v2.json")
             tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -439,14 +441,21 @@ def _locate_e2_focus(
         return None
 
     full_key = f"v2:{cache_key}:{splash.width}x{splash.height}" if cache_key else ""
-    if full_key and full_key in _FOCUS_CACHE:
-        return _FOCUS_CACHE[full_key]
-    if full_key and cache_dir:
+    if full_key:
         with _FOCUS_DISK_LOCK:
-            disk_hit = _load_focus_disk(cache_dir).get(full_key)
-        if disk_hit is not None:
-            _FOCUS_CACHE[full_key] = disk_hit
-            return disk_hit
+            if full_key in _FOCUS_CACHE:
+                _FOCUS_CACHE.move_to_end(full_key)
+                return _FOCUS_CACHE[full_key]
+            if cache_dir:
+                disk_data = _load_focus_disk(cache_dir)
+                disk_hit = disk_data.get(full_key)
+                if disk_hit is not None:
+                    disk_data.move_to_end(full_key)
+                    _FOCUS_CACHE[full_key] = disk_hit
+                    _FOCUS_CACHE.move_to_end(full_key)
+                    while len(_FOCUS_CACHE) > 512:
+                        _FOCUS_CACHE.popitem(last=False)
+                    return disk_hit
 
     result = _locate_e2_focus_fft(splash, bust)
     if result is None:
@@ -501,9 +510,11 @@ def _locate_e2_focus(
                 result = (x0_f, y0_f, bw_f, bh_f)
 
     if result is not None and full_key:
-        if len(_FOCUS_CACHE) > 512:
-            _FOCUS_CACHE.clear()
-        _FOCUS_CACHE[full_key] = result
+        with _FOCUS_DISK_LOCK:
+            _FOCUS_CACHE[full_key] = result
+            _FOCUS_CACHE.move_to_end(full_key)
+            while len(_FOCUS_CACHE) > 512:
+                _FOCUS_CACHE.popitem(last=False)
         if cache_dir:
             _save_focus_disk(cache_dir, full_key, result)
     return result

@@ -72,6 +72,7 @@ if "arkmaster.service" in sys.modules:
 from arkmaster.assets import close_all_stores as _close_all_stores  # noqa: E402
 from arkmaster.net import atomic_write_text as _atomic_write_text  # noqa: E402
 from arkmaster.net import close_http_pool as _close_http_pool  # noqa: E402
+from arkmaster.net import reopen_http_pool as _reopen_http_pool  # noqa: E402
 from arkmaster.prts import ENEMY_NICKNAMES  # noqa: E402
 from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
@@ -861,6 +862,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     async def on_load(self) -> None:
         cfg = cast(ArknightsConfig, self.config)
+        _reopen_http_pool()
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="arkmaster")
         await self._refresh_self_ids()
         self._load_broadcast_state()
@@ -924,12 +926,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self.ctx.logger.info("配置已更新: scope=%s version=%s", scope, version)
         with self._service_lock:
             old_svc = self._service
+            if old_svc is not None:
+                try:
+                    # 仅清理旧 service 自有内存缓存，不关闭全局共享 AssetStore，避免影响在途或后续渲染
+                    old_svc.close()
+                except Exception:
+                    pass
             self._service = None  # 参数变了，重建 service
-        if old_svc is not None:
-            try:
-                old_svc.close()
-            except Exception:
-                pass
         self._load_broadcast_state()  # 若修改了 cache_dir，同步切到新路径下的播报/群会话状态
         if scope == "bot":
             await self._refresh_self_ids()  # 换号后更新防自触发名单
@@ -1883,12 +1886,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return self._parse_natural(text) is not None
 
     def _resolve_stream(self, kwargs: Dict[str, Any]) -> str:
+        """严格从本次调用上下文提取会话号；缺失时返回空串，绝不借用全局 _last_stream_id 以防多群串发。"""
         message = kwargs.get("message") if isinstance(kwargs.get("message"), dict) else {}
         stream = (
             kwargs.get("stream_id")
             or kwargs.get("session_id")
             or (message or {}).get("session_id")
-            or self._last_stream_id
             or ""
         )
         return str(stream)
@@ -2370,9 +2373,18 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self._session_ctx[stream_id] = req_ctx
             if len(self._session_ctx) > 256:
                 cutoff_ctx = time.time() - 3600.0
-                self._session_ctx = {
+                kept = {
                     k: v for k, v in self._session_ctx.items() if float(v.get("ts", 0.0)) >= cutoff_ctx
                 }
+                if len(kept) > 256:
+                    # 活跃会话超过 256 时按 ts 保留最近 256 条，避免无界增长及每条消息全表扫描
+                    newest = sorted(
+                        kept.items(),
+                        key=lambda kv: float(kv[1].get("ts", 0.0)),
+                        reverse=True,
+                    )[:256]
+                    kept = dict(newest)
+                self._session_ctx = kept
         if is_group and chat_id and stream_id:
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
             self._remember_session(chat_id, stream_id)
@@ -2735,8 +2747,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if enemy_known:
                 return "enemy", {"name": enemy_name}
             try:
-                # 解析阶段严格禁网（只读内存或已有本地缓存），冷启动未命中时交给异步 _answer 线程池回退查敌人
-                fuzzy_enemy = self.svc.prts.find_enemy(name or body, threshold=0.72, allow_network=False)
+                # 解析阶段严格纯内存零 IO（禁网且禁同步盘读），冷启动未命中时交给异步 _answer 线程池回退查敌人
+                fuzzy_enemy = self.svc.prts.find_enemy(
+                    name or body, threshold=0.72, allow_network=False, allow_disk=False
+                )
             except Exception:
                 fuzzy_enemy = None
             if fuzzy_enemy:
@@ -2882,8 +2896,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             subj = re.sub(r"[\s，。！？、,.!?：:；;\"'“”‘’()（）【】\[\]《》「」]+", "", subj)
             if 2 <= len(subj) <= 12 and subj not in _NON_ARK_SUBJECTS and not any(bad in subj for bad in _NON_ARK_SUBJECTS):
                 try:
-                    # 自然语言解析在事件循环线程运行，严格禁网（allow_network=False），彻底杜绝 HTTP 超时卡死
-                    hit = self.svc.prts.find_enemy(subj, threshold=0.78, allow_network=False)
+                    # 自然语言解析在事件循环线程运行，严格纯内存零 IO（禁网且禁同步盘读）
+                    hit = self.svc.prts.find_enemy(
+                        subj, threshold=0.78, allow_network=False, allow_disk=False
+                    )
                 except Exception:
                     hit = None
                 if hit:
@@ -3021,23 +3037,37 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         kw = kwargs or {}
         message = kw.get("message") if isinstance(kw.get("message"), dict) else None
         explicit_stream = str(kw.get("stream_id") or kw.get("session_id") or "")
+        explicit_group = str(kw.get("group_id") or "")
+        explicit_user = str(kw.get("user_id") or "")
         if message:
-            stream_id = str(explicit_stream or message.get("session_id") or self._last_stream_id or "")
+            stream_id = str(explicit_stream or message.get("session_id") or "")
             uinfo = (message.get("message_info") or {}).get("user_info") or {}
-            user_id = str(uinfo.get("user_id") or kw.get("user_id") or self._last_user_id or "")
+            user_id = str(uinfo.get("user_id") or explicit_user or "")
             _plat, is_group, chat_id = self._chat_context(message)
         elif explicit_stream and explicit_stream in self._session_ctx:
             # 按会话号精确取回该会话自身的上下文，防止多群并发说话时被其他群覆盖串台
             sctx = self._session_ctx[explicit_stream]
             stream_id = explicit_stream
-            user_id = str(kw.get("user_id") or sctx.get("user_id") or "")
-            is_group = bool(sctx.get("is_group", False))
-            chat_id = str(sctx.get("chat_id") or "")
+            user_id = str(explicit_user or sctx.get("user_id") or "")
+            is_group = bool(explicit_group) or bool(sctx.get("is_group", False))
+            chat_id = str(explicit_group or sctx.get("chat_id") or "")
+        elif explicit_stream or explicit_group or explicit_user:
+            # 宿主（MaiBot 1.4.x）直接注入 stream_id/group_id/user_id 时的无状态判定，绝不借用全局 _last_*
+            stream_id = explicit_stream
+            user_id = explicit_user
+            if explicit_group:
+                is_group = True
+                chat_id = explicit_group
+            else:
+                _plat, is_group, parsed_chat = self._session_info(stream_id)
+                chat_id = parsed_chat or user_id
         else:
-            stream_id = str(explicit_stream or self._last_stream_id or "")
-            user_id = str(kw.get("user_id") or self._last_user_id or "")
-            is_group = self._last_is_group
-            chat_id = self._last_chat_id
+            # 完全没有会话上下文：绝不回退 _last_*（防止错用其他群权限）；
+            # 白名单模式仍会被 _access_block 拦截，自由模式允许仅回纯文本（因 _resolve_stream 返回 "" 禁发图）
+            stream_id = ""
+            user_id = ""
+            is_group = False
+            chat_id = ""
         block = self._access_block(
             stream_id,
             user_id,

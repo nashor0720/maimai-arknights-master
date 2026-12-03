@@ -448,14 +448,10 @@ async def test_access(p) -> None:
     assert not p.ctx.send.texts, "allow_group=false 仍然响应"
     print("  ✓ allow_group 开关生效")
 
-    # 工具入口同样受名单约束
+    # 工具入口同样受名单约束（传入宿主真实上下文 stream_id/group_id/user_id，绝不依赖全局 _last_*）
     cfg.access.allow_group = True
     cfg.access.user_blacklist = [other]
-    p._last_user_id = other
-    p._last_stream_id = gsess
-    p._last_is_group = True
-    p._last_chat_id = gid
-    res = await p.tool_drop(item="固源岩")
+    res = await p.tool_drop(item="固源岩", stream_id=gsess, group_id=gid, user_id=other)
     # 工具入口的拒答不应泄漏具体拦截原因（如「你在黑名单里」），只给通用文案
     assert "不可用" in res["content"] and "黑名单" not in res["content"], res
     print("  ✓ @Tool 入口也走黑白名单（且不泄漏拦截原因）")
@@ -1320,18 +1316,97 @@ async def test_v266_audit_regressions(p) -> None:
     scaled_png = op_render.to_png_bytes(_PILImage.new("RGB", (1080, 540), (20, 24, 30)), 400)
     with _PILImage.open(io.BytesIO(scaled_png)) as im_check:
         assert im_check.width == 400
-    # 插件自己渲染的白底公招结果卡绝不能再被 has_recruit_ui 误认成游戏截图
+    # 插件自己渲染的白底公招结果卡绝不能再被 has_recruit_ui 误认成游戏截图（先断言 numpy 可用且真实夹具识别通过，杜绝假通过）
+    assert recruit_scan.np is not None, "缺少 numpy 依赖，公招识图回归不能假通过"
+    fixture_checked = 0
+    for fx in ("tools/fixtures/recruit_sample.png", "tools/fixtures/recruit_sample_gold.png"):
+        fx_path = Path(ROOT) / fx
+        assert fx_path.exists(), f"缺少公招截图回归夹具：{fx}"
+        assert recruit_scan.has_recruit_ui(str(fx_path)) is True, f"真实截图未通过版式校验：{fx}"
+        fixture_checked += 1
+    assert fixture_checked == 2
     sample_combo = recruit_render.Combo(
         tags=("费用回复", "新手"),
         matches=[RecruitOp(name="夜刀", tags=["先锋", "新手"], rarity=2)],
     )
     rendered_card = recruit_render.render_recruit(["费用回复", "新手", "近卫", "狙击", "术师"], [sample_combo])
     assert recruit_scan.has_recruit_ui(rendered_card) is False, "插件自己画的公招卡被误判成了游戏截图"
-    for fx in ("tools/fixtures/recruit_sample.png", "tools/fixtures/recruit_sample_gold.png"):
-        fx_path = Path(ROOT) / fx
-        if fx_path.exists():
-            assert recruit_scan.has_recruit_ui(str(fx_path)) is True, f"真实截图未通过版式校验：{fx}"
     print("  ✓ 估值口径、过期活动关过滤、PNG 统一缩放与公招卡防自循环识图回归通过")
+
+    # 11. v2.6.6 深化修复回归：共享 AssetStore 不被配置更新误关 / 并发 @Tool 发图隔离 / HTTP 池关后禁重建 / 纯内存零盘读 / _session_ctx 上限 / fmt_left
+    from arkmaster.calendar import fmt_left as _fmt_left
+    assert _fmt_left(30) == "剩不足 1 分钟" and _fmt_left(90) == "剩 1 分钟"
+
+    # 11a. on_config_update 不能把全局共享 AssetStore 置为 _closed=True
+    store_before = p.svc.store
+    assert not store_before._closed
+    await p.on_config_update("plugin", {}, p.config.plugin.config_version)
+    assert not store_before._closed, "on_config_update 误关了全局共享 AssetStore"
+    assert p.svc.store is store_before and not p.svc.store._closed
+
+    # 11b. 并发双会话 @Tool 发图隔离 + 无上下文时绝不借用 _last_stream_id 发图
+    orig_answer = p._answer
+    orig_delay = p.config.delay.send_delay_seconds
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    p.config.delay.send_delay_seconds = 0.0
+    p._served.clear()
+
+    async def _fake_answer(kind, params):
+        return f"摘要:{params.get('name', '')}", fake_png
+
+    p._answer = _fake_answer  # type: ignore[assignment]
+    try:
+        p._last_stream_id = "sess-other"
+        _reset_send(p)
+        await asyncio.gather(
+            p.tool_operator(name="逻各斯", stream_id="sess-A", group_id="1001", user_id="u1"),
+            p.tool_operator(name="极境", stream_id="sess-B", group_id="1002", user_id="u2"),
+        )
+        sent_streams = [s for s, _ in p.ctx.send.images]
+        assert set(sent_streams) == {"sess-A", "sess-B"} and len(sent_streams) == 2, sent_streams
+
+        # 无上下文调用：必须降级纯文本，严禁借用 _last_stream_id 发错群
+        _reset_send(p)
+        res_no_ctx = await p.tool_operator(name="黑键")
+        assert not p.ctx.send.images, f"无上下文 @Tool 误借 _last_stream_id 发图：{p.ctx.send.images}"
+        assert "摘要:黑键" in res_no_ctx["content"] and "定位不到会话" in res_no_ctx["content"], res_no_ctx
+    finally:
+        p._answer = orig_answer  # type: ignore[assignment]
+        p.config.delay.send_delay_seconds = orig_delay
+
+    # 11c. close_http_pool 后禁止重建连接池，reopen_http_pool 后恢复
+    if ark_net._httpx is not None:
+        ark_net.reopen_http_pool()
+        cli_a = ark_net._get_http_client()
+        assert cli_a is not None
+        ark_net.close_http_pool()
+        assert ark_net._get_http_client() is None, "close_http_pool 后仍重建了无人回收的连接池"
+        ark_net.reopen_http_pool()
+        cli_b = ark_net._get_http_client()
+        assert cli_b is not None and cli_b is not cli_a
+
+    # 11d. find_enemy(allow_network=False, allow_disk=False) 严格纯内存零盘读
+    tmp_mem = tempfile.mkdtemp(prefix="ark-memonly-")
+    try:
+        prts_disk = Prts(tmp_mem, ttl=3600)
+        prts_disk._cache_write("prts:all_enemies:v1", ["源石虫", "爱国者"])
+        prts_fresh = Prts(tmp_mem, ttl=3600)
+        assert prts_fresh.find_enemy("爱国者", allow_network=False, allow_disk=False) is None
+        assert prts_fresh.find_enemy("爱国者", allow_network=False, allow_disk=True) == "爱国者"
+    finally:
+        shutil.rmtree(tmp_mem, ignore_errors=True)
+
+    # 11e. _session_ctx 在 >256 活跃会话时硬裁剪至 256 条
+    orig_ctx_map = dict(p._session_ctx)
+    try:
+        now_t = time.time()
+        p._session_ctx = {f"active-{i}": {"stream_id": f"active-{i}", "ts": now_t - (300 - i)} for i in range(280)}
+        await call_hook(p, "今天天气不错", user_id="10001", session="active-new")
+        assert len(p._session_ctx) <= 256 and "active-new" in p._session_ctx, len(p._session_ctx)
+    finally:
+        p._session_ctx = orig_ctx_map
+
+    print("  ✓ 共享 Store 隔离、并发工具发图、连接池防重建、纯内存解析与会话上限回归通过")
 
 
 async def main(argv) -> int:

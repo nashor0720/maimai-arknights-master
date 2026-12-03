@@ -26,7 +26,7 @@
   - 为 `Penguin`、`Yituliu`、`Prts`、`Recruit` 及 `ArkService._stage_cache` 全部补齐内存缓存时间戳校验，使 `drops_ttl_hours` / `yituliu_ttl_hours` 在长驻进程中真实生效；
   - 后台自动同步 `_auto_sync_once` 完成后立即刷新内存名称索引，新实装干员/敌人/材料无需重启即可被自然语言识别。
 - **修复多群并发竞态与跨线程迭代安全**：
-  - 按 `stream_id` 独立维护会话上下文映射表 `_session_ctx`，修复多群并发消息覆盖 `_last_*` 导致 `@Tool` 黑白名单校验串台或发错会话的问题；
+  - 按 `stream_id` 独立维护会话上下文映射表 `_session_ctx`（超 256 条按时间硬裁剪），`_resolve_stream` 与 `_tool_block` 彻底移除全局 `_last_*` 兜底（优先使用宿主注入的 `stream_id/group_id/user_id`，无上下文时降级纯文本且严禁借用他人会话发图）；
   - 将 `_skill_names`、`_module_names`、`_known_sessions` 等共享字典全部改为 Copy-on-Write 原子引用替换，读取端先绑定局部快照再遍历，彻底杜绝 `RuntimeError: dictionary changed size during iteration`。
 - **修复敌人多级数值继承链与日历解析漏洞**：
   - 修复 `model.parse_enemy` 中 3 级及以上敌人的 `levelcontent` 属性未逐级链式继承（中间级改动在后续等级静默回退为 `Lv.0`）的问题；
@@ -36,7 +36,7 @@
 - **修复指令切词、材料估值口径与生命周期泄漏**：
   - 修复 `/ark 刷取 <材料>`、`/ark 刷材料 <材料>`、`/ark 敌人卡 <名称>`、`/ark 技能卡 <干员>` 等前缀指令硬编码切片吞字/残留字的问题，并收紧 `/ark 状态` 匹配与脱敏对外报错；
   - 统一一图流关卡综合效率为严格等效理智价值（`itemValueAp`）口径（缺项不再回落混用 `itemValue`），企鹅物流 `usable_stages()` 同步过滤已结束活动关，单字查询词严格禁用子串兜底；
-  - 在插件卸载与子模块热重载前统一释放 `AssetStore` 下载线程池与内存缓存（新增像素总量上限与 `_closed` 防回写），为 `svc` 增加双检锁并在配置更新时释放旧实例；支持 `plugin.enabled` 在 WebUI 热启停后台播报/同步任务，播报连续失败新增指数退避避免每分钟重渲染日历。
+  - 在插件卸载与子模块热重载前统一释放 `AssetStore` 下载线程池与内存缓存（新增像素总量上限、`_closed` 防回写与关闭后停落盘）；`ArkService.close()` 不再误关全局共享 `AssetStore`（改为惰性属性获取），`on_config_update` 在 `_service_lock` 内有序释放旧实例；`close_http_pool()` 增加关闭标志防卸载期重建孤儿连接池（`on_load` 时自动恢复）；支持 `plugin.enabled` 在 WebUI 热启停后台播报/同步任务，播报连续失败新增指数退避避免每分钟重渲染日历；`find_enemy` 解析期升级为 `allow_network=False, allow_disk=False` 纯内存零 IO；`_manifest.json` 与 `README.md` 补齐 `Pillow` + `numpy` 依赖声明，掉率文案脱敏并改用 `:.1f%` 精度，剩余不足 1 分钟改为「剩不足 1 分钟」。
 - **修复深度解析、公招防误触与卡片渲染细节**：
   - 修复 `{{变动数值|值|方向}}` 吞掉数值只剩 `+`/`-`、嵌套模板扫描遗漏、`== 标题 ==` 空格标题解析、`parse_int` 中文单位与 `{{人员档案}}` 模板解析，敌人抗性支持动态发现 PRTS 新增状态字段；
   - 修复无空格日期区间（如 `16:00-2026-11-15`）将 `-2026` 误判为时区偏移、公告页卡池 `★★★★★★（6★出率：2%）` 括号说明导致六星列表恒空、未来常驻玩法标成「今天更新」、时间轴节点跨年区间、时间解析失败生成幽灵池，以及卡池部分抓取失败覆盖磁盘缓存的问题；

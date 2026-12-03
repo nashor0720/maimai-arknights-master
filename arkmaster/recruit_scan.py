@@ -376,7 +376,11 @@ def read_tags_detail(
     source: bytes | str | Image.Image, debug: bool = False
 ) -> Tuple[List[str], List[str], bool]:
     """返回 ``(已确认标签列表, 低置信度疑似标签列表, 是否符合公招按钮版式)``。"""
+    global _WARNED_NO_NUMPY
     if np is None:
+        if not _WARNED_NO_NUMPY:
+            _WARNED_NO_NUMPY = True
+            _LOG.warning("公招截图识别不可用：当前 Python 环境未安装 numpy（请执行 pip install numpy）。")
         raise ScanUnavailable("当前 Python 环境未安装 numpy，无法进行公开招募截图识别。")
     key = None if debug else _cache_key(source)
     if key is not None:

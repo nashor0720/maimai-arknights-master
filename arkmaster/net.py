@@ -25,18 +25,26 @@ except ImportError:  # pragma: no cover - 无 httpx 时自动回落标准库 url
     _httpx = None  # type: ignore[assignment]
 
 _HTTP_CLIENT: Any = None
+_HTTP_POOL_CLOSED: bool = False
 _HTTP_LOCK = threading.Lock()
 
 
 def _get_http_client() -> Any:
-    """线程安全的 HTTP Keep-Alive 连接池（优先使用 httpx，复用 TCP+TLS 握手）。"""
+    """线程安全的 HTTP Keep-Alive 连接池（优先使用 httpx，复用 TCP+TLS 握手）。
+
+    一旦调用了 ``close_http_pool()``，置位 ``_HTTP_POOL_CLOSED`` 并返回 ``None``
+    （交由一次性 ``urllib`` 兜底），避免卸载/热重载瞬间在途线程重建无人回收的连接池；
+    插件再次 ``on_load()`` 时调用 ``reopen_http_pool()`` 即可恢复复用。
+    """
     global _HTTP_CLIENT
-    if _httpx is None:
+    if _httpx is None or _HTTP_POOL_CLOSED:
         return None
     cli = _HTTP_CLIENT
     if cli is not None:
         return cli
     with _HTTP_LOCK:
+        if _HTTP_POOL_CLOSED:
+            return None
         if _HTTP_CLIENT is None:
             _HTTP_CLIENT = _httpx.Client(
                 limits=_httpx.Limits(
@@ -51,9 +59,10 @@ def _get_http_client() -> Any:
 
 
 def close_http_pool() -> None:
-    """释放全局 HTTP 连接池（供插件卸载或热重载前调用）。"""
-    global _HTTP_CLIENT
+    """释放全局 HTTP 连接池并禁止后续在途线程自动重建（供插件卸载或热重载前调用）。"""
+    global _HTTP_CLIENT, _HTTP_POOL_CLOSED
     with _HTTP_LOCK:
+        _HTTP_POOL_CLOSED = True
         cli = _HTTP_CLIENT
         _HTTP_CLIENT = None
     if cli is not None:
@@ -61,6 +70,13 @@ def close_http_pool() -> None:
             cli.close()
         except Exception:
             pass
+
+
+def reopen_http_pool() -> None:
+    """重新允许按需创建 HTTP Keep-Alive 连接池（供插件重新加载 ``on_load`` 时调用）。"""
+    global _HTTP_POOL_CLOSED
+    with _HTTP_LOCK:
+        _HTTP_POOL_CLOSED = False
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -152,6 +168,7 @@ def fetch(
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         hdrs["Content-Type"] = "application/json"
 
+    retries = max(1, int(retries))
     last: Optional[Exception] = None
     for attempt in range(retries):
         try:
@@ -198,7 +215,9 @@ def fetch(
             if attempt < retries - 1:
                 time.sleep(backoff * (attempt + 1))
                 continue
-    raise last if last else RuntimeError("unknown http failure")
+    if last is not None:
+        raise last from None
+    raise RuntimeError("unknown http failure")
 
 
 def fetch_json(url: str, **kwargs: Any) -> Any:

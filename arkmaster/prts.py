@@ -412,11 +412,17 @@ class Prts:
         return [name for _score, name in scored[:limit]]
 
     # ------------------------------------------------------------ 敌人
-    def all_enemies(self, refresh: bool = False, *, allow_network: bool = True) -> List[str]:
+    def all_enemies(
+        self,
+        refresh: bool = False,
+        *,
+        allow_network: bool = True,
+        allow_disk: bool = True,
+    ) -> List[str]:
         """全部敌人名称索引（分类:敌人），分页拉取并缓存在本地。
 
-        ``allow_network=False`` 用于主事件循环解析期：只读内存或本地已有磁盘缓存（含过期兜底），
-        绝不发起任何同步 HTTP 请求。
+        * ``allow_network=False``：绝不发起同步 HTTP 请求，仅读内存或本地磁盘缓存；
+        * ``allow_disk=False``：严格只读内存缓存（供主事件循环解析期实现纯内存零 IO）。
         """
         now = time.time()
         if not refresh:
@@ -424,16 +430,14 @@ class Prts:
                 if self._enemies is not None and (not allow_network or now - self._enemies_ts <= self.ttl):
                     return self._enemies
         key = "prts:all_enemies:v1"
-        if not refresh:
+        if not refresh and allow_disk:
             hit = self._cache_read(key, allow_stale=not allow_network)
             if isinstance(hit, list) and hit:
                 with self._lock:
                     self._enemies = hit
                     if allow_network:
                         self._enemies_ts = now
-                    elif self._enemies_ts <= 0.0:
-                        # 仅从过期缓存兜底加载时保留 0 时间戳，下次在后台工作线程访问仍会按期更新
-                        self._enemies_ts = 0.0
+                    # 仅从过期缓存兜底加载时不刷新 _enemies_ts，下次在后台工作线程访问仍会按期更新
                 return hit
         if not allow_network:
             with self._lock:
@@ -488,6 +492,7 @@ class Prts:
         threshold: float = 0.65,
         *,
         allow_network: bool = True,
+        allow_disk: bool = True,
     ) -> Optional[str]:
         """在全部敌人名中精确/简称/分段/子串/模糊匹配，返回 PRTS 页面标题。"""
         q = (query or "").strip()
@@ -496,7 +501,7 @@ class Prts:
         q_clean = _ENEMY_ROLE_SUFFIX_RE.sub("", q.strip("“”\"'《》「」")).strip()
         if not q_clean:
             return None
-        names = self.all_enemies(allow_network=allow_network)
+        names = self.all_enemies(allow_network=allow_network, allow_disk=allow_disk)
         if not names:
             return None
         name_set = set(names)

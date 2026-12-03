@@ -337,6 +337,8 @@ def fmt_left(seconds: Optional[float]) -> str:
         return "—"
     if seconds <= 0:
         return "已结束"
+    if seconds < 60:
+        return "剩不足 1 分钟"
     if seconds < 3600:
         return f"剩 {int(seconds // 60)} 分钟"
     if seconds < 86400:

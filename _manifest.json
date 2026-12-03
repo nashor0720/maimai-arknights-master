@@ -32,7 +32,18 @@
     "max_version": "2.50.99"
   },
   "plugin_type": "extension",
-  "dependencies": [],
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "Pillow",
+      "version_spec": ">=10.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "numpy",
+      "version_spec": ">=1.24.0"
+    }
+  ],
   "capabilities": [
     "send.text",
     "send.image",

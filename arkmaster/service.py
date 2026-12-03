@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import threading
 import time
@@ -22,7 +23,9 @@ from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from .assets import get_store
+from .assets import AssetStore, get_store
+
+_LOG = logging.getLogger(__name__)
 from .calendar import Calendar
 from .calendar_render import render_calendar
 from .calendar_render import to_png_bytes as calendar_png_bytes
@@ -70,7 +73,6 @@ class ArkService:
     def __init__(self, config: ServiceConfig) -> None:
         self.config = config
         self.prts = Prts(config.cache_dir, ttl=config.prts_ttl)
-        self.store = get_store(config.cache_dir)
         self._penguin: Optional[Penguin] = None
         self._yituliu: Optional[Yituliu] = None
         self._recruit: Optional[Recruit] = None
@@ -80,15 +82,25 @@ class ArkService:
         self._stage_inflight: Optional[threading.Event] = None
         self._sk_mod_sig: Tuple[int, int] = (-1, -1)
         self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
-        self._drop_min_times: int = config.min_samples
         self._lock = threading.Lock()
 
-    def close(self) -> None:
-        """释放底层图片下载线程池、PRTS 内存缓存及掉落计算缓存。"""
-        try:
-            self.store.close()
-        except Exception:
-            pass
+    @property
+    def store(self) -> AssetStore:
+        """惰性获取当前缓存目录对应的共享 AssetStore（若已被关闭会自动重建活实例）。"""
+        return get_store(self.config.cache_dir)
+
+    def close(self, *, close_store: bool = False) -> None:
+        """释放自有内存缓存（PRTS / 掉落计算缓存）。
+
+        默认不关闭全局共享的 ``AssetStore``（避免 ``on_config_update`` 重建 service 时
+        把在途渲染或新实例绑定的共享 store 误置为 ``_closed=True``）；共享 store 的释放
+        由插件卸载 / 热重载前的 ``close_all_stores()`` 统一负责。
+        """
+        if close_store:
+            try:
+                self.store.close()
+            except Exception:
+                pass
         try:
             self.prts.clear_memory()
         except Exception:
@@ -513,7 +525,8 @@ class ArkService:
                 item, limit=limit, include_event=include_event
             )
         except Exception as exc:
-            return f"暂时拿不到掉率数据（{exc}），请稍后再试。"
+            _LOG.warning("掉率数据获取失败 item=%s: %s", item, exc)
+            return "暂时拿不到掉率数据，请稍后再试。"
         if not rows:
             return f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
         name = (found or {}).get("name") or item
@@ -522,7 +535,7 @@ class ArkService:
             tail = f"{row.zone}·" if row.zone else ""
             total = f"　关卡综合 {row.stage_rel * 100:.0f}%" if row.stage_rel is not None else ""
             lines.append(
-                f"{i}. {tail}{row.code}　理智 {row.ap_cost}　掉率 {row.per_run * 100:.0f}%/次"
+                f"{i}. {tail}{row.code}　理智 {row.ap_cost}　掉率 {row.per_run * 100:.1f}%/次"
                 f"　约 {row.ap_per_unit:.1f} 理智一个　相对效率 {row.target_rel * 100:.0f}%"
                 f"{total}（样本 {fmt_times(row.times)}）"
             )
@@ -556,7 +569,6 @@ class ArkService:
                 include_event=include_event,
             )
             used_min_times = 5
-        self._drop_min_times = used_min_times
         zone = self._zone_map()
         for row in raw:
             row["zone_name"] = zone.get(row.get("zone_id", ""), "")
@@ -630,7 +642,7 @@ class ArkService:
         tail = f"{top.zone}·{top.code}" if top.zone else top.code
         summary = (
             f"「{name}」综合效率第一：{tail}　理智 {top.ap_cost}"
-            f"　掉率 {top.per_run * 100:.0f}%/次（约 {top.ap_per_unit:.1f} 理智一个）"
+            f"　掉率 {top.per_run * 100:.1f}%/次（约 {top.ap_per_unit:.1f} 理智一个）"
         )
         return drop_png_bytes(img, max_width), summary
 
@@ -641,36 +653,48 @@ class ArkService:
             return {}
 
     def _stages_cached(self) -> List[Dict[str, Any]]:
-        """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，带 single-flight 防并发重复计算）。"""
+        """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，带 single-flight 防并发惊群）。"""
         ttl = min(float(self.config.drops_ttl or 21600), float(self.config.yituliu_ttl or 43200))
-        now = time.time()
-        wait_ev: Optional[threading.Event] = None
-        owner_ev: Optional[threading.Event] = None
-        with self._lock:
-            if self._stage_cache is not None and now - self._stage_cache_ts <= ttl:
-                return self._stage_cache
-            if self._stage_inflight is not None:
-                wait_ev = self._stage_inflight
-            else:
-                owner_ev = threading.Event()
-                self._stage_inflight = owner_ev
-        if wait_ev is not None:
-            wait_ev.wait(timeout=30.0)
+        for _attempt in range(2):
+            now = time.time()
+            wait_ev: Optional[threading.Event] = None
+            owner_ev: Optional[threading.Event] = None
             with self._lock:
-                if self._stage_cache is not None:
+                if self._stage_cache is not None and now - self._stage_cache_ts <= ttl:
                     return self._stage_cache
-            return self.stage_values()
-        try:
-            computed = self.stage_values()
-            with self._lock:
-                self._stage_cache = computed
-                self._stage_cache_ts = time.time()
-                return self._stage_cache
-        finally:
-            with self._lock:
-                self._stage_inflight = None
-            if owner_ev is not None:
-                owner_ev.set()
+                if self._stage_inflight is not None:
+                    wait_ev = self._stage_inflight
+                else:
+                    owner_ev = threading.Event()
+                    self._stage_inflight = owner_ev
+            if wait_ev is not None:
+                wait_ev.wait(timeout=30.0)
+                with self._lock:
+                    if self._stage_cache is not None and time.time() - self._stage_cache_ts <= ttl:
+                        return self._stage_cache
+                    # 前一个计算者已超时仍未返回：仅由第一个醒来的等待者接管 single-flight 令牌，避免多线程惊群
+                    if self._stage_inflight is wait_ev:
+                        owner_ev = threading.Event()
+                        self._stage_inflight = owner_ev
+                    else:
+                        continue
+            try:
+                computed = self.stage_values()
+                with self._lock:
+                    self._stage_cache = computed
+                    self._stage_cache_ts = time.time()
+                    return self._stage_cache
+            finally:
+                with self._lock:
+                    if self._stage_inflight is owner_ev:
+                        self._stage_inflight = None
+                if owner_ev is not None:
+                    owner_ev.set()
+        computed = self.stage_values()
+        with self._lock:
+            self._stage_cache = computed
+            self._stage_cache_ts = time.time()
+            return self._stage_cache
 
     # ------------------------------------------------------------ 性价比
     def stage_values(self) -> List[Dict[str, Any]]:

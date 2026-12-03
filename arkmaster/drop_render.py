@@ -285,7 +285,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
         )
         d.text((WIDTH - MARGIN - CARD_PAD - tw / 2, y + 38), tag, font=lib.get(22, 700), fill=GOOD, anchor="mm")
 
-        line1 = f"单次消耗 {best.ap_cost} 理智   ·   掉率 {best.per_run * 100:.0f}% / 次   ·   统计样本 {fmt_times(best.times)}"
+        line1 = f"单次消耗 {best.ap_cost} 理智   ·   掉率 {best.per_run * 100:.1f}% / 次   ·   统计样本 {fmt_times(best.times)}"
         d.text((MARGIN + CARD_PAD + 6, y + 64), line1, font=f_body, fill=T.TEXT, anchor="la")
         line2 = (
             "百分比为相对值：材料效率以最优关卡为 100%，关卡综合（含副产物）以本次最高关卡为 100%"
@@ -341,7 +341,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
         d.text((cx, ty + 34), sub, font=f_zone, fill=T.TEXT_FAINT, anchor="la")
 
         d.text((x_ap + 4, ty + 24), str(row.ap_cost), font=f_num, fill=T.TEXT, anchor="lm")
-        d.text((x_drop, ty + 24), f"{row.per_run * 100:.0f}%", font=f_num, fill=T.TEXT, anchor="lm")
+        d.text((x_drop, ty + 24), f"{row.per_run * 100:.1f}%", font=f_num, fill=T.TEXT, anchor="lm")
         d.text((x_exp + 14, ty + 24), f"{row.ap_per_unit:.1f}", font=f_num, fill=T.TEXT_STRONG if i == 1 else T.TEXT, anchor="lm")
 
         rel = row.target_rel
