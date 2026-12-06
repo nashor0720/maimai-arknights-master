@@ -488,7 +488,8 @@ def render_calendar(
     up_bans: List[Dict[str, Any]] = (bans.get("upcoming") or [])[:max_banners]
 
     retention = snapshot.get("retention") or {}
-    recent_days = int(retention.get("recent_ended_days") or RECENT_END_DAYS)
+    recent_raw = retention.get("recent_ended_days")
+    recent_days = int(recent_raw) if recent_raw is not None else RECENT_END_DAYS
     phase_up_days = int(retention.get("phase_upcoming_days") or 30)
     phase_open_raw = retention.get("phase_opened_days")
     phase_open_days = int(phase_open_raw) if phase_open_raw is not None else 3

@@ -35,9 +35,44 @@ class Yituliu:
         self._values: Optional[Dict[str, Dict[str, Any]]] = None
         self._values_ts: float = 0.0
         self._values_sample: Optional[int] = None  # _values 对应的 sample_size
+        self._inflight: Dict[str, threading.Event] = {}
         self._stale_hits: int = 0
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+
+    def _single_flight_fetch(self, name: str, fetcher, refresh: bool = False) -> Any:
+        """同 key 并发去重：启动同步与首查材料卡撞车时共享单次一图流请求。"""
+        if not refresh:
+            hit = self._read(name)
+            if hit is not None:
+                return hit
+        wait_ev: Optional[threading.Event] = None
+        owner_ev: Optional[threading.Event] = None
+        with self._lock:
+            existing = self._inflight.get(name)
+            if existing is not None:
+                wait_ev = existing
+            else:
+                owner_ev = threading.Event()
+                self._inflight[name] = owner_ev
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            hit = self._read(name, allow_stale=True)
+            if hit is not None:
+                return hit
+            return fetcher()
+        try:
+            if not refresh:
+                hit = self._read(name)
+                if hit is not None:
+                    return hit
+            return fetcher()
+        finally:
+            with self._lock:
+                if self._inflight.get(name) is owner_ev:
+                    self._inflight.pop(name, None)
+            if owner_ev is not None:
+                owner_ev.set()
 
     # ------------------------------------------------------------ 缓存
     def _path(self, name: str) -> Optional[str]:
@@ -77,22 +112,24 @@ class Yituliu:
             with self._lock:
                 if self._stages is not None and now - self._stages_ts <= self.ttl:
                     return self._stages
-        data = None if refresh else self._read("stages")
-        if data is None:
+        def _fetch_stages() -> Any:
             try:
                 payload = net.fetch_json(f"{BASE}/stage/info", timeout=25)
                 if isinstance(payload, dict):
-                    data = payload.get("data") or []
+                    res = payload.get("data") or []
                 else:
-                    data = payload
-                self._write("stages", data)
+                    res = payload
+                self._write("stages", res)
+                return res
             except Exception as exc:
                 stale = self._read("stages", allow_stale=True)
                 if stale is None:
                     raise
                 self._stale_hits += 1
                 _LOG.warning("一图流关卡表拉取失败，降级使用旧缓存：%s", exc)
-                data = stale
+                return stale
+
+        data = self._single_flight_fetch("stages", _fetch_stages, refresh=refresh)
         with self._lock:
             self._stages = data if isinstance(data, list) else []
             self._stages_ts = time.time()
@@ -126,24 +163,27 @@ class Yituliu:
                 ):
                     return self._values
         name = f"values_{sample_size}"
-        data = None if refresh else self._read(name)
-        if data is None:
+
+        def _fetch_values() -> Any:
             try:
                 payload = net.fetch_json(
                     f"{BASE}/item/v7/value", data={"sampleSize": sample_size}, timeout=25
                 )
                 if isinstance(payload, dict) and payload.get("code") == 200:
-                    data = payload.get("data") or []
+                    res = payload.get("data") or []
                 else:
                     raise RuntimeError(f"一图流材料价值接口返回异常：{str(payload)[:200]}")
-                self._write(name, data)
+                self._write(name, res)
+                return res
             except Exception as exc:
                 stale = self._read(name, allow_stale=True)
                 if stale is None:
                     raise
                 self._stale_hits += 1
                 _LOG.warning("一图流材料估值拉取失败，降级使用旧缓存：%s", exc)
-                data = stale
+                return stale
+
+        data = self._single_flight_fetch(name, _fetch_values, refresh=refresh)
         idx: Dict[str, Dict[str, Any]] = {}
         for row in data or []:
             item_name = row.get("itemName") or ""

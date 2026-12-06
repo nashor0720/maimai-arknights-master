@@ -113,61 +113,6 @@
   --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.65);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not(.light) {
-    --page-bg: #0c1018;
-    --page-dot: rgba(148, 163, 184, 0.06);
-
-    --hero-bg: #111827;
-    --hero-bg-2: #172033;
-    --hero-panel: rgba(255, 255, 255, 0.05);
-    --hero-border: rgba(148, 163, 184, 0.18);
-    --hero-text: #f1f5f9;
-    --hero-sub: #cbd5e1;
-    --hero-dim: #7f8ea6;
-
-    --card-bg: #141a26;
-    --card-elev: #192131;
-    --card-border: #253045;
-    --card-hover: #384a6b;
-    --sub-bg: #1a2232;
-    --sub-bg-2: #222c40;
-    --divider: #222d42;
-    --footer-bg: #141b28;
-
-    --title: #f1f5f9;
-    --text: #dce4f0;
-    --text-dim: #9aa7bd;
-    --text-faint: #6f7e98;
-
-    --accent: #38bdf8;
-    --accent-strong: #0ea5e9;
-    --accent-bg: rgba(56, 189, 248, 0.15);
-
-    --good: #34d399;
-    --good-bg: rgba(52, 211, 153, 0.15);
-    --warn: #fb923c;
-    --warn-bg: rgba(251, 146, 60, 0.16);
-    --danger: #f87171;
-    --danger-bg: rgba(248, 113, 113, 0.16);
-    --blue: #60a5fa;
-    --blue-bg: rgba(96, 165, 250, 0.16);
-    --gold: #f59e0b;
-    --gold-bright: #fbbf24;
-    --gold-tx: #fcd34d;
-    --gold-bg: rgba(245, 158, 11, 0.17);
-    --purple: #a78bfa;
-    --purple-bg: rgba(167, 139, 250, 0.16);
-    --cyan: #22d3ee;
-    --cyan-bg: rgba(34, 211, 238, 0.16);
-    --weak: #7c899f;
-
-    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
-    --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.42);
-    --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.65);
-  }
-}
-
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 html {
@@ -439,13 +384,6 @@ body {
 :root.dark .tab.active {
   background: var(--accent-strong);
   color: #ffffff;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not(.light) .tab.active {
-    background: var(--accent-strong);
-    color: #ffffff;
-  }
 }
 
 .tab-cnt {
@@ -2109,9 +2047,35 @@ body {
     }
   }
 
+  function syncHostTheme(ctx) {
+    if (!ctx || typeof ctx !== "object") return false;
+    var t = ctx.theme;
+    if (t === "dark" || t === "light") {
+      hostThemePinned = true;
+      applyTheme(t);
+      return true;
+    }
+    return false;
+  }
+
   function initTheme() {
     var root = document.documentElement;
     if (!root || !root.classList) return;
+    // 宿主 MaiBot 环境：严格跟随宿主 maibot:context / ready.context.theme，
+    // 避免系统深色模式下把浅色 MaiBot 面板强行锁死在深色主题
+    if (window.maibot) {
+      hostThemePinned = true;
+      syncHostTheme(window.maibot.context);
+      if (window.maibot.ready && typeof window.maibot.ready.then === "function") {
+        window.maibot.ready.then(function () {
+          syncHostTheme(window.maibot && window.maibot.context);
+        }).catch(function () {});
+      }
+      window.addEventListener("maibot:context", function (ev) {
+        syncHostTheme((ev && ev.detail) || (window.maibot && window.maibot.context));
+      });
+      return;
+    }
     if (root.classList.contains("dark") || root.classList.contains("light")) {
       hostThemePinned = true;
       return;
@@ -3392,14 +3356,14 @@ body {
       renderProgressDrawer(status);
     }
 
-    // 后台刷新或同步刚刚完成 → 清空海报失败退避并拉取最新日历
+    // 后台刷新或同步刚刚完成 → 清空海报失败退避并拉取最新日历（若本次正由 loadCalendar 拿到新快照则不再二次重拉）
     if (wasRef && !refreshRunning) {
       if (ref.state === "error") {
         showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
       } else {
         showToast("版本日历已强制刷新（" + (ref.elapsed || 0) + "s）", "");
         hdFailed = {};
-        loadCalendar(true);
+        if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
     if (wasSyn && !syncRunning) {
@@ -3408,11 +3372,11 @@ body {
       } else if (syn.state === "warn") {
         showToast("全量同步完成，部分数据源存在警告", "warn");
         hdFailed = {};
-        loadCalendar(true);
+        if (!opts.fromLoadCalendar) loadCalendar(true);
       } else {
         showToast("全部数据源已同步完成（" + (syn.elapsed || 0) + "s）", "");
         hdFailed = {};
-        loadCalendar(true);
+        if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
 
@@ -3507,7 +3471,7 @@ body {
         refresh: (data && data.refresh_status) || {},
         sync: (data && data.sync_status) || {},
         last_sync_ago: data && data.last_sync_ago
-      });
+      }, { fromLoadCalendar: !!(data && !data.loading && !isDegraded) });
       if (data && data.loading && !refreshRunning) {
         refreshRunning = true;
         updateActionButtons();
@@ -3689,6 +3653,23 @@ body {
       syncModalViewport(activeTriggerEl);
     }
   });
+  // MaiBot 宿主通过私有 MessagePort 直接改写 documentElement.style 的 --maibot-viewport-* 变量，
+  // 监听属性变更以在弹窗打开期间跟随外层页面滚动实时居中
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    try {
+      var vpObserver = new MutationObserver(function () {
+        var rootStyle = document.documentElement && document.documentElement.style;
+        var cssH = rootStyle ? parseFloat(rootStyle.getPropertyValue("--maibot-viewport-height")) : NaN;
+        if (!isNaN(cssH) && cssH > 80) {
+          hostViewport = null;
+        }
+        if (document.getElementById("modalMask").classList.contains("open")) {
+          requestAnimationFrame(function () { syncModalViewport(activeTriggerEl); });
+        }
+      });
+      vpObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+    } catch (_obsErr) {}
+  }
 
   initTheme();
   loadCalendar(false);

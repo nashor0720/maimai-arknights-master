@@ -121,6 +121,20 @@ def _fit(img: Image.Image, box_w: int, box_h: int) -> Image.Image:
     return img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
 
 
+def _fetch_module_icon(assets: Optional[Assets], mod_name: str, icon_id: str = "") -> Optional[Image.Image]:
+    """优先按 PRTS 模板提供的 Torappu 图标 ID（uniequip_xxx）取模组图，缺省或未命中时回落中文名。"""
+    if assets is None:
+        return None
+    clean_id = (icon_id or "").strip()
+    if clean_id:
+        ic = assets.icon("module_id", clean_id)
+        if ic is not None:
+            return ic
+    if mod_name:
+        return assets.icon("module", mod_name)
+    return None
+
+
 def _draw_module_thumb(
     base: Image.Image,
     d: ImageDraw.ImageDraw,
@@ -131,9 +145,10 @@ def _draw_module_thumb(
     *,
     size: int = 52,
     radius: int = 10,
+    icon_id: str = "",
 ) -> bool:
     """绘制模组实物图（透明底直接合成，无黑边），返回是否命中图片。"""
-    ic = assets.icon("module", mod_name) if (assets is not None and mod_name) else None
+    ic = _fetch_module_icon(assets, mod_name, icon_id)
     if ic is None:
         return False
     fitted = _fit(ic.convert("RGBA"), size, size)
@@ -1424,7 +1439,9 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
             bx = CARD_PAD + ci * (col_w + col_gap)
             d.rounded_rectangle((bx, row_y, bx + col_w, row_y + rh), radius=12, fill=SUB_BG, outline=T.DIVIDER, width=1)
             yy = row_y + 12
-            has_img = _draw_module_thumb(img, d, bx + 12, yy, m.name, assets, size=50, radius=10)
+            has_img = _draw_module_thumb(
+                img, d, bx + 12, yy, m.name, assets, size=50, radius=10, icon_id=getattr(m, "icon", "")
+            )
             tx = bx + (72 if has_img else 12)
             d.text((tx, yy + 2), ellipsize(m.name, fn, bx + col_w - tx - 92), font=fn, fill=T.TITLE, anchor="la")
             if m.type_label:
@@ -1455,7 +1472,9 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
         bx = CARD_PAD
         d.rounded_rectangle((bx, row_y, bx + inner, row_y + single_h), radius=12, fill=SUB_BG, outline=T.DIVIDER, width=1)
         yy = row_y + 12
-        has_img = _draw_module_thumb(img, d, bx + 12, yy, m.name, assets, size=50, radius=10)
+        has_img = _draw_module_thumb(
+            img, d, bx + 12, yy, m.name, assets, size=50, radius=10, icon_id=getattr(m, "icon", "")
+        )
         tx = bx + (72 if has_img else 12)
         head_right = bx + left_pane_w - 12
         d.text((tx, yy + 2), ellipsize(m.name, fn, head_right - tx - 92), font=fn, fill=T.TITLE, anchor="la")
@@ -2124,7 +2143,7 @@ def render_module_card(
             if m.type_label:
                 hero_pills.append((m.type_label, (56, 48, 96), (206, 198, 255)))
 
-    mod_hero_icon = assets.icon("module", m0.name) if single else None
+    mod_hero_icon = _fetch_module_icon(assets, m0.name, getattr(m0, "icon", "")) if single else None
     hero = _render_compact_hero(
         op,
         assets,
@@ -2187,7 +2206,9 @@ def render_module_card(
         sub_label = m.type_label or ""
         if m.unlock_level:
             sub_label = f"{sub_label} · 精英2 {m.unlock_level}级解锁" if sub_label else f"精英2 {m.unlock_level}级解锁"
-        has_mimg = _draw_module_thumb(card, cd, CARD_PAD, cy, m.name, assets, size=46, radius=10)
+        has_mimg = _draw_module_thumb(
+            card, cd, CARD_PAD, cy, m.name, assets, size=46, radius=10, icon_id=getattr(m, "icon", "")
+        )
         if has_mimg:
             cd.text((CARD_PAD + 58, cy + 4), m.name, font=T.fonts().title(21), fill=T.TITLE, anchor="la")
             if sub_label:

@@ -78,7 +78,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.8"
+CONFIG_VERSION = "2.6.9"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -1022,6 +1022,22 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     pass
                 setattr(self, task_attr, None)
 
+    _UNLOAD_WAIT_TIMEOUT: float = 15.0
+    _UNLOAD_GRACE_TIMEOUT: float = 2.0
+
+    def _close_shared_resources(self) -> None:
+        """统一释放服务实例、共享 AssetStore 与 HTTP 连接池。"""
+        with self._service_lock:
+            old_svc = self._service
+            self._service = None
+        if old_svc is not None:
+            try:
+                old_svc.close()
+            except Exception:
+                pass
+        _close_all_stores()
+        _close_http_pool()
+
     async def on_unload(self) -> None:
         await self._stop_background_tasks(include_webui=True)
         # 在锁内原子置位 _unloading、摘除 _executor 并快照在途 futures，彻底杜绝卸载窗口内新建泄漏线程池
@@ -1033,6 +1049,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         for cf in pending:
             cf.cancel()
         shutdown_fut = None
+        timed_out = False
         if ex is not None:
             loop = asyncio.get_running_loop()
 
@@ -1044,28 +1061,26 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
             shutdown_fut = loop.run_in_executor(None, _shutdown_wait)
             try:
-                await asyncio.wait_for(asyncio.shield(shutdown_fut), timeout=15.0)
+                await asyncio.wait_for(asyncio.shield(shutdown_fut), timeout=self._UNLOAD_WAIT_TIMEOUT)
                 shutdown_fut = None
             except asyncio.TimeoutError:
-                self.ctx.logger.error("卸载等待线程池任务收敛超时（15s），先发出关闭信号再做最后等待")
-        # 顺序很重要：先把「在途任务收敛」等够，再关共享资源。
-        # 否则在跑的渲染/抓取线程会撞上已关闭的 AssetStore 与连接池（日志里表现为一堆 closed 报错）。
-        if shutdown_fut is not None:
+                timed_out = True
+                self.ctx.logger.error(
+                    "卸载等待线程池任务收敛超时（%.0fs），立即关闭共享资源以打断阻塞任务并做 %.0fs 收尾等待",
+                    self._UNLOAD_WAIT_TIMEOUT,
+                    self._UNLOAD_GRACE_TIMEOUT,
+                )
+        # 正常路径：此时线程池已静默，关闭共享资源零冲突；
+        # 超时路径：此时先关闭 Service / Store / HTTP 连接池作为真实中断信号，再做最后收尾等待。
+        self._close_shared_resources()
+        if timed_out and shutdown_fut is not None:
             try:
-                await asyncio.wait_for(shutdown_fut, timeout=2.0)
-                shutdown_fut = None
+                await asyncio.wait_for(asyncio.shield(shutdown_fut), timeout=self._UNLOAD_GRACE_TIMEOUT)
             except Exception:
-                self.ctx.logger.error("线程池仍有任务未收敛（+2s），继续关闭共享资源")
-        with self._service_lock:
-            old_svc = self._service
-            self._service = None
-        if old_svc is not None:
-            try:
-                old_svc.close()
-            except Exception:
-                pass
-        _close_all_stores()
-        _close_http_pool()
+                self.ctx.logger.error(
+                    "关闭共享资源后线程池仍有任务未退出（+%.0fs），继续完成卸载",
+                    self._UNLOAD_GRACE_TIMEOUT,
+                )
         self.ctx.logger.info("憧憬成为明日方舟糕手 已卸载")
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
@@ -1164,13 +1179,38 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         cf.add_done_callback(_cleanup)
         return await asyncio.wrap_future(cf, loop=loop)
 
+    @staticmethod
+    def _warmup_runtime() -> None:
+        """后台预加载渲染热路径依赖（常用字体、numpy、scipy.fft），避免首张干员卡临时导入卡顿 ~300ms。"""
+        try:
+            from arkmaster import theme as _theme
+
+            lib = _theme.fonts()
+            for sz, wt in ((34, 700), (20, 700), (16, 600), (16, 400), (14, 500), (12, 400)):
+                lib.get(sz, wt)
+        except Exception:
+            pass
+        try:
+            import numpy  # noqa: F401
+        except Exception:
+            pass
+        try:
+            from scipy import fft as _sfft  # noqa: F401
+        except Exception:
+            pass
+
     async def _warmup(self) -> None:
         try:
-            await asyncio.wait_for(self._run(self.svc.prts.all_chars), timeout=90)
-            try:
-                await asyncio.wait_for(self._run(self.svc.prts.all_enemies), timeout=90)
-            except Exception as exc:
-                self.ctx.logger.warning("PRTS 敌人索引预热失败：%s", exc)
+            results = await asyncio.gather(
+                asyncio.wait_for(self._run(self.svc.prts.all_chars), timeout=90),
+                asyncio.wait_for(self._run(self.svc.prts.all_enemies), timeout=90),
+                asyncio.wait_for(self._run(self._warmup_runtime), timeout=30),
+                return_exceptions=True,
+            )
+            if isinstance(results[0], Exception):
+                self.ctx.logger.warning("PRTS 干员索引预热失败：%s", results[0])
+            if isinstance(results[1], Exception):
+                self.ctx.logger.warning("PRTS 敌人索引预热失败：%s", results[1])
             await self._run(self._cache_names)
             self.ctx.logger.info(
                 "PRTS 索引预热完成（干员 %d 个名字，敌人 %d 个名字）",
@@ -1178,7 +1218,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 len(self._enemy_names),
             )
         except Exception as exc:
-            self.ctx.logger.warning("PRTS 干员索引预热失败：%s", exc)
+            self.ctx.logger.warning("PRTS 索引预热失败：%s", exc)
         # 启动后按 24 小时节流清理一次过期海报与陈旧缓存（即便关闭自动同步也能控磁盘体积）
         try:
             await self._maybe_prune_cache()

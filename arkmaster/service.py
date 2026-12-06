@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import logging
 import os
 import threading
@@ -50,28 +52,6 @@ def _has_webp() -> bool:
 
 
 _WEBP_SUPPORTED = _has_webp()
-
-
-def _jpeg_data_url(img: Any, max_chars: int = 23000) -> str:
-    """把图片压成声明式 WebUI 能接受的 JPEG data URL（兼容旧版 24KB 限制）。"""
-    from io import BytesIO
-    from PIL import Image as _PILImage
-
-    resamp = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", _PILImage.BICUBIC)
-    for width, quality in ((320, 72), (280, 66), (240, 60), (200, 54), (160, 48)):
-        try:
-            small = img.copy()
-            if small.width > width:
-                h = max(1, int(round(small.height * width / small.width)))
-                small = small.resize((width, h), resamp)
-            buf = BytesIO()
-            small.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
-            data = base64.b64encode(buf.getvalue()).decode("ascii")
-        except Exception:
-            continue
-        if len(data) + 23 <= max_chars:
-            return f"data:image/jpeg;base64,{data}"
-    return ""
 
 
 def _webui_data_url(
@@ -140,6 +120,7 @@ class ArkService:
         self._sk_mod_sig: Tuple[int, int] = (-1, -1)
         self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
         self._allowed_img_cache: Tuple[float, set[str]] = (0.0, set())
+        self._cal_card_cache: Tuple[str, float, bytes] = ("", 0.0, b"")
         self._webui_pool: Optional[ThreadPoolExecutor] = None
         self._closed: bool = False
         self._lock = threading.Lock()
@@ -188,6 +169,7 @@ class ArkService:
             self._stage_cache = None
             self._stage_cache_ts = 0.0
             self._allowed_img_cache = (0.0, set())
+            self._cal_card_cache = ("", 0.0, b"")
             webui_pool = self._webui_pool
             self._webui_pool = None
         if webui_pool is not None:
@@ -487,7 +469,7 @@ class ArkService:
                 return None, f"没找到名为「{selector}」的干员技能。"
 
         try:
-            self.store.prefetch_operator(op)
+            self.store.prefetch_skill(op, skill_index=skill_idx)
         except Exception:
             pass
         img = render_skill_card(op, skill_index=skill_idx, assets=self.store)
@@ -539,7 +521,7 @@ class ArkService:
                 return None, f"没找到名为「{selector}」的干员模组。"
 
         try:
-            self.store.prefetch_operator(op)
+            self.store.prefetch_module(op, module_index=mod_idx)
         except Exception:
             pass
         img = render_module_card(op, module_index=mod_idx, assets=self.store)
@@ -633,12 +615,54 @@ class ArkService:
             )
         return "\n".join(lines)
 
+    def _prefetch_drop_sources(self, item: str = "", *, with_icon: bool = False) -> None:
+        """材料刷取冷启动并发预取：企鹅物流 3 接口 + 一图流 2 接口 + 材料图标并行拉取（18s 串行 → ~11s）。"""
+        now = time.time()
+        p = self.penguin
+        y = self.yituliu
+        tasks: List[Callable[[], Any]] = []
+        if p._items is None or now - p._items_ts > p.ttl:
+            tasks.append(p.items)
+        if p._stages is None or now - p._stages_ts > p.ttl:
+            tasks.append(p.stages)
+        if p._matrix is None or now - p._matrix_ts > p.ttl:
+            tasks.append(p.matrix)
+        if y._stages is None or now - y._stages_ts > y.ttl:
+            tasks.append(y.stages)
+        if (
+            y._values is None
+            or y._values_sample != max(50, int(self.config.sample_size))
+            or now - y._values_ts > y.ttl
+        ):
+            tasks.append(lambda: y.item_values(self.config.sample_size))
+        if with_icon and item:
+            from .data import item_alias
+
+            icon_name = item_alias((item or "").strip())
+            if icon_name:
+                tasks.append(lambda n=icon_name: self.store.icon("item", n))
+
+        if len(tasks) < 2:
+            return
+
+        def _safe_run(fn: Callable[[], Any]) -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="ark-drop-pre") as pool:
+            futs = [pool.submit(_safe_run, fn) for fn in tasks]
+            _futures_wait(futs, timeout=35.0)
+
     def _drop_table_with_min_times(
-        self, item: str, limit: int = 8, include_event: Optional[bool] = None
+        self, item: str, limit: int = 8, include_event: Optional[bool] = None,
+        *, with_icon: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], List[DropRow], float, int]:
         """返回 ``(材料信息, 综合效率行, 材料理智价值, 实际使用的最小样本量)``。"""
         if include_event is None:
             include_event = self.config.include_event_stages
+        self._prefetch_drop_sources(item, with_icon=with_icon)
         min_times = self.config.min_samples
         used_min_times = min_times
         found, raw = self.penguin.best_stages(
@@ -709,7 +733,7 @@ class ArkService:
         if include_event is None:
             include_event = self.config.include_event_stages
         found, rows, value_ap, used_min_times = self._drop_table_with_min_times(
-            item, limit=limit, include_event=include_event
+            item, limit=limit, include_event=include_event, with_icon=True
         )
         name = (found or {}).get("name") or item
         if not rows:
@@ -935,40 +959,6 @@ class ArkService:
         if isinstance(snap, dict):
             self._record_allowed_images(snap)
         return snap
-
-    def calendar_highlights(self, snapshot: Dict[str, Any], limit: int = 6) -> List[Dict[str, Any]]:
-        """WebUI 用的活动缩略图 + 进度（data URL，声明式页面只能吃内联图片）。
-
-        进行中活动按快照顺序取前 ``limit`` 个，不足的位置补空占位：
-        声明式页面没有循环能力，只能按固定下标绑定再用 when 隐藏空位。
-        """
-        items = list((snapshot.get("activities") or {}).get("current") or [])[:limit]
-        out: List[Dict[str, Any]] = []
-        for item in items:
-            thumb = ""
-            image = str(item.get("image") or "")
-            if image:
-                try:
-                    img = self.store.thumb(image, 320)
-                    if img is not None:
-                        thumb = _jpeg_data_url(img)
-                except Exception:
-                    thumb = ""
-            out.append(
-                {
-                    "name": str(item.get("name") or ""),
-                    "full_name": str(item.get("full_name") or item.get("name") or ""),
-                    "kind": str(item.get("kind") or ""),
-                    "span": str(item.get("span") or ""),
-                    "thumb": thumb,
-                    "progress": float(item.get("progress") or 0.0),
-                }
-            )
-        while len(out) < limit:
-            out.append(
-                {"name": "", "full_name": "", "kind": "", "span": "", "thumb": "", "progress": 0.0}
-            )
-        return out
 
     def _record_allowed_images(self, snap: Dict[str, Any]) -> set[str]:
         norm_set = {
@@ -1438,12 +1428,29 @@ class ArkService:
                 f.cancel()
 
     def calendar_card(self, max_width: int = 0, refresh: bool = False) -> Tuple[Optional[bytes], str]:
-        """版本日历图 → (png 字节, 文本摘要)。"""
+        """版本日历图 → (png 字节, 文本摘要)。相同快照指纹短时复用成品 PNG。"""
         snap = self.calendar_snapshot(refresh=refresh)
         summary = self.calendar_summary(snap)
+        fp = ""
+        try:
+            fp_src = {k: v for k, v in snap.items() if k != "now"}
+            fp = hashlib.sha1(
+                f"{int(max_width)}:{json.dumps(fp_src, sort_keys=True, ensure_ascii=False)}".encode("utf-8")
+            ).hexdigest()
+        except Exception:
+            fp = ""
+        if not refresh and fp:
+            with self._lock:
+                c_fp, c_ts, c_bytes = self._cal_card_cache
+                if c_fp == fp and c_bytes and time.time() - c_ts <= 180.0:
+                    return c_bytes, summary
         self._calendar_assets(snap)
         img = render_calendar(snap, assets=self.store)
-        return calendar_png_bytes(img, max_width), summary
+        png = calendar_png_bytes(img, max_width)
+        if fp and png:
+            with self._lock:
+                self._cal_card_cache = (fp, time.time(), png)
+        return png, summary
 
     # ------------------------------------------------------------ 同步
     def sync(
@@ -1451,19 +1458,18 @@ class ArkService:
         verbose: bool = True,
         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> str:
-        """刷新/预热所有数据源缓存并在末尾自动清理过期资源（可选 ``on_progress`` 回调实时汇报步骤进度）。"""
-        steps: List[str] = []
-        records: List[Dict[str, Any]] = []
+        """按数据源并发刷新/预热全部缓存并在末尾自动清理过期资源（可选 ``on_progress`` 回调实时汇报步骤进度）。"""
         latest_snap: List[Optional[Dict[str, Any]]] = [None]
         cleanup_note: List[str] = [""]
 
-        def stale_total() -> int:
-            total = int(getattr(self.prts, "_stale_hits", 0))
-            if self._penguin is not None:
-                total += int(getattr(self._penguin, "_stale_hits", 0))
-            if self._yituliu is not None:
-                total += int(getattr(self._yituliu, "_stale_hits", 0))
-            return total
+        def _source_stale(src_name: str) -> int:
+            if src_name == "prts":
+                return int(getattr(self.prts, "_stale_hits", 0))
+            if src_name == "penguin":
+                return int(getattr(self._penguin, "_stale_hits", 0)) if self._penguin is not None else 0
+            if src_name == "yituliu":
+                return int(getattr(self._yituliu, "_stale_hits", 0)) if self._yituliu is not None else 0
+            return 0
 
         def _calendar_sync() -> None:
             snap = self.calendar.snapshot(refresh=True)
@@ -1479,62 +1485,96 @@ class ArkService:
             mb = float(res.get("freed_mb") or 0.0)
             cleanup_note[0] = f"释放 {cnt} 个过期文件（{mb:.2f} MB）" if cnt else "无过期缓存"
 
-        plan: List[Tuple[str, Callable[[], Any]]] = [
-            ("PRTS 干员索引", lambda: self.prts.all_chars(refresh=True)),
-            ("PRTS 敌人索引", lambda: self.prts.all_enemies(refresh=True)),
-            ("PRTS 材料索引", lambda: self.prts.item_index(refresh=True)),
-            ("一图流 关卡表", lambda: self.yituliu.stages(refresh=True)),
-            ("一图流 材料估值", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True)),
-            ("企鹅物流 关卡表", lambda: self.penguin.stages(refresh=True)),
-            ("企鹅物流 掉落矩阵", lambda: self.penguin.matrix(refresh=True)),
-            ("企鹅物流 物品表", lambda: self.penguin.items(refresh=True)),
-            ("公开招募 数据表", lambda: self.recruit.pool(refresh=True)),
-            ("版本日历与原图海报", _calendar_sync),
-            ("清理过期缓存资源", _cleanup_step),
+        # 按宿主站点拆分为互不干扰的并发通道：PRTS、一图流、企鹅物流(3 接口并发)、版本日历同时推进
+        parallel_steps: List[Tuple[int, str, str, Callable[[], Any]]] = [
+            (0, "PRTS 干员索引", "prts", lambda: self.prts.all_chars(refresh=True)),
+            (1, "PRTS 敌人索引", "prts", lambda: self.prts.all_enemies(refresh=True)),
+            (2, "PRTS 材料索引", "prts", lambda: self.prts.item_index(refresh=True)),
+            (3, "一图流 关卡表", "yituliu", lambda: self.yituliu.stages(refresh=True)),
+            (4, "一图流 材料估值", "yituliu", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True)),
+            (5, "企鹅物流 关卡表", "penguin", lambda: self.penguin.stages(refresh=True)),
+            (6, "企鹅物流 掉落矩阵", "penguin", lambda: self.penguin.matrix(refresh=True)),
+            (7, "企鹅物流 物品表", "penguin", lambda: self.penguin.items(refresh=True)),
+            (8, "公开招募 数据表", "prts", lambda: self.recruit.pool(refresh=True)),
+            (9, "版本日历与原图海报", "prts", _calendar_sync),
         ]
-        total_steps = len(plan)
+        total_steps = len(parallel_steps) + 1
+        step_lines: Dict[int, str] = {}
+        step_records: Dict[int, Dict[str, Any]] = {}
+        done_count = [0]
+        prog_lock = threading.Lock()
 
         def emit(step_idx: int, label: str, state: str) -> None:
             if on_progress is None:
                 return
             try:
+                with prog_lock:
+                    ordered_recs = [step_records[k] for k in sorted(step_records)]
                 on_progress({
                     "step": step_idx,
                     "total": total_steps,
                     "label": label,
                     "state": state,
-                    "results": list(records),
+                    "results": ordered_recs,
                 })
             except Exception:
                 pass
 
-        for idx, (label, fn) in enumerate(plan, 1):
-            emit(idx, label, "running")
+        def _exec_one(order_idx: int, label: str, src_name: str, fn: Callable[[], Any]) -> None:
+            with prog_lock:
+                cur_step = min(total_steps, done_count[0] + 1)
+            emit(cur_step, label, "running")
             t0 = time.time()
-            stale_before = stale_total()
+            stale_before = _source_stale(src_name)
             try:
                 fn()
                 elapsed = time.time() - t0
                 extra = f" · {cleanup_note[0]}" if label == "清理过期缓存资源" and cleanup_note[0] else ""
-                if stale_total() > stale_before:
-                    steps.append(f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）")
-                    records.append({"label": label, "status": "warn", "elapsed": round(elapsed, 1)})
+                if src_name and _source_stale(src_name) > stale_before:
+                    line = f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）"
+                    rec: Dict[str, Any] = {"label": label, "status": "warn", "elapsed": round(elapsed, 1)}
                 else:
-                    steps.append(f"✓ {label}（{elapsed:.1f}s{extra}）")
-                    rec: Dict[str, Any] = {"label": label, "status": "ok", "elapsed": round(elapsed, 1)}
+                    line = f"✓ {label}（{elapsed:.1f}s{extra}）"
+                    rec = {"label": label, "status": "ok", "elapsed": round(elapsed, 1)}
                     if extra:
                         rec["detail"] = cleanup_note[0]
-                    records.append(rec)
             except Exception as exc:  # 单步失败不影响其它源
                 elapsed = time.time() - t0
-                steps.append(f"✗ {label}：{exc}")
-                records.append({"label": label, "status": "error", "elapsed": round(elapsed, 1), "error": str(exc)[:120]})
-            emit(idx, label, "step_done")
+                line = f"✗ {label}：{exc}"
+                rec = {"label": label, "status": "error", "elapsed": round(elapsed, 1), "error": str(exc)[:120]}
+            with prog_lock:
+                step_lines[order_idx] = line
+                step_records[order_idx] = rec
+                done_count[0] += 1
+                finished_n = done_count[0]
+            emit(finished_n, label, "step_done")
 
+        def _run_lane(items: Sequence[Tuple[int, str, str, Callable[[], Any]]]) -> None:
+            for it in items:
+                _exec_one(*it)
+
+        prts_lane = [parallel_steps[0], parallel_steps[1], parallel_steps[2], parallel_steps[8]]
+        yituliu_lane = [parallel_steps[3], parallel_steps[4]]
+        # 企鹅 3 个接口彼此独立且最慢，各自并发以最大化缩短冷启动总耗时
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="ark-sync") as pool:
+            futs = [
+                pool.submit(_run_lane, prts_lane),
+                pool.submit(_run_lane, yituliu_lane),
+                pool.submit(_exec_one, *parallel_steps[5]),
+                pool.submit(_exec_one, *parallel_steps[6]),
+                pool.submit(_exec_one, *parallel_steps[7]),
+                pool.submit(_exec_one, *parallel_steps[9]),
+            ]
+            _futures_wait(futs)
+
+        _exec_one(len(parallel_steps), "清理过期缓存资源", "", _cleanup_step)
+
+        steps = [step_lines[k] for k in sorted(step_lines)]
         with self._lock:
             self._stage_gen += 1
             self._stage_cache = None
             self._stage_cache_ts = 0.0
+            self._cal_card_cache = ("", 0.0, b"")
         if verbose:
             return "数据同步完成：\n" + "\n".join(steps)
         return "\n".join(steps)

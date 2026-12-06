@@ -2461,7 +2461,296 @@ async def test_v267_round3_audit_regressions(p: ArknightsMasterPlugin) -> None:
         assert len(ann_bans) == 1, ann_bans
         assert "联合行动" in ann_bans[0].name, ann_bans[0].name
         assert ann_bans[0].six == ["银灰", "玛恩纳"], ann_bans[0].six
-        print("  ✓ [P2-1/P2-3/P2-4/P2-13/P2-14] 日历容量淘汰、net deadline、空 ask 防投毒、日历图口径与子标题解析通过")
+
+        # 复审回归 1：含 HTML 属性（内含 '='）的 PRTS 二级标题不得被 level=2 正则漏切
+        attr_wiki = (
+            '==<div style="line-height: 1;display: inline-block;">开始游戏 <div style="font-size:0.5em;">GAME START</div></div>==\n'
+            "主体内容A\n"
+            "=== 子标题 ===\n"
+            "子内容A2\n"
+            '== <span style="color:#f59e0b">【霓虹协奏】限时寻访开启</span> ==\n'
+            "=== 阶段说明 ===\n"
+            "活动时间：1月1日 16:00 - 1月15日 03:59\n"
+            "★★★★★★：逻各斯 / 维什戴尔\n"
+        )
+        l2_secs = cal_mod._split_sections(attr_wiki, level=2)
+        assert len(l2_secs) == 2 and "子内容A2" in l2_secs[0][1], l2_secs
+        attr_bans = parse_announce_banners(attr_wiki, year_hint=_to_ts("2026-01-01 00:00"))
+        assert len(attr_bans) == 1 and "霓虹协奏" in attr_bans[0].name and attr_bans[0].six == ["逻各斯", "维什戴尔"], attr_bans
+
+        # 复审回归 2：冷缓存下 perm_data 返回 HTTP 200 空 results，即使主活动恰含 1 条近期常驻也不得将残缺常驻表落盘
+        cal_cold_perm = Calendar(Prts(os.path.join(tmp, "cal_cold_perm")), root=os.path.join(tmp, "cal_cold_perm", "calendar"))
+        os.makedirs(cal_cold_perm.root, exist_ok=True)
+        cal_cold_perm._ask_query = lambda _n, refresh=False: {  # type: ignore[assignment]
+            "query": {
+                "results": {
+                    "近期支线": {"printouts": {"活动类型": ["支线故事"], "活动开始时间": ["2026-11-01 16:00"], "活动结束时间": ["2026-11-15 03:59"]}},
+                    "近期新肉鸽": {"printouts": {"活动类型": ["集成战略"], "活动开始时间": ["2026-10-01 16:00"], "活动结束时间": ["2027-10-01 03:59"]}},
+                }
+            }
+        }
+        cal_cold_perm._ask_permanent_query = lambda refresh=False: {"query": {"results": []}}  # type: ignore[assignment]
+        cold_acts = cal_cold_perm.activities(now=_to_ts("2026-11-05 12:00"), refresh=True)
+        assert len(cold_acts) == 2
+        assert cal_cold_perm._read_disk("activities_v2", 86400) is None, "冷缓存常驻空 200 时仍落盘了残缺常驻列表"
+
+        # 复审回归 3：_single_flight 超时原子接管防惊群 + banners 同参数共享 _page_cache / 异参数隔离
+        cal_sf2 = Calendar(Prts(os.path.join(tmp, "cal_sf2")))
+        sf_calls = [0]
+        sf_lock = threading.Lock()
+        ev_sf1_in = threading.Event()
+        ev_sf1_go = threading.Event()
+        ev_sf2_in = threading.Event()
+        ev_sf2_go = threading.Event()
+
+        def _sf_loader():
+            with sf_lock:
+                sf_calls[0] += 1
+                idx = sf_calls[0]
+            if idx == 1:
+                ev_sf1_in.set()
+                ev_sf1_go.wait(timeout=2.0)
+                return "v1"
+            ev_sf2_in.set()
+            ev_sf2_go.wait(timeout=2.0)
+            return f"v{idx}"
+
+        sf_res: list[str] = []
+        t1 = threading.Thread(target=lambda: sf_res.append(cal_sf2._single_flight("k_timeout", _sf_loader, timeout=0.06)))
+        t1.start()
+        assert ev_sf1_in.wait(timeout=1.5)
+        t2 = threading.Thread(target=lambda: sf_res.append(cal_sf2._single_flight("k_timeout", _sf_loader, timeout=0.06)))
+        t3 = threading.Thread(target=lambda: sf_res.append(cal_sf2._single_flight("k_timeout", _sf_loader, timeout=0.06)))
+        t2.start()
+        t3.start()
+        assert ev_sf2_in.wait(timeout=1.5), "等待者超时后未触发原子接管"
+        time.sleep(0.03)
+        ev_sf2_go.set()
+        ev_sf1_go.set()
+        for th in (t1, t2, t3):
+            th.join(timeout=2.0)
+        assert sf_calls[0] == 2, f"超时后多等待者发生惊群，loader 调用次数={sf_calls[0]}"
+
+        # banners 同参数并发共享 _page_cache；异 refresh 互不串台
+        cal_bp = Calendar(Prts(os.path.join(tmp, "cal_bp")), root=os.path.join(tmp, "cal_bp", "calendar"))
+        os.makedirs(cal_bp.root, exist_ok=True)
+        bp_now = time.time()
+        bp_act = Activity(name="并发活动", kind="支线故事", start=int(bp_now - 3600), end=int(bp_now + 86400), page="并发活动页")
+        ev_bp_in = threading.Event()
+        ev_bp_go = threading.Event()
+        wt_calls = [0]
+
+        def _bp_wt(page, refresh=False, max_age=None):
+            if page == "并发活动页":
+                wt_calls[0] += 1
+                ev_bp_in.set()
+                ev_bp_go.wait(timeout=2.0)
+                return "普通活动正文"
+            return ""
+
+        cal_bp.prts.wikitext = _bp_wt  # type: ignore[assignment]
+        orig_pb4, orig_pr4 = cal_mod.parse_banners, cal_mod.parse_rotating_banners
+        pc_a: dict[str, str] = {}
+        pc_b: dict[str, str] = {}
+        try:
+            cal_mod.parse_banners = lambda _t: []  # type: ignore[assignment]
+            cal_mod.parse_rotating_banners = lambda _t: []  # type: ignore[assignment]
+            tb1 = threading.Thread(target=cal_bp.banners, kwargs={"refresh": True, "activities": [bp_act], "now": bp_now, "_page_cache": pc_a})
+            tb2 = threading.Thread(target=cal_bp.banners, kwargs={"refresh": True, "activities": [bp_act], "now": bp_now, "_page_cache": pc_b})
+            tb1.start()
+            assert ev_bp_in.wait(timeout=1.5)
+            tb2.start()
+            time.sleep(0.05)
+            ev_bp_go.set()
+            tb1.join(timeout=2.0)
+            tb2.join(timeout=2.0)
+        finally:
+            cal_mod.parse_banners, cal_mod.parse_rotating_banners = orig_pb4, orig_pr4
+        assert wt_calls[0] == 1, f"同参数 banners 未单飞复用：{wt_calls[0]}"
+        assert pc_a.get("并发活动页") == "普通活动正文" and pc_b.get("并发活动页") == "普通活动正文", (pc_a, pc_b)
+
+        # 复审回归 4：AssetStore 内存命中锁外续命（在 _touch_mtime 中重入 _lock 不死锁）且 close() 清空 _touched_at
+        st_touch = AssetStore(os.path.join(tmp, "st_touch"))
+        sample_im = _PILImage.new("RGBA", (16, 16), (10, 20, 30, 255))
+        st_touch._save_disk("touch_key", sample_im)
+        with st_touch._lock:
+            st_touch._mem["touch_key"] = sample_im
+        reentered_ok = [False]
+        orig_tm = st_touch._touch_mtime
+
+        def _spy_touch(path_arg, min_interval=86400.0):
+            # 若 _touch_mtime 在 _lock 内被调用，此处 acquire(blocking=False) 必失败
+            got_lock = st_touch._lock.acquire(blocking=False)
+            assert got_lock, "_touch_mtime 仍在持有 AssetStore._lock 时执行磁盘 I/O"
+            st_touch._lock.release()
+            reentered_ok[0] = True
+            orig_tm(path_arg, min_interval=min_interval)
+
+        st_touch._touch_mtime = _spy_touch  # type: ignore[assignment]
+        assert st_touch._get("touch_key", (), None, allow_network=False) is sample_im
+        assert reentered_ok[0] and "touch_key" in st_touch._touched_at
+        st_touch.close()
+        assert not st_touch._touched_at, "AssetStore.close() 未清空 _touched_at"
+
+        # 复审回归 5：on_unload 两阶段真中断顺序验证（超时先关共享资源打断阻塞任务，再等收尾；正常排空先退出后关资源）
+        p_norm = make_plugin()
+        await p_norm.on_load()
+        p_norm._UNLOAD_WAIT_TIMEOUT = 1.0
+        p_norm._UNLOAD_GRACE_TIMEOUT = 0.5
+        norm_events: list[str] = []
+        norm_started = threading.Event()
+        orig_norm_close = p_norm._close_shared_resources
+
+        def _norm_close_spy():
+            norm_events.append("close_resources")
+            orig_norm_close()
+
+        def _norm_worker():
+            norm_started.set()
+            time.sleep(0.06)
+            norm_events.append("worker_done")
+
+        p_norm._close_shared_resources = _norm_close_spy  # type: ignore[assignment]
+        t_norm = asyncio.create_task(p_norm._run(_norm_worker))
+        assert await asyncio.get_running_loop().run_in_executor(None, lambda: norm_started.wait(1.5))
+        await p_norm.on_unload()
+        try:
+            await t_norm
+        except Exception:
+            pass
+        assert norm_events == ["worker_done", "close_resources"], f"正常卸载顺序错误：{norm_events}"
+
+        p_to = make_plugin()
+        await p_to.on_load()
+        p_to._UNLOAD_WAIT_TIMEOUT = 0.08
+        p_to._UNLOAD_GRACE_TIMEOUT = 1.0
+        to_events: list[str] = []
+        to_started = threading.Event()
+        to_interrupt = threading.Event()
+        orig_to_close = p_to._close_shared_resources
+
+        def _to_close_spy():
+            to_events.append("close_resources")
+            orig_to_close()
+            # 模拟关闭连接池/Store 后打断阻塞中的工作线程
+            to_interrupt.set()
+
+        def _to_worker():
+            to_started.set()
+            to_interrupt.wait(timeout=2.0)
+            time.sleep(0.03)
+            to_events.append("worker_done")
+
+        p_to._close_shared_resources = _to_close_spy  # type: ignore[assignment]
+        t_to = asyncio.create_task(p_to._run(_to_worker))
+        assert await asyncio.get_running_loop().run_in_executor(None, lambda: to_started.wait(1.5))
+        await p_to.on_unload()
+        try:
+            await t_to
+        except Exception:
+            pass
+        assert to_events == ["close_resources", "worker_done"], f"超时两阶段中断顺序错误：{to_events}"
+        ark_net.reopen_http_pool()
+
+        # 性能与模组图标回归：
+        # 1) 模组图标优先走 Torappu uniequip_img（module_id），缺省或失败时回落中文文件名（module）
+        from arkmaster.model import Material as _Mat, Module as _Mod, Operator as _Op, Skill as _Sk, BaseSkill as _BS
+        from arkmaster.render import _fetch_module_icon
+
+        mod_calls: list[tuple[str, str]] = []
+
+        class _ModSpyAssets:
+            def icon(self, kind: str, name: str):
+                mod_calls.append((kind, name))
+                if kind == "module_id" and name == "uniequip_002_morphs":
+                    return _PILImage.new("RGBA", (32, 32), (80, 90, 120, 255))
+                if kind == "module" and name == "雪境羽兽护理套组":
+                    return _PILImage.new("RGBA", (32, 32), (120, 110, 90, 255))
+                return None
+
+        spy_a = _ModSpyAssets()
+        assert _fetch_module_icon(spy_a, "低语时光", "uniequip_002_morphs") is not None
+        assert mod_calls == [("module_id", "uniequip_002_morphs")], f"未优先走 module_id：{mod_calls}"
+        mod_calls.clear()
+        assert _fetch_module_icon(spy_a, "雪境羽兽护理套组", "") is not None
+        assert mod_calls == [("module", "雪境羽兽护理套组")], f"空 icon_id 未回落 module：{mod_calls}"
+        mod_calls.clear()
+        assert _fetch_module_icon(spy_a, "雪境羽兽护理套组", "uniequip_missing") is not None
+        assert mod_calls == [("module_id", "uniequip_missing"), ("module", "雪境羽兽护理套组")], mod_calls
+
+        # 2) 按需预取：prefetch_skill / prefetch_module 只拉当前卡片素材，且模组走 module_id
+        op_dummy = _Op(
+            name="莫菲丝",
+            char_id="char_4152_morphs",
+            elite={"e2": object()},
+            skills=[
+                _Sk(name="技能甲", mastery_materials=[[_Mat("固源岩", 5)]]),
+                _Sk(name="技能乙", mastery_materials=[[_Mat("炽合金", 4)]]),
+            ],
+            base_skills=[_BS(name="基建1", icon_id="bskill_1")],
+            elite_materials={"e2": [_Mat("龙门币", 180000)]},
+            modules=[
+                _Mod(
+                    name="低语时光",
+                    icon="uniequip_002_morphs",
+                    stage_stats=[{"hp": "100"}, {}, {}],
+                    materials=[[_Mat("模组数据块", 4)]],
+                )
+            ],
+        )
+        st_pf = AssetStore(os.path.join(tmp, "st_pf"))
+        pf_seen: list[tuple] = []
+        st_pf._run_prefetch_jobs = lambda jobs, **kw: pf_seen.extend(jobs)  # type: ignore[assignment]
+        st_pf.prefetch_skill(op_dummy, skill_index=0)
+        assert ("icon", ("skill", "技能甲")) in pf_seen and ("icon", ("item", "固源岩")) in pf_seen
+        assert ("icon", ("skill", "技能乙")) not in pf_seen and ("icon", ("build_skill", "bskill_1")) not in pf_seen
+        assert ("icon", ("module_id", "uniequip_002_morphs")) not in pf_seen
+        pf_seen.clear()
+        st_pf.prefetch_module(op_dummy, module_index=0)
+        assert ("icon", ("module_id", "uniequip_002_morphs")) in pf_seen
+        assert ("icon", ("item", "模组数据块")) in pf_seen
+        assert ("icon", ("skill", "技能甲")) not in pf_seen
+        st_pf.close()
+
+        # 3) PRTS 批量 wikitexts 解析 normalized/redirects/missing 并落盘；冷缓存直查跳过 all_chars
+        prts_batch = Prts(os.path.join(tmp, "prts_batch"))
+        orig_fj_b = ark_net.fetch_json
+        fj_b_calls: list[dict] = []
+
+        def _fake_batch_fj(url, params=None, **kw):
+            fj_b_calls.append(dict(params or {}))
+            return {
+                "query": {
+                    "normalized": [{"from": "test_a", "to": "Test a"}],
+                    "redirects": [{"from": "小羊", "to": "艾雅法拉"}],
+                    "pages": [
+                        {
+                            "title": "Test a",
+                            "revisions": [{"timestamp": "2026-12-01T00:00:00Z", "slots": {"main": {"content": "正文A"}}}],
+                        },
+                        {
+                            "title": "艾雅法拉",
+                            "revisions": [{"timestamp": "2026-12-02T00:00:00Z", "slots": {"main": {"content": "正文羊"}}}],
+                        },
+                        {"title": "不存在页", "missing": True},
+                    ],
+                }
+            }
+
+        ark_net.fetch_json = _fake_batch_fj  # type: ignore[assignment]
+        try:
+            b_txt, b_rev, b_fail = prts_batch.wikitexts(["test_a", "小羊", "不存在页"], redirects=True)
+            assert b_txt.get("test_a") == "正文A" and b_txt.get("小羊") == "正文羊", b_txt
+            assert "不存在页" not in b_txt and not b_fail, (b_txt, b_fail)
+            assert b_rev.get("test_a") and b_rev.get("小羊"), b_rev
+            assert len(fj_b_calls) == 1, f"批量拉取应合并为 1 次 HTTP：{len(fj_b_calls)}"
+            # 二次读取命中缓存零网络
+            b_txt2, _, _ = prts_batch.wikitexts(["test_a", "小羊"], redirects=True)
+            assert b_txt2 == b_txt and len(fj_b_calls) == 1
+        finally:
+            ark_net.fetch_json = orig_fj_b  # type: ignore[assignment]
+
+        print("  ✓ [P2-1/P2-3/P2-4/P2-13/P2-14/复审回归/冷启动与模组图标] 全部回归通过")
 
         # P2-7：/ark逻各斯 无空格直连中文可触发，但 /arknights 与 arknights 绝不误触
         orig_pf = list(p.config.basic.command_prefixes)
@@ -2599,13 +2888,30 @@ const samplePayload = () => ({
   sync_status: {},
 });
 
+const styleObservers = [];
+class FakeMutationObserver {
+  constructor(cb) { this.cb = cb; }
+  observe(target, opts) { styleObservers.push({ target, opts, cb: this.cb }); }
+  disconnect() {}
+}
+const origSetDocProp = fakeDoc.documentElement.style.setProperty;
+fakeDoc.documentElement.style.setProperty = (k, v) => {
+  origSetDocProp(k, v);
+  styleObservers.forEach(o => {
+    if (o.target === fakeDoc.documentElement) o.cb([{ type: "attributes", attributeName: "style" }]);
+  });
+};
+
 const win = {
   parent: {}, // 模拟 iframe
-  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  // 模拟系统深色主题，验证宿主为浅色模式时绝不被系统偏好锁死在深色
+  matchMedia: () => ({ matches: true, addEventListener() {} }),
   addEventListener(ev, fn) { (win._listeners[ev] = win._listeners[ev] || []).push(fn); },
   dispatch(ev, e) { (win._listeners[ev] || []).forEach(fn => fn(e)); },
   _listeners: {},
   maibot: {
+    context: { theme: "light" },
+    ready: Promise.resolve(),
     query(name, args) {
       if (name === "cal") {
         calCallCount += 1;
@@ -2645,6 +2951,7 @@ const ctx = vm.createContext({
   parseInt,
   parseFloat,
   requestAnimationFrame: (fn) => fn(),
+  MutationObserver: FakeMutationObserver,
   setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timeouts.push(t); return t; },
   clearTimeout: (t) => { if (t) t.cleared = true; },
   setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
@@ -2821,23 +3128,58 @@ async function runChecks() {
   const archFiles = T.collectPosterFiles();
   assert(archFiles.includes("ended1.png") && archFiles.includes("bend1.png") && !archFiles.includes("p1.png"), "archive 标签未精确收集归档海报：" + archFiles);
 
-  // 7) P2-8 主题 postMessage 切换 :root.dark + P2-9 viewport postMessage 居中定位 + 游离节点保护
+  // 7) 真实 MaiBot 宿主主题桥接（系统深色 + 宿主浅色绝不锁死深色；maibot:context 即时切换）+ MutationObserver 实时视口 + postMessage 兼容
+  assert(!html.includes("@media (prefers-color-scheme: dark)"), "CSS 残留 prefers-color-scheme 会把浅色宿主锁死在深色模式");
+  assert(!fakeDoc.documentElement.classList.contains("dark"), "宿主浅色模式下误被系统深色锁成了暗色");
+  win.dispatch("maibot:context", { detail: { theme: "dark" } });
+  assert(fakeDoc.documentElement.classList.contains("dark"), "maibot:context theme=dark 未生效");
+  win.dispatch("maibot:context", { detail: { theme: "light" } });
+  assert(!fakeDoc.documentElement.classList.contains("dark"), "maibot:context theme=light 未切回浅色");
   win.dispatch("message", { data: { type: "theme", theme: "dark" } });
-  assert(fakeDoc.documentElement.classList.contains("dark"), "theme=dark 未激活 :root.dark");
+  assert(fakeDoc.documentElement.classList.contains("dark"), "postMessage theme=dark 未激活 :root.dark");
   win.dispatch("message", { data: { type: "theme", theme: "light" } });
-  assert(!fakeDoc.documentElement.classList.contains("dark") && fakeDoc.documentElement.classList.contains("light"), "theme=light 未切换回浅色");
+  assert(!fakeDoc.documentElement.classList.contains("dark") && fakeDoc.documentElement.classList.contains("light"), "postMessage theme=light 未切换回浅色");
 
   byId.modalMask.classList.add("open");
   win.dispatch("message", { data: { type: "viewport", top: 320, height: 640 } });
   assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "320px", "viewport postMessage top 被丢弃");
   assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-height"), "640px", "viewport postMessage height 被丢弃");
-  // 重置无数字 viewport 后，游离 triggerEl 不得写入 0-rect 定位
+  // 宿主通过私有 MessagePort 改写 documentElement.style 时，MutationObserver 应即时重算并覆盖旧 hostViewport
+  fakeDoc.documentElement.style.setProperty("--maibot-viewport-top", "420px");
+  fakeDoc.documentElement.style.setProperty("--maibot-viewport-height", "580px");
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "420px", "MutationObserver 未同步 --maibot-viewport-top");
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-height"), "580px", "MutationObserver 未同步 --maibot-viewport-height");
+  // 清理变量后，游离 triggerEl 不得写入 0-rect 定位
+  fakeDoc.documentElement.style.removeProperty("--maibot-viewport-top");
+  fakeDoc.documentElement.style.removeProperty("--maibot-viewport-height");
   win.dispatch("message", { data: { type: "viewport" } });
   const detached = new FakeEl("oldCard");
   detached.connected = false;
   byId.modalStage.style.removeProperty("--modal-top");
   T.syncModalViewport(detached);
   assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "", "游离节点误写入了 0-rect --modal-top");
+
+  // 8) loadCalendar 拿到已完成的 fresh 快照时，applyStatus 不应再置 pendingReload 触发多余二次 cal 请求
+  calOverride = () => Promise.resolve(Object.assign(samplePayload(), {
+    loading: true,
+    updated: "",
+    refresh_status: { running: true, state: "running" },
+  }));
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  // 此时 refreshRunning 已置 true；下一次 loadCalendar 拿到最新快照且 refresh 已结束，不应置 pendingReload
+  calUpdated = "2026-12-06 23:30";
+  calOverride = () => Promise.resolve(Object.assign(samplePayload(), {
+    loading: false,
+    updated: calUpdated,
+    refresh_status: { running: false, state: "done", elapsed: 1.2 },
+  }));
+  const beforeNoDouble = calCallCount;
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(calCallCount, beforeNoDouble + 1);
+  assert.strictEqual(T.getState().pendingReload, false, "loadCalendar 已拿到最新快照却误置了 pendingReload 二次重载");
+  calOverride = null;
 
   console.log("JS_HARNESS_OK");
 }

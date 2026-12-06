@@ -4,20 +4,48 @@
 
 ---
 
-## [2.6.8] - 2026-12-04
+## [2.6.9] - 2026-12-07
 
-### 修复与加固
-- **修复卸载期在途任务撞上已关闭资源**：
-  - `on_unload()` 调整等待顺序：先排空在途任务（15 秒主等待 + 2 秒收尾），确认线程池真正静默后才释放 `ArkService`、`AssetStore` 与 HTTP 连接池；
-  - 修复原先「15 秒一到立即关闭」导致仍在运行的渲染 / 抓取线程写盘失败、卸载日志刷屏的问题。
-- **修复带子标题的公告页卡池整条丢失**：
-  - 新增 `calendar._top_sections()`，公告页优先按二级标题（`== 标题 ==`）切节，`=== 子标题 ===` 不再截断父节正文；整页无二级标题的少数页面回退到通用层级切分；
-  - `_announce_sections()` 与 `parse_announce_phases()` 两处调用点同步切换，恢复「卫戍寻访」等仅登记在公告页的特殊卡池、以及「分段式开启」时间节点的解析。
-- **移除 WebUI 载荷中的冗余缩略图槽位**：
-  - 删除声明式页面时代遗留、前端从未引用的 `highlights` 字段（降级骨架与正常载荷两处），每次刷新少编码 6 张 JPEG，降低响应体体积与内存峰值。
-- **补齐回归覆盖**：
-  - 新增「公告子标题不截断父节」用例（校验 `【】` 池名与六星列表）；WebUI 结构断言改为校验 `highlights` 已彻底移除，并补 `daily_resources` 到必需键集；
-  - `tests/test_plugin.py` 全量通过（1 项跳过：替身 SDK 无 `config` 模块，属预期）。
+### 冷启动响应全面提速
+- **材料刷取卡与全量同步并发化（冷启动 ~18s → ~10s）**：
+  - `drop_card` 冷启动将企鹅物流 3 个接口、一图流 2 个接口与材料图标改为 6 路并发拉取；
+  - `ArkService.sync()` 改为按数据源多通道并发推进，并为 `Yituliu`、`Prts.all_chars()` 与 `Prts.all_enemies()` 补齐 single-flight，避免启动预热与用户首查撞车重复拉取。
+- **PRTS 批量页面接口与版本日历去串行瀑布（冷启动 ~3.5s → ~1.1s）**：
+  - 新增 `Prts.wikitexts()` 与 `Prts.revisions_batch()`，基于 MediaWiki `action=query&prop=revisions` 单次请求批量拉取最多 25–40 页原始 wikitext 与修订时间，绕开服务端 `action=parse` 开销；
+  - `Calendar.snapshot()` 将卡池一览与资源全开基础页提前至与活动查询并发起跑，并合并预取活动/常驻/节点页，将冷启动日历请求数由 22 次降至 6 次；`calendar_card()` 新增短时成品 PNG 缓存，多群重复查询毫秒级返回。
+- **干员 / 技能 / 模组 / 敌人卡冷启动加速**：
+  - 新增 `Prts.wikitext_resolved()` 单次请求直查并自动跟随外号重定向（外号查询 2 RTT → 1 RTT，开机未预热完不卡等全量索引）；`Prts.enemy()` 改为惰性候选并去掉多余的 `resolve()` 调用；敌人头像改为原图优先避免缩略图超宽 400 浪费 350ms；
+  - 干员立绘改为优先拉取 `900px`（与 500×336 槽位清晰度近乎无损、体积减半），缓存预裁透明边版本并改为原始字节后台异步落盘，立绘与半身像到位瞬间即并发计算精二焦点；
+  - 技能专卡与模组专卡新增按需预取（`prefetch_skill` / `prefetch_module`），少拉 60%–75% 无用图标；启动 `_warmup()` 并发预加载 `numpy`、`scipy.fft` 与常用字体，消除首张干员卡 ~290ms 懒导入卡顿。
+
+### 新干员模组图标修复与深度复审加固
+- **修复莫菲丝等新干员模组图标缺失**：
+  - `AssetStore` 与 `render.py` 优先按 PRTS 模组模板提供的官方图床 ID 拉取 `torappu.prts.wiki/assets/uniequip_img/{icon}.png`（如 `uniequip_002_morphs`），根治新干员模组图标连撞 3 次 404 不显示的问题；旧干员空 ID 自动回落原中文文件名。
+- **v2.6.8 复审加固项收口**：
+  - `on_unload()` 升级为两阶段真中断时序（15s 优雅排空，仅超时先关闭 Service / AssetStore / HTTP 连接池打断阻塞 I/O 再补等 2s 收尾）；
+  - `calendar._split_sections(level=2)` 升级为两端严格边界断言 `(?!=)` / `(?<!=)`，完整兼容 PRTS 含 `style="..."` 等带 `=` 的二级标题；
+  - `Calendar` 单飞超时单线程原子接管、`activities` / `banners` 隔离刷新参数与活动集指纹并共享回填 `_page_cache`，冷缓存下常驻查询返回空 200 不再覆盖落盘；
+  - WebUI 精确对接 MaiBot 宿主桥接事件（`maibot:context` + `window.maibot.ready` 跟随宿主浅/深色切换，移除系统深色强制覆盖；`MutationObserver` 跟踪 `--maibot-viewport-*` 让原画弹窗实时居中；避免 `loadCalendar` 完成触发二次重复重载）；
+  - `AssetStore` 内存命中磁盘续命移出 `_lock` 执行并设记录表上限，同步在 `close()` 清理；移除冗余死代码 `_jpeg_data_url` / `calendar_highlights()`；修复 `calendar_render.py` 中 `recent_ended_days=0` 的边界判断。
+- **文档与测试**：优化 README 功能特性排版（修复 GitHub 端左栏竖排挤压），补齐模组图床优先级、按需预取、PRTS 批量拉取与复审回归用例。
+
+---
+
+## [2.6.8] - 2026-12-06
+
+### 稳定性、并发与缓存加固（v2.6.7 深度审计修复）
+- **WebUI 日历降级保护与同步状态机修复**：
+  - 后端超时或快照异常返回显式 `degraded: true`，前端保留已有有效快照不再洗白整页，`api_calendar_refresh` 在降级载荷下返回 `ok: false`；连续静默刷新失败时在页脚展示提示；
+  - `api_sync` 与 `api_calendar_refresh` 启动任务前同步置位 `running=true`，根治点击「同步数据」瞬间误弹「0s 已完成」的问题，并为同步进度回调补齐世代号（`_webui_sync_gen`）防超时迟到回调倒灌；
+  - WebUI 磁盘缓存探测移入线程池避免阻塞事件循环，全链路共享单一 8s 总预算；`callHost` 新增 12s 超时恢复与 `pendingReload` 补拉队列，高清图缓存 `hdCardCache` / `hdModalCache` 升级为有界 LRU（24 张 / 8 张）并按当前标签页按需加载；
+  - 移除声明式时代遗留的 WebUI 死字段 `highlights`，减少响应体积与编码开销。
+- **日历并发架构、单飞防惊群与资源隔离**：
+  - `Calendar` 将网络 I/O 移出 `self._lock`，升级为锁外按 key 单飞合并；`ArkService._stages_cached` 等待上限由 30s 收敛至 8s（超时且有旧缓存立即直返旧缓存），`sync()` 与 `close()` 清缓存时递增 `_stage_gen` 防止旧计算回写；
+  - `calendar_media_batch` 改为严格 **fail-closed** 零网络磁盘白名单校验；WebUI 海报预热隔离至独立有界线程池（`_webui_pool`，4 线程、单批 ≤ 12 张）并取消超时未开始任务；`AssetStore` 新增线程安全 `submit()` 消除关池提交竞态。
+- **卸载时序与数据解析加固**：
+  - 修复卸载等待顺序与带子标题公告页卡池截断（新增 `calendar._top_sections()`）；
+  - 修复 `PRTS:Gameinfo/国服/基础` 资源收集限时全开解析、`Prts.api` 错误/空 `ask` 响应防投毒落盘、卡池归并按基名与尾号严格校验防止同期同六星不同期池互吞，以及全路径会话隔离、播报图文投递对称性与 `/ark逻各斯` 无空格前缀兼容；
+  - `net.fetch` 支持单调时钟总 `deadline` 不跨重试放大，`Prts.prune_cache` / `Calendar.prune_cache` 补齐容量 LRU 兜底与配置联动，`render.py` 精二对焦未命中新增 1 小时内存负缓存并闭合有潜能面板高度吸收，`theme.py` 损坏字体自动跳过回退，`calendar_render.py` 计数与文案跟随 `[calendar]` 保留配置。
 
 ---
 

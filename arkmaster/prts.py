@@ -20,7 +20,8 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import net
 from .model import Enemy, Operator, parse_enemy, parse_operator
@@ -93,8 +94,61 @@ class Prts:
         self._enemies: Optional[List[str]] = None
         self._enemies_ts: float = 0.0
         self._stale_hits: int = 0
+        self._inflight: Dict[str, threading.Event] = {}
+        self._inflight_res: Dict[str, Any] = {}
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+
+    _SF_WAIT_TIMEOUT: float = 25.0
+
+    def _single_flight(self, key: str, loader: Callable[[], Any]) -> Any:
+        """同 key 并发去重：启动预热与用户首查撞车时共享一次网络往返，超时仅单个等待者原子接管。"""
+        for _attempt in range(2):
+            wait_ev: Optional[threading.Event] = None
+            owner_ev: Optional[threading.Event] = None
+            with self._lock:
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    wait_ev = existing
+                else:
+                    owner_ev = threading.Event()
+                    self._inflight[key] = owner_ev
+            if wait_ev is not None:
+                signaled = wait_ev.wait(timeout=self._SF_WAIT_TIMEOUT)
+                with self._lock:
+                    if signaled and key in self._inflight_res:
+                        return self._inflight_res[key]
+                    if self._inflight.get(key) is wait_ev:
+                        owner_ev = threading.Event()
+                        self._inflight[key] = owner_ev
+                    else:
+                        continue
+            try:
+                res = loader()
+                with self._lock:
+                    self._inflight_res[key] = res
+                return res
+            finally:
+                with self._lock:
+                    if self._inflight.get(key) is owner_ev:
+                        self._inflight.pop(key, None)
+                if owner_ev is not None:
+                    owner_ev.set()
+        return loader()
+
+    def _wikitext_uses_default(self) -> bool:
+        """判断实例或子类是否未覆写 ``wikitext``（保障单测 monkeypatch 兼容）。"""
+        return type(self).wikitext is Prts.wikitext and "wikitext" not in self.__dict__
+
+    @staticmethod
+    def _parse_iso_ts(raw: str) -> Optional[int]:
+        if not raw:
+            return None
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except ValueError:
+            return None
 
     def clear_memory(self) -> None:
         """清空进程内 PRTS 缓存（用于配置重建或插件卸载时回收内存）。"""
@@ -105,6 +159,7 @@ class Prts:
             self._chars_ts = 0.0
             self._enemies = None
             self._enemies_ts = 0.0
+            self._inflight_res.clear()
 
     # ------------------------------------------------------------ 底层
     def _cache_path(self, key: str) -> Optional[str]:
@@ -362,6 +417,254 @@ class Prts:
         self._cache_write(key, text)
         return text
 
+    def wikitext_resolved(
+        self,
+        page: str,
+        refresh: bool = False,
+        max_age: Optional[float] = None,
+    ) -> Tuple[str, str]:
+        """单次请求解析重定向并返回 ``(规范页面标题, wikitext)``（外号查询 2 RTT → 1 RTT）。"""
+        q = (page or "").strip()
+        if not q:
+            raise PrtsError("页面标题为空")
+        alias_key = f"wikitext_alias:{q}"
+        if not refresh:
+            canon_hit = self._cache_read(alias_key, max_age=max_age)
+            if isinstance(canon_hit, str) and canon_hit:
+                wt_hit = self._cache_read(f"wikitext:{canon_hit}", max_age=max_age)
+                if isinstance(wt_hit, str) and wt_hit:
+                    return canon_hit, wt_hit
+            direct_hit = self._cache_read(f"wikitext:{q}", max_age=max_age)
+            if isinstance(direct_hit, str) and direct_hit:
+                return q, direct_hit
+
+        params = {
+            "action": "query",
+            "prop": "revisions",
+            "rvprop": "content",
+            "rvslots": "main",
+            "redirects": 1,
+            "converttitles": 1,
+            "formatversion": 2,
+            "format": "json",
+            "titles": q,
+        }
+        try:
+            data = net.fetch_json(API, params=params)
+            if self._is_error_payload(data):
+                err = data.get("error")
+                code = str(err.get("code") or "") if isinstance(err, dict) else ""
+                info = str(err.get("info") or "") if isinstance(err, dict) else str(err)
+                raise PrtsError(f"PRTS 页面查询失败（{code or 'error'}）：{info or 'unknown'}")
+        except Exception as exc:
+            canon_stale = self._cache_read(alias_key, allow_stale=True)
+            if isinstance(canon_stale, str) and canon_stale:
+                wt_stale = self._cache_read(f"wikitext:{canon_stale}", allow_stale=True)
+                if isinstance(wt_stale, str) and wt_stale:
+                    self._stale_hits += 1
+                    return canon_stale, wt_stale
+            wt_stale = self._cache_read(f"wikitext:{q}", allow_stale=True)
+            if isinstance(wt_stale, str) and wt_stale:
+                self._stale_hits += 1
+                return q, wt_stale
+            if isinstance(exc, PrtsError):
+                raise
+            raise PrtsError(f"PRTS 请求失败：{exc}") from exc
+
+        pages = (data.get("query") or {}).get("pages") or []
+        if not pages:
+            raise PrtsError(f"PRTS 页面不存在：{q}")
+        row = pages[0]
+        if row.get("missing") or row.get("invalid"):
+            raise PrtsError(f"PRTS 页面不存在：{q}")
+        title = str(row.get("title") or q).strip()
+        if not title or _SKIP_TITLE_RE.match(title):
+            raise PrtsError(f"PRTS 非目标页面：{title or q}")
+        revs = row.get("revisions") or []
+        content = ""
+        if revs:
+            slots = revs[0].get("slots") or {}
+            content = str((slots.get("main") or {}).get("content") or revs[0].get("content") or "")
+        if not content:
+            raise PrtsError(f"PRTS 页面没有 wikitext：{title}")
+        self._cache_write(f"wikitext:{title}", content)
+        if title != q:
+            self._cache_write(alias_key, title)
+        return title, content
+
+    def wikitexts(
+        self,
+        pages: Sequence[str],
+        refresh: bool = False,
+        max_age: Optional[float] = None,
+        redirects: bool = False,
+        chunk_size: int = 25,
+    ) -> Tuple[Dict[str, str], Dict[str, int], List[str]]:
+        """批量拉取多个页面的原始 wikitext 与最新修订时间戳（单次 HTTP 最多 25 页，绕开 parse 开销）。
+
+        返回 ``(按原请求标题索引的 wikitext, 按原请求标题索引的修订时间戳, 瞬态失败页列表)``。
+        """
+        unique = [str(p).strip() for p in dict.fromkeys(pages) if str(p or "").strip()]
+        texts: Dict[str, str] = {}
+        revs_out: Dict[str, int] = {}
+        transient_fails: List[str] = []
+        todo: List[str] = []
+
+        for title in unique:
+            if not refresh:
+                hit = self._cache_read(f"wikitext:{title}", max_age=max_age)
+                if isinstance(hit, str) and hit:
+                    texts[title] = hit
+                    continue
+            todo.append(title)
+
+        if not todo:
+            return texts, revs_out, transient_fails
+
+        step = max(1, min(50, int(chunk_size)))
+        for i in range(0, len(todo), step):
+            chunk = todo[i : i + step]
+            params: Dict[str, Any] = {
+                "action": "query",
+                "prop": "revisions",
+                "rvprop": "content|timestamp",
+                "rvslots": "main",
+                "formatversion": 2,
+                "format": "json",
+                "titles": "|".join(chunk),
+            }
+            if redirects:
+                params["redirects"] = 1
+            try:
+                data = net.fetch_json(API, params=params)
+                if self._is_error_payload(data):
+                    err = data.get("error")
+                    info = str(err.get("info") if isinstance(err, dict) else err or "error")
+                    raise PrtsError(f"PRTS 批量查询失败：{info}")
+            except Exception as exc:
+                _LOG.warning("PRTS 批量拉取 %d 页失败，尝试旧缓存兜底：%s", len(chunk), exc)
+                for title in chunk:
+                    stale = self._cache_read(f"wikitext:{title}", allow_stale=True)
+                    if isinstance(stale, str) and stale:
+                        self._stale_hits += 1
+                        texts[title] = stale
+                    else:
+                        transient_fails.append(title)
+                continue
+
+            qobj = data.get("query") or {}
+            norm_map: Dict[str, str] = {}
+            for item in qobj.get("normalized") or []:
+                f_t = str(item.get("from") or "")
+                t_t = str(item.get("to") or "")
+                if f_t and t_t:
+                    norm_map[f_t] = t_t
+            redir_map: Dict[str, str] = {}
+            for item in qobj.get("redirects") or []:
+                f_t = str(item.get("from") or "")
+                t_t = str(item.get("to") or "")
+                if f_t and t_t:
+                    redir_map[f_t] = t_t
+
+            # 建立 最终页面标题 -> 所有原始请求标题 的反向映射
+            rev_lookup: Dict[str, List[str]] = {}
+            for orig in chunk:
+                cur = norm_map.get(orig, orig)
+                seen_hop = {cur}
+                while cur in redir_map:
+                    nxt = redir_map[cur]
+                    if nxt in seen_hop:
+                        break
+                    seen_hop.add(nxt)
+                    cur = nxt
+                rev_lookup.setdefault(cur, []).append(orig)
+
+            for row in qobj.get("pages") or []:
+                final_title = str(row.get("title") or "").strip()
+                if not final_title or row.get("missing") or row.get("invalid"):
+                    continue
+                revs = row.get("revisions") or []
+                if not revs:
+                    continue
+                slots = revs[0].get("slots") or {}
+                content = str((slots.get("main") or {}).get("content") or revs[0].get("content") or "")
+                ts = self._parse_iso_ts(str(revs[0].get("timestamp") or ""))
+                if not content:
+                    continue
+                self._cache_write(f"wikitext:{final_title}", content)
+                targets = rev_lookup.get(final_title) or [final_title]
+                for orig in targets:
+                    texts[orig] = content
+                    if orig != final_title:
+                        self._cache_write(f"wikitext:{orig}", content)
+                    if ts is not None:
+                        revs_out[orig] = ts
+                if ts is not None:
+                    revs_out[final_title] = ts
+
+        return texts, revs_out, transient_fails
+
+    def revisions_batch(
+        self,
+        pages: Sequence[str],
+        refresh: bool = False,
+        max_age: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """批量查询多页最新修订时间戳（单次请求最多 40 页，不传 rvlimit 即可合法多标题查询）。"""
+        unique = [str(p).strip() for p in dict.fromkeys(pages) if str(p or "").strip()]
+        out: Dict[str, int] = {}
+        todo: List[str] = []
+        for title in unique:
+            if not refresh:
+                hit = self._cache_read(f"calendar:revision_ts:{title}", max_age=max_age)
+                if isinstance(hit, (int, float)) and hit > 0:
+                    out[title] = int(hit)
+                    continue
+            todo.append(title)
+        if not todo:
+            return out
+
+        for i in range(0, len(todo), 40):
+            chunk = todo[i : i + 40]
+            try:
+                data = net.fetch_json(
+                    API,
+                    params={
+                        "action": "query",
+                        "prop": "revisions",
+                        "rvprop": "timestamp",
+                        "formatversion": 2,
+                        "format": "json",
+                        "titles": "|".join(chunk),
+                    },
+                )
+                if self._is_error_payload(data):
+                    continue
+            except Exception:
+                continue
+            qobj = data.get("query") or {}
+            norm_map = {
+                str(item.get("from") or ""): str(item.get("to") or "")
+                for item in (qobj.get("normalized") or [])
+                if item.get("from") and item.get("to")
+            }
+            rev_lookup: Dict[str, List[str]] = {}
+            for orig in chunk:
+                rev_lookup.setdefault(norm_map.get(orig, orig), []).append(orig)
+            for row in qobj.get("pages") or []:
+                final_title = str(row.get("title") or "").strip()
+                revs = row.get("revisions") or []
+                if not final_title or not revs:
+                    continue
+                ts = self._parse_iso_ts(str(revs[0].get("timestamp") or ""))
+                if ts is None:
+                    continue
+                for orig in rev_lookup.get(final_title) or [final_title]:
+                    out[orig] = ts
+                    self._cache_write(f"calendar:revision_ts:{orig}", ts)
+                out[final_title] = ts
+        return out
+
     # ------------------------------------------------------------ Cargo
     def cargo(self, tables: str, fields: str, where: str = "", limit: int = 50,
               order_by: str = "", group_by: str = "", refresh: bool = False,
@@ -384,27 +687,53 @@ class Prts:
         return [row.get("title", {}) for row in data.get("cargoquery", []) or []]
 
     # ------------------------------------------------------------ 干员
-    def all_chars(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        """全部干员索引（Cargo chara 表），用于绰号/模糊匹配。"""
+    def all_chars(self, refresh: bool = False, *, allow_network: bool = True) -> List[Dict[str, Any]]:
+        """全部干员索引（Cargo chara 表），用于绰号/模糊匹配。支持 ``allow_network=False`` 零网络读缓存。"""
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._chars is not None and now - self._chars_ts <= self.ttl:
+                if self._chars is not None and (not allow_network or now - self._chars_ts <= self.ttl):
                     return self._chars
-        try:
-            rows = self.cargo(
-                "chara",
-                "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org",
-                limit=1000,
-                refresh=refresh,
-            )
-        except Exception:
-            rows = []
-        with self._lock:
-            if rows:
-                self._chars = rows
-                self._chars_ts = time.time()
-            return self._chars or []
+
+        params = {
+            "action": "cargoquery",
+            "tables": "chara",
+            "fields": "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org",
+            "limit": 1000,
+            "format": "json",
+        }
+        cache_key = API + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False)
+        if not refresh:
+            cached = self._cache_read(cache_key, allow_stale=not allow_network)
+            if isinstance(cached, dict):
+                rows = [row.get("title", {}) for row in cached.get("cargoquery", []) or []]
+                if rows:
+                    with self._lock:
+                        self._chars = rows
+                        if allow_network:
+                            self._chars_ts = now
+                    return rows
+        if not allow_network:
+            with self._lock:
+                return list(self._chars) if self._chars else []
+
+        def _load() -> List[Dict[str, Any]]:
+            try:
+                rows = self.cargo(
+                    "chara",
+                    "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org",
+                    limit=1000,
+                    refresh=refresh,
+                )
+            except Exception:
+                rows = []
+            with self._lock:
+                if rows:
+                    self._chars = rows
+                    self._chars_ts = time.time()
+                return self._chars or []
+
+        return self._single_flight(f"all_chars:{int(bool(refresh))}", _load)
 
     def find_char(self, query: str, threshold: float = 0.62) -> Optional[str]:
         """在全部干员里做名字模糊匹配（含中/日/英文名），返回干员中文名。"""
@@ -436,9 +765,57 @@ class Prts:
         return best[1] if best[0] >= threshold else None
 
     def operator(self, query: str) -> Operator:
-        """按名字（支持绰号）取干员完整数据。"""
+        """按名字（支持绰号）取干员完整数据。
+
+        冷启动快速路径：
+        1. 若本地已有干员索引且精确命中（中/英/日），直接拉取该页面；
+        2. 否则先用 ``wikitext_resolved`` 单次请求直查并自动跟随外号重定向（省掉 1s+ 全表拉取与双 RTT）；
+        3. 仅在直查未命中时回落到 ``_iter_candidate_titles`` 做全表模糊/搜索兜底。
+        """
+        q = (query or "").strip()
+        if not q:
+            raise PrtsError("没找到干员「」，可以试试全名或常用绰号。")
+
         tried: List[str] = []
-        for title in self._iter_candidate_titles(query):
+        use_fast = self._wikitext_uses_default()
+        if use_fast:
+            # 1) 零网络查已缓存的干员索引，精确命中直接读页
+            cached_chars = self.all_chars(allow_network=False) or []
+            ql = q.lower()
+            for row in cached_chars:
+                cn = (row.get("cn") or "").strip()
+                if not cn:
+                    continue
+                if (
+                    cn == q
+                    or cn.lower() == ql
+                    or (row.get("en") or "").strip().lower() == ql
+                    or (row.get("jp") or "").strip().lower() == ql
+                ):
+                    tried.append(cn)
+                    try:
+                        text = self.wikitext(cn)
+                        op = parse_operator(text, cn)
+                        if op.name:
+                            return op
+                    except PrtsError:
+                        pass
+                    break
+
+            # 2) 冷缓存直查 + 重定向单 RTT（如「逻各斯」「小羊」一步到位，不卡等 all_chars）
+            if len(q) <= 20 and not any(ch in q for ch in "，。！？?!\n\r") and q not in tried:
+                try:
+                    canon, text = self.wikitext_resolved(q)
+                    if canon not in tried:
+                        tried.append(canon)
+                    op = parse_operator(text, canon)
+                    if op.name:
+                        return op
+                except PrtsError:
+                    if q not in tried:
+                        tried.append(q)
+
+        for title in self._iter_candidate_titles(q):
             if title in tried:
                 continue
             tried.append(title)
@@ -550,49 +927,60 @@ class Prts:
         if not allow_network:
             with self._lock:
                 return list(self._enemies) if self._enemies else []
-        titles: List[str] = []
-        cmcontinue = ""
-        complete = False
-        try:
-            for _ in range(12):  # 至多 6000 条
-                params: Dict[str, Any] = {
-                    "action": "query",
-                    "list": "categorymembers",
-                    "cmtitle": "分类:敌人",
-                    "cmnamespace": 0,
-                    "cmlimit": 500,
-                    "format": "json",
-                }
-                if cmcontinue:
-                    params["cmcontinue"] = cmcontinue
-                data = net.fetch_json(API, params=params)
-                for row in (data.get("query") or {}).get("categorymembers") or []:
-                    t = str((row or {}).get("title") or "").strip()
-                    if t and not _SKIP_TITLE_RE.match(t):
-                        titles.append(t)
-                cmcontinue = str((data.get("continue") or {}).get("cmcontinue") or "")
-                if not cmcontinue:
-                    complete = True
-                    break
-        except Exception as exc:
-            stale = self._cache_read(key, allow_stale=True)
-            if isinstance(stale, list) and stale:
-                self._stale_hits += 1
-                _LOG.warning("PRTS 敌人列表拉取失败，降级使用旧缓存：%s", exc)
+
+        def _load_enemies() -> List[str]:
+            if not refresh and allow_disk:
+                hit_inner = self._cache_read(key)
+                if isinstance(hit_inner, list) and hit_inner:
+                    with self._lock:
+                        self._enemies = hit_inner
+                        self._enemies_ts = time.time()
+                    return hit_inner
+            titles: List[str] = []
+            cmcontinue = ""
+            complete = False
+            try:
+                for _ in range(12):  # 至多 6000 条
+                    params: Dict[str, Any] = {
+                        "action": "query",
+                        "list": "categorymembers",
+                        "cmtitle": "分类:敌人",
+                        "cmnamespace": 0,
+                        "cmlimit": 500,
+                        "format": "json",
+                    }
+                    if cmcontinue:
+                        params["cmcontinue"] = cmcontinue
+                    data = net.fetch_json(API, params=params)
+                    for row in (data.get("query") or {}).get("categorymembers") or []:
+                        t = str((row or {}).get("title") or "").strip()
+                        if t and not _SKIP_TITLE_RE.match(t):
+                            titles.append(t)
+                    cmcontinue = str((data.get("continue") or {}).get("cmcontinue") or "")
+                    if not cmcontinue:
+                        complete = True
+                        break
+            except Exception as exc:
+                stale = self._cache_read(key, allow_stale=True)
+                if isinstance(stale, list) and stale:
+                    self._stale_hits += 1
+                    _LOG.warning("PRTS 敌人列表拉取失败，降级使用旧缓存：%s", exc)
+                    with self._lock:
+                        self._enemies = stale
+                        self._enemies_ts = time.time()
+                    return stale
+            if complete and titles:
+                self._cache_write(key, titles)
                 with self._lock:
-                    self._enemies = stale
+                    self._enemies = titles
                     self._enemies_ts = time.time()
-                return stale
-        if complete and titles:
-            self._cache_write(key, titles)
-            with self._lock:
-                self._enemies = titles
-                self._enemies_ts = time.time()
-            return titles
-        if titles:
-            # 半截分页结果只做当次内存兜底，绝不写入 7 天磁盘缓存
-            return titles
-        return self._enemies or []
+                return titles
+            if titles:
+                # 半截分页结果只做当次内存兜底，绝不写入 7 天磁盘缓存
+                return titles
+            return self._enemies or []
+
+        return self._single_flight(f"all_enemies:{int(bool(refresh))}", _load_enemies)
 
     def find_enemy(
         self,
@@ -676,31 +1064,65 @@ class Prts:
         return {str((r or {}).get("cn") or "").strip() for r in (rows or []) if (r or {}).get("cn")}
 
     def enemy(self, query: str) -> Enemy:
-        """按名称取敌人完整数据。"""
+        """按名称取敌人完整数据（惰性候选：本地命中/直查成功时跳过多余的 resolve 与翻页全表拉取）。"""
         q = (query or "").strip()
         if not q:
             raise PrtsError("未指定敌人名称。")
-        cands: List[str] = []
-        hit = self.find_enemy(q)
-        if hit:
-            cands.append(hit)
-        resolved = self.resolve(q)
-        if resolved and resolved not in cands:
-            cands.append(resolved)
-        if q not in cands:
-            cands.append(q)
+        q_clean = _ENEMY_ROLE_SUFFIX_RE.sub("", q.strip("“”\"'《》「」")).strip()
         tried: List[str] = []
-        for title in cands:
-            if title in tried:
-                continue
+
+        def _try_title(title: str) -> Optional[Enemy]:
+            if not title or title in tried:
+                return None
             tried.append(title)
             try:
                 text = self.wikitext(title)
             except PrtsError:
-                continue
+                return None
             em = parse_enemy(text, title)
-            if em.name and (em.levels or em.ability):
+            return em if (em.name and (em.levels or em.ability)) else None
+
+        # 1) 常用外号表直达（零网络）
+        alias_target = ENEMY_NICKNAMES.get(q_clean) or ENEMY_NICKNAMES.get(q_clean.lower())
+        if alias_target:
+            em = _try_title(alias_target)
+            if em is not None:
                 return em
+
+        # 2) 已缓存敌人索引命中即直查（不再无条件额外调用 resolve()）
+        local_hit = self.find_enemy(q, allow_network=False)
+        if local_hit:
+            em = _try_title(local_hit)
+            if em is not None:
+                return em
+
+        # 3) 冷缓存单 RTT 直查 + 重定向（如「爱国者」「霜星」直接命中，不卡等 3~4 页全量敌人表）
+        if self._wikitext_uses_default() and len(q) <= 24 and q not in tried:
+            try:
+                canon, text = self.wikitext_resolved(q)
+                if canon not in tried:
+                    tried.append(canon)
+                em = parse_enemy(text, canon)
+                if em.name and (em.levels or em.ability):
+                    return em
+            except PrtsError:
+                if q not in tried:
+                    tried.append(q)
+
+        # 4) 联网全量敌人表 + resolve 兜底（处理同名词如「泥岩」→「泥岩(敌方)」或错别字）
+        net_hit = self.find_enemy(q, allow_network=True)
+        if net_hit:
+            em = _try_title(net_hit)
+            if em is not None:
+                return em
+        resolved = self.resolve(q)
+        if resolved:
+            em = _try_title(resolved)
+            if em is not None:
+                return em
+        em = _try_title(q)
+        if em is not None:
+            return em
         raise PrtsError(f"没找到敌人「{q}」的数据。")
 
     # ------------------------------------------------------------ 材料索引

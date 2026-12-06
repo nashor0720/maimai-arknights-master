@@ -664,7 +664,7 @@ def _split_sections(text: str, level: Optional[int] = None) -> List[Tuple[str, s
     """按 ``== 标题 ==``（或指定层级）切出 ``(标题, 正文)``。"""
     if level is not None:
         eq = "=" * max(1, int(level))
-        pat = re.compile(rf"^{eq}(?!=)\s*([^=\n]+?)\s*{eq}\s*$", re.M)
+        pat = re.compile(rf"^{eq}(?!=)\s*(.+?)\s*(?<!=){eq}\s*$", re.M)
         marks = [(m.start(), m.group(1).strip()) for m in pat.finditer(text)]
     else:
         marks = [(m.start(), m.group(2).strip()) for m in _SECTION_RE.finditer(text)]
@@ -1286,21 +1286,32 @@ class Calendar:
             os.makedirs(root, exist_ok=True)
 
     def _single_flight(self, key: str, loader: Callable[[], Any], timeout: float = 25.0) -> Any:
-        """锁外执行网络抓取的 single-flight 合并器：同 key 并发请求共享一次抓取，不同 key 完全并行且无死锁风险。"""
-        with self._lock:
-            existing = self._inflight.get(key)
-            if existing is None:
-                entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
-                self._inflight[key] = entry
-                is_owner = True
-            else:
-                entry = existing
-                is_owner = False
-        if not is_owner:
+        """锁外执行网络抓取的 single-flight 合并器：同 key 并发请求共享一次抓取，超时仅单线程原子接管防惊群。"""
+        for _attempt in range(2):
+            with self._lock:
+                existing = self._inflight.get(key)
+                if existing is None:
+                    entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
+                    self._inflight[key] = entry
+                    is_owner = True
+                else:
+                    entry = existing
+                    is_owner = False
+            if is_owner:
+                break
             if entry["ev"].wait(timeout=timeout):
                 if entry["err"] is not None:
                     raise entry["err"]
                 return entry["val"]
+            # 原 owner 超时未返回：仅由第一个醒来的等待者原子接管槽位，防止多等待者同时回退 loader 引发惊群
+            with self._lock:
+                if self._inflight.get(key) is entry:
+                    new_entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
+                    self._inflight[key] = new_entry
+                    entry = new_entry
+                    is_owner = True
+                    break
+        else:
             return loader()
         try:
             val = loader()
@@ -1317,7 +1328,10 @@ class Calendar:
 
     # ---------------------------------------------------------- 原始抓取
     def _ask_query(self, now: float, refresh: bool = False) -> Dict[str, Any]:
-        since = datetime.fromtimestamp(now - self.lookback_days * 86400, CN_TZ).strftime("%Y-%m-%d")
+        since = (
+            datetime(1970, 1, 1, tzinfo=timezone.utc)
+            + timedelta(seconds=float(now) - self.lookback_days * 86400)
+        ).astimezone(CN_TZ).strftime("%Y-%m-%d")
         query = (
             "[[分类:有活动信息的页面]]"
             f"[[活动开始时间cn::>>{since}]]"
@@ -1386,6 +1400,11 @@ class Calendar:
             if cached is not None:
                 return cached
 
+        since = (
+            datetime(1970, 1, 1, tzinfo=timezone.utc)
+            + timedelta(seconds=float(now) - self.lookback_days * 86400)
+        ).astimezone(CN_TZ).strftime("%Y-%m-%d")
+
         def _load() -> List[Activity]:
             if not refresh:
                 cached_inner = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
@@ -1417,10 +1436,12 @@ class Calendar:
                     items = []
             else:
                 items = list(main_items)
-            partial_fail = perm_data is None
-            if perm_data:
+            perm_items = parse_activity_ask(perm_data) if perm_data else []
+            perm_failed = (perm_data is None) or (not perm_items)
+            restored_perm_from_stale = False
+            if perm_items:
                 idx_by_page = {item.page: i for i, item in enumerate(items) if item.page}
-                for p_item in parse_activity_ask(perm_data):
+                for p_item in perm_items:
                     if p_item.page and p_item.page in idx_by_page:
                         if used_stale_main:
                             # 旧主活动回退时，用本次拉到的新鲜常驻条目覆盖同页旧项
@@ -1430,16 +1451,18 @@ class Calendar:
                     if p_item.page:
                         idx_by_page[p_item.page] = len(items) - 1
                 items.sort(key=lambda item: (item.start or 0), reverse=True)
-            elif partial_fail and not used_stale_main:
+            elif perm_failed and not used_stale_main:
                 if stale_cache is None:
                     stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
                 if stale_cache:
                     seen_pages = {item.page for item in items if item.page}
                     for s_item in stale_cache:
-                        if s_item.permanent and (not s_item.page or s_item.page not in seen_pages):
-                            items.append(s_item)
-                            if s_item.page:
-                                seen_pages.add(s_item.page)
+                        if s_item.permanent:
+                            restored_perm_from_stale = True
+                            if not s_item.page or s_item.page not in seen_pages:
+                                items.append(s_item)
+                                if s_item.page:
+                                    seen_pages.add(s_item.page)
                     items.sort(key=lambda item: (item.start or 0), reverse=True)
             if not items:
                 if stale_cache is None:
@@ -1449,14 +1472,13 @@ class Calendar:
             self._attach_revisions(items, refresh=refresh)
             # 落盘策略：
             # 1. 主查询为空降级用旧快照时不覆写磁盘；
-            # 2. 常驻查询失败（partial_fail）且结果中不含任何常驻项（如冷缓存首次拉取失败）时不写盘，
-            #    避免常驻区整块消失 30 分钟；若已从旧缓存保底合并了常驻项则允许落盘更新主活动。
-            has_perm = any(it.permanent for it in items)
-            if items and not used_stale_main and (not partial_fail or has_perm):
+            # 2. 常驻查询异常或返回 HTTP 200 空结果（perm_failed）时，仅在已从旧磁盘缓存补齐常驻项
+            #    （restored_perm_from_stale）的前提下允许落盘，防止冷缓存下把缺老常驻的残缺列表缓存 30 分钟。
+            if items and not used_stale_main and (not perm_failed or restored_perm_from_stale):
                 self._write_disk(cache_name, [item.__dict__ for item in items])
             return items
 
-        return self._single_flight("activities", _load)
+        return self._single_flight(f"activities:{int(bool(refresh))}:{since}", _load)
 
     def _attach_revisions(self, items: Sequence[Activity], refresh: bool = False) -> None:
         """给常驻玩法补上「页面最后一次编辑时间」，用于判断近期是否有更新。
@@ -1474,7 +1496,20 @@ class Calendar:
                 stamps = {str(k): int(v) for k, v in cached.items() if v}
         missing = [page for page in pages if page not in stamps]
         fetched: Dict[str, int] = {}
-        if len(missing) <= 1:
+        use_batch_rev = (
+            len(missing) > 1
+            and type(self).revisions is Calendar.revisions
+            and "revisions" not in self.__dict__
+            and hasattr(self.prts, "revisions_batch")
+            and type(self.prts).api is Prts.api
+            and "api" not in getattr(self.prts, "__dict__", {})
+        )
+        if use_batch_rev:
+            try:
+                fetched.update(self.prts.revisions_batch(missing, refresh=refresh, max_age=self.ttl))
+            except (PrtsError, HttpError):
+                pass
+        elif len(missing) <= 1:
             for page in missing:
                 try:
                     fetched.update(self.revisions([page], refresh=refresh))
@@ -1550,27 +1585,56 @@ class Calendar:
                 activities = []
                 act_fetch_failed = True
 
-        def _load_banners() -> List[Banner]:
+        # 预先筛出需要扫描公告的活动列表，用于生成单飞隔离指纹，避免残缺/不同活动集的调用互相串台
+        recent_acts: List[Activity] = []
+        end_keep = max(self.recent_ended_days, RECENT_END_DAYS)
+        for activity in activities:
+            if not activity.page or activity.is_maintenance:
+                continue
+            status = activity.status(now)
+            if status == "ended" and now - (activity.end or 0) > end_keep * 86400:
+                continue
+            if status == "unknown":
+                recent = activity.recent_ts() or 0
+                if not recent or now - recent > PERMANENT_RECENT_DAYS * 86400:
+                    continue
+            recent_acts.append(activity)
+
+        act_sig = "|".join(sorted(a.page for a in recent_acts if a.page))
+        act_fp = "err" if act_fetch_failed else hashlib.md5(act_sig.encode("utf-8")).hexdigest()[:8]
+        sf_key = f"banners:{int(bool(refresh))}:{act_fp}"
+
+        def _load_banners() -> Tuple[List[Banner], Dict[str, str]]:
+            local_pages: Dict[str, str] = dict(_page_cache) if _page_cache else {}
             if not refresh:
                 cached_inner = self._hydrate_banners(self._read_disk(cache_name, self.ttl))
                 if cached_inner is not None:
-                    return cached_inner
+                    return cached_inner, local_pages
 
             items: List[Banner] = []
             partial_fail = act_fetch_failed
 
-            # 1) 并发抓「卡池一览/限时寻访」与「卡池一览」（含轮换/中坚/联合行动）
+            # 1) 优先复用 snapshot 并发预取的「卡池一览/限时寻访」与「卡池一览」，缺页时再并发补拉
             def _fetch_banner_source(page_title: str) -> Optional[str]:
+                cached_txt = local_pages.get(page_title)
+                if cached_txt is not None:
+                    return cached_txt
                 try:
-                    return self.prts.wikitext(page_title, refresh=refresh, max_age=self.ttl)
+                    txt = self.prts.wikitext(page_title, refresh=refresh, max_age=self.ttl)
+                    local_pages[page_title] = txt
+                    return txt
                 except PrtsError:
                     return None
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_main = pool.submit(_fetch_banner_source, BANNER_PAGE)
-                fut_all = pool.submit(_fetch_banner_source, BANNER_PAGE_ALL)
-                txt_main = fut_main.result()
-                txt_all = fut_all.result()
+            if BANNER_PAGE in local_pages and BANNER_PAGE_ALL in local_pages:
+                txt_main: Optional[str] = local_pages.get(BANNER_PAGE)
+                txt_all: Optional[str] = local_pages.get(BANNER_PAGE_ALL)
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_main = pool.submit(_fetch_banner_source, BANNER_PAGE)
+                    fut_all = pool.submit(_fetch_banner_source, BANNER_PAGE_ALL)
+                    txt_main = fut_main.result()
+                    txt_all = fut_all.result()
 
             if txt_main is not None:
                 items.extend(parse_banners(txt_main))
@@ -1582,29 +1646,13 @@ class Calendar:
                 partial_fail = True
 
             # 2) 公告里的专属寻访（卫戍寻访这类不进卡池一览的池子）
-            #    只扫描进行中 / 即将开启 / 近期结束 / 近期更新常驻活动，避免无意义拉取 40+ 个远古活动公告页
-            recent_acts: List[Activity] = []
-            end_keep = max(self.recent_ended_days, RECENT_END_DAYS)
-            for activity in activities:
-                if not activity.page or activity.is_maintenance:
-                    continue
-                status = activity.status(now)
-                if status == "ended" and now - (activity.end or 0) > end_keep * 86400:
-                    continue
-                if status == "unknown":
-                    recent = activity.recent_ts() or 0
-                    if not recent or now - recent > PERMANENT_RECENT_DAYS * 86400:
-                        continue
-                recent_acts.append(activity)
-
-            page_cache = _page_cache if _page_cache is not None else {}
             failed_pages: List[str] = []
             act_pages = [a.page for a in recent_acts if a.page]
-            self._prefetch_pages(act_pages, refresh=refresh, prefetched=page_cache, failed=failed_pages)
+            self._prefetch_pages(act_pages, refresh=refresh, prefetched=local_pages, failed=failed_pages)
 
             announce_jobs: List[Tuple[Activity, str]] = []
             for activity in recent_acts:
-                page_text = page_cache.get(activity.page)
+                page_text = local_pages.get(activity.page)
                 if page_text is None:
                     continue
                 announce = activity.announce or _announce_of(page_text)
@@ -1617,7 +1665,7 @@ class Calendar:
             self._prefetch_pages(
                 [p for _, p in announce_jobs],
                 refresh=refresh,
-                prefetched=page_cache,
+                prefetched=local_pages,
                 failed=failed_pages,
             )
             if failed_pages:
@@ -1628,7 +1676,7 @@ class Calendar:
                 if ann_page in seen_ann:
                     continue
                 seen_ann.add(ann_page)
-                text = page_cache.get(ann_page)
+                text = local_pages.get(ann_page)
                 if not text:
                     continue
                 for banner in parse_announce_banners(text, activity.start):
@@ -1639,7 +1687,7 @@ class Calendar:
             if partial_fail:
                 stale = self._hydrate_banners(self._read_disk(cache_name, None))
                 if stale is not None:
-                    return stale
+                    return stale, local_pages
                 if not items:
                     raise PrtsError("卡池一览暂时读不出来")
 
@@ -1748,9 +1796,12 @@ class Calendar:
             # 部分页面抓取失败时不覆盖磁盘缓存，避免用残缺卡池列表污染后续 30 分钟
             if not partial_fail:
                 self._write_disk(cache_name, [item.__dict__ for item in unique])
-            return unique
+            return unique, local_pages
 
-        return self._single_flight("banners", _load_banners)
+        result_banners, fetched_pages = self._single_flight(sf_key, _load_banners)
+        if _page_cache is not None and fetched_pages:
+            _page_cache.update(fetched_pages)
+        return list(result_banners)
 
     # ------------------------------------------------------------ 磁盘缓存
     def _page_text(self, page: str, refresh: bool = False) -> str:
@@ -1770,7 +1821,7 @@ class Calendar:
             self._write_disk(key, text)
             return text
 
-        return self._single_flight(f"page:{page}", _load_page)
+        return self._single_flight(f"page:{int(bool(refresh))}:{page}", _load_page)
 
     def _prefetch_pages(
         self,
@@ -1779,32 +1830,66 @@ class Calendar:
         prefetched: Optional[Dict[str, str]] = None,
         failed: Optional[List[str]] = None,
     ) -> Dict[str, str]:
-        """并发预取一批 wikitext 页面（按页 single-flight；瞬态失败记入 failed 并打日志，不再静默吞掉）。"""
+        """批量/并发预取一批 wikitext 页面（优先走 PRTS 批量 revisions 接口，单次拉取最多 25 页）。"""
         out = prefetched if prefetched is not None else {}
         todo = [p for p in dict.fromkeys(pages) if p and p not in out]
         if not todo:
             return out
-        transient_fails: List[str] = []
 
-        def _load(title: str) -> Tuple[str, Optional[str], Optional[str]]:
-            try:
-                return title, self._page_text(title, refresh=refresh), None
-            except PrtsError as exc:
-                return title, None, str(exc)
-
-        if len(todo) == 1:
-            title, text, err = _load(todo[0])
-            if text is not None:
-                out[title] = text
-            elif err and "页面不存在" not in err:
-                transient_fails.append(title)
+        # 先读日历自身磁盘页缓存，避免无谓网络请求
+        net_todo: List[str] = []
+        if not refresh:
+            for title in todo:
+                key = "page-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:12]
+                cached = self._read_disk(key, self.ttl)
+                if isinstance(cached, str):
+                    out[title] = cached
+                else:
+                    net_todo.append(title)
         else:
-            with ThreadPoolExecutor(max_workers=min(6, len(todo))) as pool:
-                for title, text, err in pool.map(_load, todo):
-                    if text is not None:
-                        out[title] = text
-                    elif err and "页面不存在" not in err:
-                        transient_fails.append(title)
+            net_todo = list(todo)
+
+        if not net_todo:
+            return out
+
+        transient_fails: List[str] = []
+        use_batch = (
+            hasattr(self.prts, "_wikitext_uses_default")
+            and self.prts._wikitext_uses_default()
+            and hasattr(self.prts, "wikitexts")
+            and "_page_text" not in self.__dict__
+            and type(self)._page_text is Calendar._page_text
+        )
+
+        if use_batch:
+            batch_texts, _batch_revs, batch_fails = self.prts.wikitexts(
+                net_todo, refresh=refresh, max_age=self.ttl
+            )
+            for title, text in batch_texts.items():
+                out[title] = text
+                key = "page-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:12]
+                self._write_disk(key, text)
+            transient_fails.extend(batch_fails)
+        else:
+            def _load(title: str) -> Tuple[str, Optional[str], Optional[str]]:
+                try:
+                    return title, self._page_text(title, refresh=refresh), None
+                except PrtsError as exc:
+                    return title, None, str(exc)
+
+            if len(net_todo) == 1:
+                title, text, err = _load(net_todo[0])
+                if text is not None:
+                    out[title] = text
+                elif err and "页面不存在" not in err:
+                    transient_fails.append(title)
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(net_todo))) as pool:
+                    for title, text, err in pool.map(_load, net_todo):
+                        if text is not None:
+                            out[title] = text
+                        elif err and "页面不存在" not in err:
+                            transient_fails.append(title)
 
         if transient_fails:
             if failed is not None:
@@ -1812,7 +1897,7 @@ class Calendar:
             _LOG.warning(
                 "PRTS 活动/公告页面预取失败（%d/%d 页）：%s",
                 len(transient_fails),
-                len(todo),
+                len(net_todo),
                 "、".join(transient_fails[:5]),
             )
         return out
@@ -1979,20 +2064,55 @@ class Calendar:
     def snapshot(self, now: Optional[float] = None, refresh: bool = False) -> Dict[str, Any]:
         """当前版本全景：进行中 / 即将开启 / 刚结束的活动与卡池。"""
         now = time.time() if now is None else now
-        activities = self.activities(now, refresh=refresh)
         page_cache: Dict[str, str] = {}
-        # 将 PRTS:Gameinfo/国服/基础 与卡池抓取并发执行，避免冷缓存下额外串行网络往返
+
+        # Wave 1：把不依赖活动列表的「卡池一览 / 限时寻访 / 基础资源全开页」与活动查询并发起跑
+        need_banner_pages = refresh or (self._read_disk("banners_v2", self.ttl) is None)
+        base_pages = [GAMEINFO_BASE_PAGE]
+        if need_banner_pages:
+            base_pages.extend([BANNER_PAGE, BANNER_PAGE_ALL])
+
+        def _preload_base() -> Dict[str, str]:
+            local: Dict[str, str] = {}
+            try:
+                self._prefetch_pages(base_pages, refresh=refresh, prefetched=local)
+            except Exception:
+                pass
+            return local
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_banners = pool.submit(
-                self.banners,
-                refresh=refresh,
-                activities=activities,
-                now=now,
-                _page_cache=page_cache,
-            )
-            fut_all_open = pool.submit(self._resource_all_open_window, refresh=refresh)
-            banners = fut_banners.result()
-            all_open_win = fut_all_open.result()
+            fut_acts = pool.submit(self.activities, now, refresh)
+            fut_base = pool.submit(_preload_base)
+            activities = fut_acts.result()
+            page_cache.update(fut_base.result())
+
+        # Wave 2：一次性合并预取「卡池公告扫描 + 常驻玩法更新 + 活动内容节点」所需全部活动页（单次批量请求）
+        end_keep = max(self.recent_ended_days, RECENT_END_DAYS, self.phase_opened_days)
+        wave2_pages: List[str] = []
+        for activity in activities:
+            if not activity.page:
+                continue
+            status = activity.status(now)
+            if activity.permanent and (not activity.start or activity.start <= now):
+                wave2_pages.append(activity.page)
+                continue
+            if status == "ended" and now - (activity.end or 0) > end_keep * 86400:
+                continue
+            if status == "unknown":
+                recent = activity.recent_ts() or 0
+                if not recent or now - recent > PERMANENT_RECENT_DAYS * 86400:
+                    continue
+            wave2_pages.append(activity.page)
+        if wave2_pages:
+            self._prefetch_pages(wave2_pages, refresh=refresh, prefetched=page_cache)
+
+        all_open_win = self._resource_all_open_window(refresh=refresh, page_cache=page_cache)
+        banners = self.banners(
+            refresh=refresh,
+            activities=activities,
+            now=now,
+            _page_cache=page_cache,
+        )
 
         def bucket(items: Sequence[Any], *, sort_banners: bool = False) -> Dict[str, List[Any]]:
             out: Dict[str, List[Any]] = {"current": [], "upcoming": [], "ended": []}
