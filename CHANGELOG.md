@@ -6,22 +6,29 @@
 
 ## [2.6.9] - 2026-12-07
 
-### 新增与优化
-- **冷启动响应全链路提速**：
-  - **材料刷取与全量同步并发化（冷启动 ~18s → ~10s）**：`drop_card` 冷启动将企鹅物流 3 个接口、一图流 2 个接口与材料图标改为 6 路并发拉取；`ArkService.sync()` 改为按数据源多通道并发推进，并为 `Yituliu`、`Prts.all_chars()` 与 `Prts.all_enemies()` 补齐 single-flight，避免启动预热与用户首查重复请求；
-  - **PRTS 批量拉取与版本日历去串行瀑布（冷启动 ~3.5s → ~1.1s）**：新增 `Prts.wikitexts()` 与 `Prts.revisions_batch()`，基于 `action=query&prop=revisions` 单次请求批量拉取最多 25–40 页原始 wikitext 与修订时间；`Calendar.snapshot()` 将卡池与基础页提前至与活动查询并发起跑（冷启动请求数由 22 次降至 6 次），`calendar_card()` 新增短时成品 PNG 缓存；
-  - **干员 / 技能 / 模组 / 敌人卡提速**：新增 `Prts.wikitext_resolved()` 单 RTT 直查与外号重定向跟随（外号查询 2 RTT → 1 RTT，开机未预热完不卡等全表索引）；干员立绘优先拉取 `900px`、缓存预裁透明边版本并改为原始字节后台异步落盘，立绘与半身像到位即并发计算精二对焦；技能专卡与模组专卡改用按需预取（`prefetch_skill` / `prefetch_module`），启动 `_warmup()` 并发预加载 `numpy`、`scipy.fft` 与常用字体。
-- **文档与测试**：优化 README「功能特性」排版（消除 GitHub 端左栏竖排挤压），补齐模组图床优先级、按需预取、PRTS 批量拉取与复审回归用例。
+### 🚀 冷启动响应全面提速
+- **材料刷取与全量同步并发化（冷启动 ~18s → ~10s）**：
+  - `drop_card` 冷启动将企鹅物流 3 个接口、一图流 2 个接口与材料图标改为 6 路并发拉取；
+  - `ArkService.sync()` 改为按数据源多通道并发推进，并为 `Yituliu`、`Prts.all_chars()` 与 `Prts.all_enemies()` 补齐 single-flight，避免启动预热与用户首查重复请求。
+- **PRTS 批量拉取与版本日历去串行瀑布（冷启动 ~3.5s → ~1.1s）**：
+  - 新增 `Prts.wikitexts()` 与 `Prts.revisions_batch()`，基于 `action=query&prop=revisions` 单次请求批量拉取最多 25–40 页原始 wikitext 与修订时间，绕开服务端 `action=parse` 开销；
+  - `Calendar.snapshot()` 将卡池与基础页提前至与活动查询并发起跑（冷启动请求数由 22 次降至 6 次），`calendar_card()` 新增短时成品 PNG 缓存，多群重复查询毫秒级返回。
+- **干员 / 技能 / 模组 / 敌人卡冷启动加速**：
+  - 新增 `Prts.wikitext_resolved()` 单 RTT 直查与外号重定向跟随（外号冷查 `0.41s → 0.17s`，开机未预热完不卡等全表索引）；
+  - `Prts.enemy()` 改为惰性候选并去掉 `find_enemy` 命中后的多余 `resolve()`；敌人头像改为原图优先，避免缩略图超宽返回 HTTP 400 额外耗时 ~350ms；
+  - 干员立绘优先拉取 `900px`、缓存预裁透明边版本并改为原始字节后台异步落盘，立绘与半身像到位即并发计算精二对焦；技能专卡与模组专卡改用按需预取（`prefetch_skill` / `prefetch_module`），启动 `_warmup()` 并发预加载 `numpy`、`scipy.fft` 与常用字体。
 
-### 修复与加固
-- **修复莫菲丝等新干员模组图标缺失**：`AssetStore` 与 `render.py` 优先使用 PRTS 模组模板提供的官方图床 ID（`torappu.prts.wiki/assets/uniequip_img/{icon}.png`），根治新干员模组图标连撞 3 次 404 不显示的问题；老干员空 ID 自动回落原中文文件名。
-- **修复敌人查询冗余请求与头像 400 回退**：`Prts.enemy()` 改为惰性候选并去掉 `find_enemy` 命中后的多余 `resolve()`；敌人头像改为原图优先，避免缩略图超宽返回 HTTP 400 额外耗时 ~350ms。
+### 🧩 修复新干员模组图标缺失
+- **优先使用 PRTS 官方图床 ID**：`AssetStore` 与 `render.py` 优先使用 PRTS 模组模板提供的官方图床 ID（`torappu.prts.wiki/assets/uniequip_img/{icon}.png`），彻底修复莫菲丝、望、复奏等新干员模组图标连撞 3 次 404 不显示的问题；老干员空 ID 自动回落原中文文件名。
+
+### 🛡️ 稳定性加固与文档优化
 - **v2.6.8 复审加固收口**：
   - `on_unload()` 升级为两阶段真中断时序（15s 优雅排空，仅超时后先关闭 Service / AssetStore / HTTP 连接池打断阻塞 I/O，再补等 2s 收尾）；
   - `calendar._split_sections(level=2)` 升级为两端严格边界断言 `(?!=)` / `(?<!=)`，完整兼容 PRTS 含 `style="..."` 等带 `=` 的二级标题；
   - `Calendar` 单飞超时改为单线程原子接管，`activities` / `banners` 隔离刷新参数与活动集指纹并共享回填 `_page_cache`，冷缓存下常驻查询返回空 200 不再覆盖落盘；
   - WebUI 精确对接 MaiBot 宿主桥接事件（`maibot:context` + `window.maibot.ready` 跟随宿主浅/深色切换，移除系统深色强制覆盖；`MutationObserver` 跟踪 `--maibot-viewport-*` 让原画弹窗实时居中；避免 `loadCalendar` 完成触发二次重复重载）；
   - `AssetStore` 内存命中磁盘续命移出 `_lock` 执行并设记录表上限，同步在 `close()` 清理；清理死代码 `_jpeg_data_url` / `calendar_highlights()`；修复 `calendar_render.py` 中 `recent_ended_days=0` 的边界判断。
+- **文档与测试**：优化 GitHub README「功能特性」排版（消除左栏文字竖排挤压），补齐模组图床优先级、按需预取、PRTS 批量拉取与复审回归用例。
 
 ---
 
