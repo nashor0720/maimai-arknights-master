@@ -12,18 +12,37 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 import threading
 import time
 import urllib.parse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from PIL import Image
 
 from . import net
 from .render import Assets
+
+_LOG = logging.getLogger(__name__)
+# 单张远端/磁盘素材解码像素上限（32MP 足够覆盖 4096×4096 高清精二立绘，拦住 144MP+ 异常大图）
+_MAX_ASSET_PIXELS = 32_000_000
+_MAX_ASSET_DIM = 10_000
+# 限制同时进入 PIL 像素解码的线程数，避免 14 路预取同时展开多张大图造成内存尖峰
+_DECODE_SEM = threading.BoundedSemaphore(3)
+
+
+def _decode_image_bounded(src, mode: str) -> Image.Image:
+    """解码前先校验像素与尺寸上限，并通过全局信号量抑制并发解码内存尖峰。"""
+    with _DECODE_SEM:
+        with Image.open(src) as loaded:
+            w, h = loaded.size
+            if w <= 0 or h <= 0 or w * h > _MAX_ASSET_PIXELS or max(w, h) > _MAX_ASSET_DIM:
+                raise ValueError(f"素材尺寸超限：{w}x{h}")
+            loaded.load()
+            return loaded.convert(mode)
 
 MEDIA = "https://media.prts.wiki"
 TORAPPU = "https://torappu.prts.wiki/assets"
@@ -46,8 +65,8 @@ BUILD_SKILL_DIRECT = TORAPPU + "/build_skill_icon/{icon}.png"
 
 def media_path(filename: str, width: Optional[int] = None) -> str:
     n = filename.replace(" ", "_")
-    digest = hashlib.md5(n.encode("utf-8")).hexdigest()
-    quoted = urllib.parse.quote(n)
+    digest = hashlib.md5(n.encode("utf-8"), usedforsecurity=False).hexdigest()
+    quoted = urllib.parse.quote(n, safe="")
     if width:
         return f"{MEDIA}/thumb/{digest[0]}/{digest[:2]}/{quoted}/{width}px-{quoted}"
     return f"{MEDIA}/{digest[0]}/{digest[:2]}/{quoted}"
@@ -149,13 +168,13 @@ class AssetStore(Assets):
     def _cache_file(self, key: str) -> Optional[str]:
         if not self.cache_dir:
             return None
-        safe = hashlib.sha1(key.encode("utf-8")).hexdigest()
+        safe = hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()
         return os.path.join(self.cache_dir, safe[:2], safe + ".png")
 
     def _poster_file(self, filename: str) -> Optional[str]:
         if not self.cache_dir or not filename:
             return None
-        safe = hashlib.sha1(f"poster:{filename}".encode("utf-8")).hexdigest()
+        safe = hashlib.sha1(f"poster:{filename}".encode("utf-8"), usedforsecurity=False).hexdigest()
         ext = ".webp" if self._has_webp() else ".jpg"
         return os.path.join(self.cache_dir, "posters", safe + ext)
 
@@ -163,8 +182,7 @@ class AssetStore(Assets):
         path = self._cache_file(key)
         if path and os.path.exists(path):
             try:
-                with Image.open(path) as im:
-                    out = im.convert("RGBA")
+                out = _decode_image_bounded(path, "RGBA")
                 self._touch_mtime(path)
                 return out
             except Exception:
@@ -249,13 +267,15 @@ class AssetStore(Assets):
         with self._io_lock:
             if self._closed:
                 return
-            tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+            nonce = f"{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.{os.urandom(3).hex()}"
+            tmp = f"{path}.tmp.{nonce}"
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(tmp, "wb") as fh:
                     fh.write(payload)
-                os.replace(tmp, path)
-            except Exception:
+                net.atomic_replace(tmp, path)
+            except Exception as exc:
+                _LOG.warning("素材缓存写入失败（%s）：%s", os.path.basename(path), exc)
                 try:
                     if os.path.exists(tmp):
                         os.remove(tmp)
@@ -346,9 +366,7 @@ class AssetStore(Assets):
                         )
                         if self._closed:
                             return None
-                        img = Image.open(io.BytesIO(raw))
-                        img.load()
-                        img = img.convert("RGBA")
+                        img = _decode_image_bounded(io.BytesIO(raw), "RGBA")
                         if self._closed:
                             img.close()
                             return None
@@ -406,9 +424,11 @@ class AssetStore(Assets):
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 900))
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 1280))
         if char_id and has_e2 is not False:
-            urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
+            cid_q = urllib.parse.quote(char_id, safe="")
+            urls.append(f"{TORAPPU}/char_portrait/{cid_q}_2.png")
         elif char_id:
-            urls.append(f"{TORAPPU}/char_portrait/{char_id}_1.png")
+            cid_q = urllib.parse.quote(char_id, safe="")
+            urls.append(f"{TORAPPU}/char_portrait/{cid_q}_1.png")
         return self._get(key, urls, 900, crop_alpha=True)
 
     def bust_e2(self, char_id: str, name: str = "") -> Optional[Image.Image]:
@@ -419,7 +439,8 @@ class AssetStore(Assets):
         key = f"bust_e2:{n}"
         urls = [media_path(BUST_E2_TEMPLATE.format(name=n))]
         if char_id:
-            urls.append(f"{TORAPPU}/char_portrait/{char_id}_2.png")
+            cid_q = urllib.parse.quote(char_id, safe="")
+            urls.append(f"{TORAPPU}/char_portrait/{cid_q}_2.png")
         return self._get(key, urls, None)
 
     def avatar(self, name: str, *, allow_network: bool = True) -> Optional[Image.Image]:
@@ -470,7 +491,7 @@ class AssetStore(Assets):
         elif kind == "skill":
             urls = [media_path(SKILL_TEMPLATE.format(name=name), 110)]
         elif kind == "build_skill":
-            urls = [BUILD_SKILL_DIRECT.format(icon=name)]
+            urls = [BUILD_SKILL_DIRECT.format(icon=urllib.parse.quote(name.strip(), safe=""))]
         elif kind == "branch":
             urls = [media_path(BRANCH_TEMPLATE.format(name=name), 110)]
         elif kind == "module_id":
@@ -480,7 +501,7 @@ class AssetStore(Assets):
             if not clean_id:
                 return None
             key = f"module_id:{clean_id}"
-            urls = [MODULE_DIRECT.format(icon=urllib.parse.quote(clean_id))]
+            urls = [MODULE_DIRECT.format(icon=urllib.parse.quote(clean_id, safe=""))]
         elif kind == "module":
             urls = [
                 media_path(MODULE_TEMPLATE.format(name=name), 120),
@@ -544,6 +565,8 @@ class AssetStore(Assets):
         now = time.time()
         hit: Optional[Image.Image] = None
         touch_path: Optional[str] = None
+        wait_ev: Optional[threading.Event] = None
+        owner_ev: Optional[threading.Event] = None
         with self._lock:
             if self._closed:
                 return None
@@ -558,82 +581,112 @@ class AssetStore(Assets):
                     if now - miss_ts < self._MISSING_TTL:
                         return None
                     self._missing.pop(key, None)
+                if allow_network:
+                    existing = self._inflight.get(key)
+                    if existing is not None:
+                        wait_ev = existing
+                    else:
+                        owner_ev = threading.Event()
+                        self._inflight[key] = owner_ev
         if hit is not None:
             if touch_path:
                 self._touch_disk_if_exists(touch_path)
             return hit
 
         path = self._poster_file(name)
-        img: Optional[Image.Image] = None
-        if path and os.path.exists(path):
-            try:
-                with Image.open(path) as im:
-                    img = im.convert("RGB")
-                self._touch_mtime(path)
-            except Exception:
-                img = None
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-
-        if img is None:
-            if not allow_network:
-                return None
-            urls = [media_path(name), media_path(name, 1200), media_path(name, 640)]
-            deadline = time.monotonic() + 14.0
-            for url in urls:
+        if wait_ev is not None:
+            wait_ev.wait(timeout=14.0)
+            with self._lock:
                 if self._closed:
                     return None
-                rem = deadline - time.monotonic()
-                if rem <= 1.0:
-                    break
+                hit2 = self._mem.get(key)
+                if hit2 is not None:
+                    self._mem.move_to_end(key)
+                    return hit2
+                miss_ts = self._missing.get(key)
+                if miss_ts is not None and time.time() - miss_ts < self._MISSING_TTL:
+                    return None
+            if path and os.path.exists(path):
                 try:
-                    raw = net.fetch(
-                        url,
-                        timeout=max(3, int(min(10.0, rem))),
-                        retries=1,
-                        deadline=deadline,
-                    )
-                    if self._closed:
-                        return None
-                    loaded = Image.open(io.BytesIO(raw))
-                    loaded.load()
-                    img = loaded.convert("RGB")
-                    if self._closed:
-                        img.close()
-                        return None
-                    if path:
-                        self._save_poster_disk_async(path, img)
-                    break
+                    return _decode_image_bounded(path, "RGB")
+                except Exception:
+                    return None
+            return None
+
+        try:
+            img: Optional[Image.Image] = None
+            if path and os.path.exists(path):
+                try:
+                    img = _decode_image_bounded(path, "RGB")
+                    self._touch_mtime(path)
                 except Exception:
                     img = None
-            if img is None:
-                with self._lock:
-                    if not self._closed:
-                        self._missing[key] = time.time()
-                return None
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
 
-        px = img.width * img.height
-        with self._lock:
-            if self._closed:
-                try:
-                    img.close()
-                except Exception:
-                    pass
-                return None
-            old = self._mem.pop(key, None)
-            if old is not None:
-                self._mem_pixels = max(0, self._mem_pixels - old.width * old.height)
-            self._mem[key] = img
-            self._mem_pixels += px
-            self._mem.move_to_end(key)
-            while len(self._mem) > 1 and (
-                len(self._mem) > self._max_mem or self._mem_pixels > self._max_pixels
-            ):
-                _ek, evicted = self._mem.popitem(last=False)
-                self._mem_pixels = max(0, self._mem_pixels - evicted.width * evicted.height)
-        return img
+            if img is None:
+                if not allow_network:
+                    return None
+                urls = [media_path(name), media_path(name, 1200), media_path(name, 640)]
+                deadline = time.monotonic() + 14.0
+                for url in urls:
+                    if self._closed:
+                        return None
+                    rem = deadline - time.monotonic()
+                    if rem <= 1.0:
+                        break
+                    try:
+                        raw = net.fetch(
+                            url,
+                            timeout=max(3, int(min(10.0, rem))),
+                            retries=1,
+                            deadline=deadline,
+                        )
+                        if self._closed:
+                            return None
+                        img = _decode_image_bounded(io.BytesIO(raw), "RGB")
+                        if self._closed:
+                            img.close()
+                            return None
+                        if path:
+                            self._save_poster_disk_async(path, img)
+                        break
+                    except Exception:
+                        img = None
+                if img is None:
+                    with self._lock:
+                        if not self._closed:
+                            self._missing[key] = time.time()
+                    return None
+
+            px = img.width * img.height
+            with self._lock:
+                if self._closed:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
+                    return None
+                old = self._mem.pop(key, None)
+                if old is not None:
+                    self._mem_pixels = max(0, self._mem_pixels - old.width * old.height)
+                self._mem[key] = img
+                self._mem_pixels += px
+                self._mem.move_to_end(key)
+                while len(self._mem) > 1 and (
+                    len(self._mem) > self._max_mem or self._mem_pixels > self._max_pixels
+                ):
+                    _ek, evicted = self._mem.popitem(last=False)
+                    self._mem_pixels = max(0, self._mem_pixels - evicted.width * evicted.height)
+            return img
+        finally:
+            if owner_ev is not None:
+                with self._lock:
+                    if self._inflight.get(key) is owner_ev:
+                        self._inflight.pop(key, None)
+                owner_ev.set()
 
     def prune_disk(
         self,
@@ -950,6 +1003,13 @@ class AssetStore(Assets):
 
 _ASSET_CACHE: Dict[str, AssetStore] = {}
 _STORE_LOCK = threading.Lock()
+
+
+def peek_store(cache_dir: str | None = None) -> Optional[AssetStore]:
+    """只读查看已注册的 AssetStore，绝不按需新建或复活已关闭实例。"""
+    key = os.path.abspath(cache_dir) if cache_dir else "__default__"
+    with _STORE_LOCK:
+        return _ASSET_CACHE.get(key)
 
 
 def get_store(cache_dir: str | None = None) -> AssetStore:

@@ -991,7 +991,9 @@ def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
     bot_h = _col_height(bottom_cards)
 
     footer_h = 40
-    total_h = (
+    _max_canvas_h = 12000
+    total_h = min(
+        _max_canvas_h,
         MARGIN
         + hero.height
         + CARD_GAP
@@ -999,8 +1001,9 @@ def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
         + (CARD_GAP + bot_h if bot_h else 0)
         + CARD_GAP
         + footer_h
-        + MARGIN
+        + MARGIN,
     )
+    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
 
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
     canvas.alpha_composite(hero, (MARGIN, MARGIN))
@@ -1008,18 +1011,21 @@ def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
     mid_y = MARGIN + hero.height + CARD_GAP
     ly = mid_y
     for c in left_cards:
-        canvas.alpha_composite(c, (MARGIN, ly))
+        if ly < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ly))), (MARGIN, ly))
         ly += c.height + CARD_GAP
 
     ry = mid_y
     rx = MARGIN + left_w + COL_GAP
     for c in right_cards:
-        canvas.alpha_composite(c, (rx, ry))
+        if ry < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ry))), (rx, ry))
         ry += c.height + CARD_GAP
 
     by = mid_y + mid_h + CARD_GAP
     for c in bottom_cards:
-        canvas.alpha_composite(c, (MARGIN, by))
+        if by < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - by))), (MARGIN, by))
         by += c.height + CARD_GAP
 
     # 统一页脚条（与干员/掉落/公招/日历卡保持一致的上下边距与圆角底条）
@@ -1028,7 +1034,7 @@ def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
     d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=FOOTER_BG + (255,))
     f_foot = T.fonts().regular(12)
     left_note = note or "数据来源：PRTS Wiki · 敌方单位战术档案"
-    d.text((MARGIN + 16, fy + footer_h // 2), left_note, font=f_foot, fill=T.TEXT_DIM, anchor="lm")
+    d.text((MARGIN + 16, fy + footer_h // 2), ellipsize(left_note, f_foot, INNER_W - 180), font=f_foot, fill=T.TEXT_DIM, anchor="lm")
     d.text((WIDTH - MARGIN - 16, fy + footer_h // 2), "arknights-master", font=f_foot, fill=T.TEXT_FAINT, anchor="rm")
 
     return canvas.convert("RGB")
@@ -1036,9 +1042,10 @@ def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
     out = img
-    if max_width and out.width > int(max_width):
-        ratio = int(max_width) / float(out.width)
-        out = out.resize((int(max_width), max(1, int(out.height * ratio))), Image.LANCZOS)
+    mw = int(max_width or 0)
+    if mw > 0 and out.width > mw:
+        ratio = mw / float(out.width)
+        out = out.resize((mw, max(1, int(out.height * ratio))), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -23,7 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageChops, ImageDraw
 
-from . import theme as T
+from . import net, theme as T
 from .textutil import (
     clean_desc,
     draw_lines,
@@ -43,6 +45,33 @@ MARGIN = 22
 INNER_W = WIDTH - MARGIN * 2  # 1036
 COL_GAP = 16
 LEFT_W = 432
+_MAX_CANVAS_H = 12000
+_MAX_INPUT_PIXELS = 32_000_000
+_MAX_INPUT_DIM = 10_000
+
+
+def _image_within_bounds(img: Optional[Image.Image]) -> bool:
+    if img is None:
+        return False
+    w, h = img.size
+    return w > 0 and h > 0 and w * h <= _MAX_INPUT_PIXELS and max(w, h) <= _MAX_INPUT_DIM
+
+
+def _fetch_portrait_compat(assets: Assets, char_id: str, name: str, *, has_e2: bool) -> Optional[Image.Image]:
+    """显式检查 assets.portrait 是否声明 has_e2 形参，避免用宽泛 except TypeError 吞掉内部类型错误。"""
+    fn = assets.portrait
+    supports_has_e2 = False
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        supports_has_e2 = "has_e2" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_has_e2 = False
+    if supports_has_e2:
+        return fn(char_id, name, has_e2=has_e2)
+    return fn(char_id, name)
 RIGHT_W = INNER_W - LEFT_W - COL_GAP  # 588
 CARD_GAP = 14
 CARD_PAD = 20
@@ -93,7 +122,8 @@ class Assets:
 
 
 def _rarity_stars(op) -> int:
-    return (op.rarity + 1) if op.rarity is not None else 6
+    raw = (op.rarity + 1) if op.rarity is not None else 6
+    return max(1, min(6, int(raw)))
 
 
 def _accent_for(op) -> Color:
@@ -291,8 +321,10 @@ def _load_focus_disk(cache_dir: str) -> "OrderedDict[str, Tuple[float, float, fl
             for k, v in raw.items():
                 if isinstance(v, list) and len(v) == 4:
                     data[str(k)] = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as exc:
+        _LOG.debug("读取 E2 对焦缓存失败（%s）：%s", path, exc)
     _FOCUS_DISK_LOADED[cache_dir] = data
     return data
 
@@ -307,12 +339,12 @@ def _save_focus_disk(cache_dir: str, key: str, val: Tuple[float, float, float, f
                 data.popitem(last=False)
             os.makedirs(cache_dir, exist_ok=True)
             path = os.path.join(cache_dir, "e2_focus_v2.json")
-            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({k: [round(x, 5) for x in v] for k, v in data.items()}, fh, ensure_ascii=False)
-            os.replace(tmp, path)
-    except Exception:
-        pass
+            net.atomic_write_text(
+                path,
+                json.dumps({k: [round(x, 5) for x in v] for k, v in data.items()}, ensure_ascii=False),
+            )
+    except Exception as exc:
+        _LOG.debug("写入 E2 对焦缓存失败：%s", exc)
 
 
 def _locate_e2_focus_fft(
@@ -338,7 +370,7 @@ def _locate_e2_focus_fft(
 
     bw_orig, bh_orig = bust.size
     sw_orig, sh_orig = splash.size
-    bu_crop = bust.convert("RGBA").crop((0, 0, bw_orig, max(16, int(bh_orig * 0.85))))
+    bu_crop = bust.crop((0, 0, bw_orig, max(16, int(bh_orig * 0.85)))).convert("RGBA")
     crop_aspect = bu_crop.height / float(bu_crop.width)
 
     def _run_zncc(
@@ -377,10 +409,10 @@ def _locate_e2_focus_fft(
         yy, xx = divmod(idx, vx)
         return (sc, xx, yy)
 
-    # 第一级：160px 全图多尺度稠密搜索（覆盖 4.8% ~ 44% 宽度的所有半身像尺度）
+    # 第一级：160px 全图多尺度稠密搜索（先缩略后转 RGBA，避免对 32MP 原图整张分配 128MB 缓冲）
     W = 160
     H = max(1, int(round(sh_orig * W / float(sw_orig))))
-    sp_arr = np.asarray(splash.convert("RGBA").resize((W, H), Image.BILINEAR), dtype=np.float32)
+    sp_arr = np.asarray(splash.resize((W, H), Image.BILINEAR).convert("RGBA"), dtype=np.float32)
     I_rgb = sp_arr[:, :, :3] * (1.0 / 255.0)
     I_a = (sp_arr[:, :, 3] > 128).astype(np.float32)
     I_sq = np.sum(I_rgb * I_rgb, axis=2)
@@ -414,7 +446,7 @@ def _locate_e2_focus_fft(
     if sc_c >= 0.35:
         W2 = 384
         H2 = max(1, int(round(sh_orig * W2 / float(sw_orig))))
-        sp2_arr = np.asarray(splash.convert("RGBA").resize((W2, H2), Image.BILINEAR), dtype=np.float32)
+        sp2_arr = np.asarray(splash.resize((W2, H2), Image.BILINEAR).convert("RGBA"), dtype=np.float32)
         I2_rgb = sp2_arr[:, :, :3] * (1.0 / 255.0)
         I2_a = (sp2_arr[:, :, 3] > 128).astype(np.float32)
         best2 = best
@@ -518,7 +550,7 @@ def _locate_e2_focus(
             bust_aspect = bh / float(bw)
             cw = 180
             ch = max(1, int(splash.height * cw / float(splash.width)))
-            c_raw = splash.convert("RGBA").resize((cw, ch), Image.BILINEAR).tobytes()
+            c_raw = splash.resize((cw, ch), Image.BILINEAR).convert("RGBA").tobytes()
             n_s = len(samples)
             best_coarse = (999.0, 0.5, 0.35, 0.14)
             for bw_frac in (0.152, 0.19, 0.122, 0.24, 0.098, 0.30, 0.078, 0.38, 0.062):
@@ -586,16 +618,28 @@ def _prepare_hero_portrait(
     - 无精二立绘（1★~3★ 等）：原图为紧贴头顶裁切的角色全身立绘/小车图，镜头上移留出头顶呼吸空间，
       避免切掉头顶、兔耳或帽檐。
     """
-    src = portrait.convert("RGBA")
+    if not _image_within_bounds(portrait):
+        return Image.new("RGBA", (art_w, h), (0, 0, 0, 0))
+    sw, sh = portrait.size
     has_e2 = "e2" in (getattr(op, "elite", None) or {})
 
+    def _crop_then_resize_rgba(cx: int, cy: int, nw: int, nh: int) -> Image.Image:
+        """先按原图坐标裁剪视窗区域，再转 RGBA 并缩放到 (art_w, h)，消除整图放大 OOM 尖峰。"""
+        sx0 = max(0, int(math.floor(cx * sw / float(nw))))
+        sy0 = max(0, int(math.floor(cy * sh / float(nh))))
+        sx1 = min(sw, max(sx0 + 1, int(math.ceil((cx + art_w) * sw / float(nw)))))
+        sy1 = min(sh, max(sy0 + 1, int(math.ceil((cy + h) * sh / float(nh)))))
+        roi = portrait.crop((sx0, sy0, sx1, sy1)).convert("RGBA")
+        return roi.resize((art_w, h), Image.LANCZOS)
+
     if has_e2:
-        base_scale = max(art_w / max(1, src.width), (h * (1.35 if compact else 1.12)) / max(1, src.height))
+        # 限制极端细长图导致的无界缩放放大
+        base_scale = min(4.0, max(art_w / max(1, sw), (h * (1.35 if compact else 1.12)) / max(1, sh)))
         bust = assets.bust_e2(op.char_id, op.name) if (assets is not None and hasattr(assets, "bust_e2")) else None
         cache_dir = getattr(assets, "cache_dir", None) if assets is not None else None
         focus = (
-            _locate_e2_focus(src, bust, cache_key=op.char_id or op.name, cache_dir=cache_dir)
-            if bust is not None
+            _locate_e2_focus(portrait, bust, cache_key=op.char_id or op.name, cache_dir=cache_dir)
+            if (bust is not None and _image_within_bounds(bust))
             else None
         )
         if focus is not None:
@@ -603,11 +647,10 @@ def _prepare_hero_portrait(
             # 让官方半身像在 Hero 右栏占据 ~75% 高度（大卡约 128×256，紧凑卡约 88×176），
             # 既保证极境/黑键/塔露拉等大背景干员清晰突出，又保留周围背景气场，上限 1.65x 防止过度放大发虚
             target_bust_w = 88.0 if compact else 128.0
-            want_scale = target_bust_w / max(1.0, src.width * bw_frac)
+            want_scale = target_bust_w / max(1.0, sw * bw_frac)
             scale = min(1.65, max(base_scale, want_scale))
-            nw = max(art_w, int(round(src.width * scale)))
-            nh = max(h, int(round(src.height * scale)))
-            resized = src.resize((nw, nh), Image.LANCZOS)
+            nw = max(art_w, int(round(sw * scale)))
+            nh = max(h, int(round(sh * scale)))
 
             bust_cx = nw * (x0 + bw_frac * 0.5)
             bust_top = nh * y0
@@ -621,30 +664,30 @@ def _prepare_hero_portrait(
             )
             cx = min(nw - art_w, max(0, int(round(bust_cx - target_cx))))
             cy = min(nh - h, max(0, int(round(bust_top - target_top))))
-            layer = resized.crop((cx, cy, cx + art_w, cy + h))
+            layer = _crop_then_resize_rgba(cx, cy, nw, nh)
         else:
-            nw, nh = max(art_w, int(src.width * base_scale)), max(h, int(src.height * base_scale))
-            resized = src.resize((nw, nh), Image.LANCZOS)
+            nw, nh = max(art_w, int(sw * base_scale)), max(h, int(sh * base_scale))
             cx = max(0, (nw - art_w) // 2)
             cy = max(0, int((nh - h) * (0.14 if compact else 0.18)))
-            layer = resized.crop((cx, cy, cx + art_w, cy + h))
+            layer = _crop_then_resize_rgba(cx, cy, nw, nh)
     else:
         top_pad = 10 if compact else 14
         layer = Image.new("RGBA", (art_w, h), (0, 0, 0, 0))
-        if src.height >= src.width * 1.15:
-            # 人形站姿全身立绘：按上半身比例缩放，头顶从 top_pad 起完整露出
+        if sh >= sw * 1.15:
+            # 人形站姿全身立绘：按上半身比例裁剪可见区域后再转 RGBA 并缩放
             target_h = int((h - top_pad) * (1.85 if compact else 1.65))
-            scale = min(target_h / max(1, src.height), (art_w - 24) / max(1, src.width))
-            nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-            resized = src.resize((nw, nh), Image.LANCZOS)
+            scale = min(4.0, min(target_h / max(1, sh), (art_w - 24) / max(1, sw)))
+            nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
             ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 18))
             vis_h = min(nh, h - top_pad)
-            layer.alpha_composite(resized.crop((0, 0, nw, vis_h)), (ox, top_pad))
+            sy1 = min(sh, max(1, int(math.ceil(vis_h * sh / float(max(1, nh))))))
+            piece = portrait.crop((0, 0, sw, sy1)).resize((nw, vis_h), Image.LANCZOS).convert("RGBA")
+            layer.alpha_composite(piece, (ox, top_pad))
         else:
-            # 近方形立绘（如 1★ 支援机械小车）：完整居中放入右侧取景框
-            scale = min((art_w - 36) / max(1, src.width), (h - top_pad - 10) / max(1, src.height))
-            nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-            resized = src.resize((nw, nh), Image.LANCZOS)
+            # 近方形立绘（如 1★ 支援机械小车）：先缩放后转 RGBA
+            scale = min(4.0, min((art_w - 36) / max(1, sw), (h - top_pad - 10) / max(1, sh)))
+            nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
+            resized = portrait.resize((nw, nh), Image.LANCZOS).convert("RGBA")
             ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 14))
             oy = max(top_pad, (h - nh) // 2)
             layer.alpha_composite(resized, (ox, oy))
@@ -689,10 +732,7 @@ def _render_hero(op, assets: Assets) -> Image.Image:
     # 右侧立绘（半身展示 + 左/底渐隐融合；自动适配有无精二立绘）
     art_w = 500
     has_e2 = "e2" in (getattr(op, "elite", None) or {})
-    try:
-        portrait = assets.portrait(op.char_id, op.name, has_e2=has_e2)
-    except TypeError:
-        portrait = assets.portrait(op.char_id, op.name)
+    portrait = _fetch_portrait_compat(assets, op.char_id, op.name, has_e2=has_e2)
     if portrait is not None:
         cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=False)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
@@ -1275,7 +1315,8 @@ def _render_skills_card(op, width: int, assets: Assets, *, extra_h: int = 0) -> 
             if lv and (lv.sp_init or lv.sp_cost or lv.duration):
                 sp_txt = f"初{lv.sp_init or 0} / 耗{lv.sp_cost or 0}"
                 if lv.duration:
-                    sp_txt += f" / {lv.duration}s" if lv.duration.isdigit() else f" / {lv.duration}"
+                    dur_s = str(lv.duration)
+                    sp_txt += f" / {dur_s}s" if dur_s.isdigit() else f" / {dur_s}"
             else:
                 sp_txt = "—"
             d.text(
@@ -1764,7 +1805,8 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
     )
 
     footer_h = 40
-    total_h = (
+    total_h = min(
+        _MAX_CANVAS_H,
         MARGIN
         + hero.height
         + CARD_GAP
@@ -1772,8 +1814,9 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
         + (CARD_GAP + bot_h if bot_h else 0)
         + CARD_GAP
         + footer_h
-        + MARGIN
+        + MARGIN,
     )
+    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
 
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
@@ -1784,27 +1827,31 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
 
     ly = y
     for c in left_cards:
-        canvas.alpha_composite(c, (MARGIN, ly))
+        if ly < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ly))), (MARGIN, ly))
         ly += c.height + CARD_GAP
     ry = y
     rx_col = MARGIN + left_col_w + COL_GAP
     for c in right_cards:
-        canvas.alpha_composite(c, (rx_col, ry))
+        if ry < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ry))), (rx_col, ry))
         ry += c.height + CARD_GAP
     y += mid_h + CARD_GAP
 
     for c in bottom_cards:
-        canvas.alpha_composite(c, (MARGIN, y))
+        if y < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
         y += c.height + CARD_GAP
 
     # 页脚条
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    fy = total_h - MARGIN - footer_h
+    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
     ff = T.fonts().regular(12)
     left_note = note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 数值以游戏内为准"
-    d.text((MARGIN + 16, y + footer_h / 2), ellipsize(left_note, ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(left_note, ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
     if op.obtain:
         obt = f"获得方式：{op.obtain}" + (f"（{op.obtain_time}）" if op.obtain_time else "")
-        d.text((WIDTH - MARGIN - 16, y + footer_h / 2), ellipsize(obt, ff, 440), font=ff, fill=T.TEXT_DIM, anchor="rm")
+        d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(obt, ff, 440), font=ff, fill=T.TEXT_DIM, anchor="rm")
 
     return canvas.convert("RGB")
 
@@ -1812,9 +1859,10 @@ def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Imag
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
     """统一 PNG 导出接口：支持按 max_width 等比缩放，使用快压缩等级加速导出。"""
     out = img
-    if max_width and out.width > int(max_width):
-        ratio = int(max_width) / float(out.width)
-        out = out.resize((int(max_width), max(1, int(out.height * ratio))), Image.LANCZOS)
+    mw = int(max_width or 0)
+    if mw > 0 and out.width > mw:
+        ratio = mw / float(out.width)
+        out = out.resize((mw, max(1, int(out.height * ratio))), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
@@ -1850,10 +1898,7 @@ def _render_compact_hero(
     # 右侧立绘（自动适配精二大图与 1~3★ 无精二全身立绘）
     art_w = 420
     has_e2 = "e2" in (getattr(op, "elite", None) or {})
-    try:
-        portrait = assets.portrait(op.char_id, op.name, has_e2=has_e2)
-    except TypeError:
-        portrait = assets.portrait(op.char_id, op.name)
+    portrait = _fetch_portrait_compat(assets, op.char_id, op.name, has_e2=has_e2)
     if portrait is not None:
         cropped = _prepare_hero_portrait(portrait, op, art_w, h, assets=assets, compact=True)
         hero.alpha_composite(cropped, (INNER_W - art_w, 0))
@@ -2011,16 +2056,18 @@ def render_skill_card(
             if sk_ic is not None:
                 detail_card.alpha_composite(_roundify(_fit(sk_ic.convert("RGBA"), 46, 46), 10), (CARD_PAD, dy))
             tx = CARD_PAD + (58 if sk_ic is not None else 0)
-            dd.text((tx, dy + 2), sk.name, font=T.fonts().title(21), fill=T.TITLE, anchor="la")
-            s_open = f"技能 {sk_idx + 1} · 精英{sk.level}开放" if sk.level else f"技能 {sk_idx + 1} · 初始开放"
-            dd.text((tx, dy + 29), s_open, font=T.fonts().regular(12), fill=T.TEXT_FAINT, anchor="la")
             rx = INNER_W - CARD_PAD
             fp = T.fonts().medium(12)
             if sk.trigger_type:
                 w = _draw_pill_right(dd, rx, dy + 8, sk.trigger_type, T.GRAY_BG, T.GRAY_TX, fp, px=9, h=22)
                 rx -= w + 6
             if sk.sp_type:
-                _draw_pill_right(dd, rx, dy + 8, sk.sp_type, T.TEAL_BG, T.TEAL_TX, fp, px=9, h=22)
+                w = _draw_pill_right(dd, rx, dy + 8, sk.sp_type, T.TEAL_BG, T.TEAL_TX, fp, px=9, h=22)
+                rx -= w + 6
+            sk_title_max = max(120, rx - tx - 12)
+            dd.text((tx, dy + 2), ellipsize(sk.name, T.fonts().title(21), sk_title_max), font=T.fonts().title(21), fill=T.TITLE, anchor="la")
+            s_open = f"技能 {sk_idx + 1} · 精英{sk.level}开放" if sk.level else f"技能 {sk_idx + 1} · 初始开放"
+            dd.text((tx, dy + 29), ellipsize(s_open, T.fonts().regular(12), sk_title_max), font=T.fonts().regular(12), fill=T.TEXT_FAINT, anchor="la")
             dy += 56
 
         for k, title_s, lv, lines, rh in rows_data:
@@ -2092,20 +2139,23 @@ def render_skill_card(
 
     footer_h = 40
     body_h = sum(c.height for c in body_cards) + CARD_GAP * max(0, len(body_cards) - 1)
-    total_h = MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN
+    total_h = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN)
+    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
     y = MARGIN
     canvas.alpha_composite(hero, (MARGIN, y))
     y += hero.height + CARD_GAP
     for c in body_cards:
-        canvas.alpha_composite(c, (MARGIN, y))
+        if y < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
         y += c.height + CARD_GAP
 
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    fy = total_h - MARGIN - footer_h
+    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
     ff = T.fonts().regular(12)
-    d.text((MARGIN + 16, y + footer_h / 2), note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 技能专卡", font=ff, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, y + footer_h / 2), f"{op.name} · {sk0.name if single else f'全部 {len(selected)} 个技能'}", font=ff, fill=T.TEXT_DIM, anchor="rm")
+    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 技能专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {sk0.name if single else f'全部 {len(selected)} 个技能'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
     return canvas.convert("RGB")
 
 
@@ -2210,12 +2260,13 @@ def render_module_card(
             card, cd, CARD_PAD, cy, m.name, assets, size=46, radius=10, icon_id=getattr(m, "icon", "")
         )
         if has_mimg:
-            cd.text((CARD_PAD + 58, cy + 4), m.name, font=T.fonts().title(21), fill=T.TITLE, anchor="la")
+            m_max_w = INNER_W - CARD_PAD * 2 - 64
+            cd.text((CARD_PAD + 58, cy + 4), ellipsize(m.name, T.fonts().title(21), m_max_w), font=T.fonts().title(21), fill=T.TITLE, anchor="la")
             if sub_label:
-                cd.text((CARD_PAD + 58, cy + 31), sub_label, font=T.fonts().regular(12), fill=T.TEXT_FAINT, anchor="la")
+                cd.text((CARD_PAD + 58, cy + 31), ellipsize(sub_label, T.fonts().regular(12), m_max_w), font=T.fonts().regular(12), fill=T.TEXT_FAINT, anchor="la")
             cy += 56
         else:
-            cy += _card_header(cd, CARD_PAD, cy, m.name, accent, sub_label) + 16
+            cy += _card_header(cd, CARD_PAD, cy, ellipsize(m.name, T.fonts().title(20), 460), accent, ellipsize(sub_label, T.fonts().regular(12), 420)) + 16
 
         # 三级白值对比条
         col_gap = 12
@@ -2283,18 +2334,21 @@ def render_module_card(
 
     footer_h = 40
     body_h = sum(c.height for c in mod_cards) + CARD_GAP * max(0, len(mod_cards) - 1)
-    total_h = MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN
+    total_h = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN)
+    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
     y = MARGIN
     canvas.alpha_composite(hero, (MARGIN, y))
     y += hero.height + CARD_GAP
     for c in mod_cards:
-        canvas.alpha_composite(c, (MARGIN, y))
+        if y < content_bottom:
+            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
         y += c.height + CARD_GAP
 
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    fy = total_h - MARGIN - footer_h
+    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
     ff = T.fonts().regular(12)
-    d.text((MARGIN + 16, y + footer_h / 2), note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 模组专卡", font=ff, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, y + footer_h / 2), f"{op.name} · {m0.name if single else f'共 {len(selected)} 套模组'}", font=ff, fill=T.TEXT_DIM, anchor="rm")
+    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 模组专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {m0.name if single else f'共 {len(selected)} 套模组'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
     return canvas.convert("RGB")

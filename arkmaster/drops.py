@@ -25,6 +25,15 @@ from .data import item_alias
 
 BASE = "https://penguin-stats.cn/PenguinStats/api/v2"
 _LOG = logging.getLogger(__name__)
+_STALE_RETRY_BACKOFF = 300.0
+_VALID_SERVERS = frozenset({"CN", "US", "JP", "KR"})
+
+
+def _norm_server(server: str) -> str:
+    sv = str(server or "CN").strip().upper()
+    if sv not in _VALID_SERVERS:
+        raise ValueError(f"不支持的企鹅物流区服：{server!r}")
+    return sv
 
 # 关卡类型里不适合作为"刷材料推荐"的
 _EXCLUDE_STAGE_TYPES = {"TOWER", "CAMPAIGN", "CLOSED", "PERMANENT"}
@@ -38,17 +47,40 @@ class Penguin:
         self.cache_dir = cache_dir
         self.ttl = ttl
         self._lock = threading.Lock()
-        self._stages: Optional[List[Dict[str, Any]]] = None
-        self._stages_ts: float = 0.0
-        self._matrix: Optional[List[Dict[str, Any]]] = None
-        self._matrix_ts: float = 0.0
+        self._stages: Dict[str, List[Dict[str, Any]]] = {}
+        self._stages_ts: Dict[str, float] = {}
+        self._matrix: Dict[str, List[Dict[str, Any]]] = {}
+        self._matrix_ts: Dict[str, float] = {}
         self._items: Optional[List[Dict[str, Any]]] = None
         self._items_ts: float = 0.0
-        self._by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._by_key: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
         self._inflight: Dict[str, threading.Event] = {}
         self._stale_hits: int = 0
+        self._tls = threading.local()
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+
+    def _mark_stale(self) -> None:
+        with self._lock:
+            self._stale_hits += 1
+        self._tls.stale_hits = int(getattr(self._tls, "stale_hits", 0)) + 1
+
+    def thread_stale_hits(self) -> int:
+        return int(getattr(self._tls, "stale_hits", 0))
+
+    def _stale_mem_ts(self) -> float:
+        return time.time() - max(0.0, float(self.ttl) - _STALE_RETRY_BACKOFF)
+
+    @staticmethod
+    def _valid_payload(name: str, data: Any) -> Optional[List[Dict[str, Any]]]:
+        """校验企鹅物流响应形状并归一化为非空 dict 列表，防止 HTTP 200 空包/错结构投毒覆盖缓存。"""
+        raw = data
+        if name.startswith("matrix") and isinstance(raw, dict):
+            raw = raw.get("matrix") or raw.get("data")
+        if not isinstance(raw, list) or not raw:
+            return None
+        rows = [row for row in raw if isinstance(row, dict)]
+        return rows if rows else None
 
     # ------------------------------------------------------------ 缓存
     def _path(self, name: str) -> Optional[str]:
@@ -74,14 +106,22 @@ class Penguin:
             return
         try:
             net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("企鹅物流缓存写入失败（%s）：%s", name, exc)
 
-    def _get(self, name: str, url: str, refresh: bool = False) -> Any:
+    def _get(
+        self,
+        name: str,
+        url: str,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
         if not refresh:
-            hit = self._read(name)
+            hit = self._valid_payload(name, self._read(name))
             if hit is not None:
-                return hit
+                return hit, False
         # Single-flight：缓存过期瞬间并发只放行一个线程去拉大 JSON，其余等待复用结果
         wait_ev: Optional[threading.Event] = None
         owner_ev: Optional[threading.Event] = None
@@ -93,83 +133,137 @@ class Penguin:
                 owner_ev = threading.Event()
                 self._inflight[name] = owner_ev
         if wait_ev is not None:
-            wait_ev.wait(timeout=35.0)
-            hit = self._read(name, allow_stale=True)
+            wait_s = 35.0
+            if deadline is not None:
+                wait_s = max(0.2, min(wait_s, deadline - time.monotonic()))
+            wait_ev.wait(timeout=wait_s)
+            hit = self._valid_payload(name, self._read(name))
             if hit is not None:
-                return hit
-            # 前一个请求失败，兜底自行拉一次
-            return self._get_direct(name, url)
+                return hit, False
+            stale = self._valid_payload(name, self._read(name, allow_stale=True))
+            if stale is not None:
+                self._mark_stale()
+                return stale, True
+            if deadline is not None and time.monotonic() >= deadline - 0.5:
+                raise TimeoutError(f"企鹅物流 {name} 等待单飞超时")
+            # 前一个请求失败且预算仍有余量，兜底自行拉一次
+            return self._get_direct(name, url, deadline=deadline, retries=retries)
         try:
             if not refresh:
-                hit = self._read(name)
+                hit = self._valid_payload(name, self._read(name))
                 if hit is not None:
-                    return hit
-            return self._get_direct(name, url)
+                    return hit, False
+            return self._get_direct(name, url, deadline=deadline, retries=retries)
         finally:
             with self._lock:
-                self._inflight.pop(name, None)
+                if self._inflight.get(name) is owner_ev:
+                    self._inflight.pop(name, None)
             if owner_ev is not None:
                 owner_ev.set()
 
-    def _get_direct(self, name: str, url: str) -> Any:
+    def _get_direct(
+        self,
+        name: str,
+        url: str,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
         try:
-            data = net.fetch_json(url, timeout=30)
+            data = net.fetch_json(url, timeout=30, retries=retries, deadline=eff_deadline)
+            rows = self._valid_payload(name, data)
+            if rows is None:
+                raise RuntimeError(f"企鹅物流 {name} 返回空或异常结构")
         except Exception as exc:
-            stale = self._read(name, allow_stale=True)
+            stale = self._valid_payload(name, self._read(name, allow_stale=True))
             if stale is not None:
-                self._stale_hits += 1
+                self._mark_stale()
                 _LOG.warning("企鹅物流 %s 拉取失败，降级使用旧缓存：%s", name, exc)
-                return stale
+                return stale, True
             raise
         self._write(name, data)
-        return data
+        return rows, False
 
     # ------------------------------------------------------------ 数据
-    def stages(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
+    def stages(
+        self,
+        server: str = "CN",
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> List[Dict[str, Any]]:
+        server = _norm_server(server)
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._stages is not None and now - self._stages_ts <= self.ttl:
-                    return self._stages
-        data = self._get(
-            f"stages_{server}", f"{BASE}/stages?server={server}", refresh
+                cached = self._stages.get(server)
+                if cached is not None and now - self._stages_ts.get(server, 0.0) <= self.ttl:
+                    return cached
+        rows, used_stale = self._get(
+            f"stages_{server}",
+            f"{BASE}/stages?server={server}",
+            refresh,
+            deadline=deadline,
+            retries=retries,
         )
         with self._lock:
-            self._stages = data if isinstance(data, list) else []
-            self._stages_ts = time.time()
-            return self._stages
+            self._stages[server] = rows
+            self._stages_ts[server] = self._stale_mem_ts() if used_stale else time.time()
+            return rows
 
-    def matrix(self, server: str = "CN", refresh: bool = False) -> List[Dict[str, Any]]:
+    def matrix(
+        self,
+        server: str = "CN",
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> List[Dict[str, Any]]:
+        server = _norm_server(server)
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._matrix is not None and now - self._matrix_ts <= self.ttl:
-                    return self._matrix
-        data = self._get(
+                cached = self._matrix.get(server)
+                if cached is not None and now - self._matrix_ts.get(server, 0.0) <= self.ttl:
+                    return cached
+        rows, used_stale = self._get(
             f"matrix_{server}",
             f"{BASE}/result/matrix?server={server}&show_closed_zones=false",
             refresh,
+            deadline=deadline,
+            retries=retries,
         )
-        # 服务端把矩阵包在 {"matrix": [...]} 里
-        if isinstance(data, dict):
-            data = data.get("matrix") or data.get("data") or []
         with self._lock:
-            self._matrix = data if isinstance(data, list) else []
-            self._matrix_ts = time.time()
-            # 倒排索引依赖 _matrix，重拉后必须失效，否则推荐停留在旧快照
-            self._by_key = {}
-            return self._matrix
+            self._matrix[server] = rows
+            self._matrix_ts[server] = self._stale_mem_ts() if used_stale else time.time()
+            # 倒排索引依赖对应 server 的 matrix，重拉后仅失效该 server 索引
+            self._by_key.pop(server, None)
+            return rows
 
-    def items(self, refresh: bool = False) -> List[Dict[str, Any]]:
+    def items(
+        self,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> List[Dict[str, Any]]:
         now = time.time()
         if not refresh:
             with self._lock:
                 if self._items is not None and now - self._items_ts <= self.ttl:
                     return self._items
-        data = self._get("items", f"{BASE}/items", refresh)
+        rows, used_stale = self._get(
+            "items",
+            f"{BASE}/items",
+            refresh,
+            deadline=deadline,
+            retries=retries,
+        )
         with self._lock:
-            self._items = data if isinstance(data, list) else []
-            self._items_ts = time.time()
+            self._items = rows
+            self._items_ts = self._stale_mem_ts() if used_stale else time.time()
             return self._items
 
     # ------------------------------------------------------------ 索引
@@ -215,14 +309,17 @@ class Penguin:
 
     # ------------------------------------------------------------ 掉率
     def _matrix_index(self, server: str = "CN") -> Dict[Tuple[str, str], Dict[str, Any]]:
-        if self._by_key:
-            return self._by_key
+        server = _norm_server(server)
+        with self._lock:
+            existing = self._by_key.get(server)
+            if existing:
+                return existing
         idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for row in self.matrix(server):
             key = (row.get("stageId", ""), str(row.get("itemId", "")))
             idx[key] = row
         with self._lock:
-            self._by_key = idx
+            self._by_key[server] = idx
         return idx
 
     @staticmethod

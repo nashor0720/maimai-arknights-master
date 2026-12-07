@@ -1,15 +1,16 @@
-"""从明日方舟「公开招募」界面截图里读出已选的标签。
+"""从明日方舟「公开招募」界面截图里读出当前 5 个候选标签（无论是否被勾选）。
 
 宿主环境里没有可用的 OCR 引擎（cv2 / paddleocr / rapidocr / tesseract 全都没有），
 所以这里不做文字识别，而是做**字形模板匹配**：
 
-1. 用亮度阈值找出界面里那些深色按钮（职业需求那一排，深灰底白字）；
-2. 抠出按钮里的白色文字，按高度归一化成二值图；
-3. 把候选标签用 Noto Sans SC 渲染成同样高度的二值图，和抠出来的字逐一比对；
-4. 取归一化互相关最高、且与次优有明显差距的那个标签。
+1. 对未勾选按钮（深灰底白字 / 深灰底金字），用局部亮度对比度与金色掩码抠出亮字；
+2. 对已勾选按钮（亮蓝底白字 / 资深与高资的亮黄底深黑字），按按钮饱和底色定位按钮区域，
+   分别用红通道差异（蓝底白字）和反色暗字阈值（黄底黑字）抠出文字，避免受面板白底光晕干扰；
+3. 把抠出来的字按高度归一化成二值图，与 Noto Sans SC 渲染的候选标签模板逐一做归一化互相关；
+4. 取相关系数最高、且与次优有明显差距的那个标签。
 
 明日方舟的中文用的是 Source Han Sans，与 Noto Sans SC 同源，字形几乎一致，
-所以这条路子在 720p / 1080p / 手机截图缩放下都稳。
+所以这条路子在 720p / 1080p / 平板 / 手机截图缩放与勾选高亮下都稳。
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ try:
     import numpy as np
 except ImportError:  # pragma: no cover - 缺包保护：避免顶层硬导入拖垮整个插件加载
     np = None  # type: ignore[assignment]
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 from . import theme as T
 from .recruit import TAGS
@@ -74,6 +75,8 @@ _NORM_H = 40          # 文字归一化后的高度
 _MIN_SCORE = 0.45     # 最佳匹配的最低相关系数
 _MIN_MARGIN = 0.10    # 与次优的最小差距（区分标签主要靠这个，不靠绝对分）
 _WIDTH_TOL = 0.24     # 已废弃：改为按字数拉伸比对
+_MAX_IMAGE_BYTES = 12 * 1024 * 1024   # 单张待识别原图字节上限（与入口 8MB 构成双重兜底）
+_MAX_IMAGE_PIXELS = 40_000_000        # 40MP 像素上限，防止超大 PNG/JPEG 解压炸弹 OOM
 
 _SCAN_LOCK = threading.Lock()
 _TEMPLATES: Dict[str, Any] = {}
@@ -340,12 +343,21 @@ def _strip_frame(crop: np.ndarray) -> np.ndarray:
     return out
 
 
-def _text_mask(crop: np.ndarray, inset: int) -> Optional[np.ndarray]:
-    """裁剪按钮内的白字（`crop` 已经是「深底上的亮字」布尔图）。"""
+def _text_mask_box(
+    crop: np.ndarray,
+    inset_x: int,
+    inset_y: int,
+    *,
+    strip_frame: bool = False,
+) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
+    """裁剪按钮内的文字二值图并返回 ``(文字掩码, 相对 crop 的紧边界框)``。"""
     if crop.size == 0:
         return None
-    inset = max(0, min(inset, min(crop.shape) // 6))
-    inner = crop[inset : crop.shape[0] - inset, inset : crop.shape[1] - inset]
+    src = _strip_frame(crop) if strip_frame else crop
+    h, w = src.shape
+    ix = max(0, min(inset_x, w // 6))
+    iy = max(0, min(inset_y, h // 6))
+    inner = src[iy : h - iy, ix : w - ix]
     if inner.size == 0 or inner.sum() < 24:
         return None
     ys, xs = np.nonzero(inner)
@@ -353,13 +365,176 @@ def _text_mask(crop: np.ndarray, inset: int) -> Optional[np.ndarray]:
     x0, x1 = int(xs.min()), int(xs.max()) + 1
     if y1 - y0 < 6:
         return None
-    return inner[y0:y1, x0:x1]
+    return inner[y0:y1, x0:x1], (ix + x0, iy + y0, ix + x1, iy + y1)
+
+
+def _text_mask(crop: np.ndarray, inset: int) -> Optional[np.ndarray]:
+    """裁剪按钮内的白字（`crop` 已经是「前景文字」布尔图）。"""
+    res = _text_mask_box(crop, inset, inset)
+    return res[0] if res is not None else None
+
+
+def _match_variants(
+    variants: Sequence[np.ndarray],
+    names: Sequence[str],
+    *,
+    inset_x: int,
+    inset_y: int,
+    strip_frame: bool = False,
+) -> Tuple[float, str, float, float, Optional[Tuple[int, int, int, int]]]:
+    """对同一候选区域的多组二值掩码做模板匹配，返回最优命中详情。"""
+    best_score, best_name, second = -1.0, "", 0.0
+    best_probe_ratio = 0.0
+    best_local_box: Optional[Tuple[int, int, int, int]] = None
+    for variant in variants:
+        res = _text_mask_box(variant, inset_x, inset_y, strip_frame=strip_frame)
+        if res is None:
+            continue
+        mask, local_box = res
+        probe = _normalize(mask)
+        if probe.shape[1] < 12:
+            continue
+        # 把探测图拉伸到「候选标签的字数宽度」再比对：
+        # 字数对得上的那个候选几乎不需要形变，得分会明显高于其它候选。
+        probe_ratio = probe.shape[1] / max(1, probe.shape[0])
+        scored: List[Tuple[float, str]] = []
+        for name in names:
+            cells = len(name)
+            if abs(probe_ratio - cells * 1.12) > cells * 0.42:
+                continue
+            stretch = max(8, int(round(_NORM_H * cells * 1.06)))
+            scored.append((_correlate(_stretch(probe, stretch), _stretch(template(name), stretch)), name))
+        if not scored:
+            continue
+        scored.sort(reverse=True)
+        score, name = scored[0]
+        runner_up = scored[1][0] if len(scored) > 1 else 0.0
+        if score > best_score:
+            best_score, best_name, second = score, name, runner_up
+            best_probe_ratio = probe_ratio
+            best_local_box = local_box
+    return best_score, best_name, second, best_probe_ratio, best_local_box
+
+
+def _scan_selected_buttons(
+    color_mask: np.ndarray,
+    *,
+    kind: str,
+    raw: np.ndarray,
+    local_mean: np.ndarray,
+    red: np.ndarray,
+    names: Sequence[str],
+    found: Dict[str, float],
+    found_boxes: Dict[str, Tuple[int, int, int, int]],
+    found_colored: Dict[str, bool],
+    uncertain: Dict[str, float],
+    debug: bool = False,
+) -> None:
+    """识别已被勾选高亮的标签按钮：
+
+    - ``kind == "yellow"``：已勾选的「高级资深干员 / 资深干员」（亮黄底 + 深黑字，极性与常规按钮相反）；
+    - ``kind == "blue"``：已勾选的普通标签（亮蓝底 + 白字，借助红通道高对比度避免受外侧白底光晕干扰）。
+    """
+    if not color_mask.any():
+        return
+    height, width = raw.shape
+    # 轻微膨胀桥接可能被致密字形切开的底色（约 0.2% 尺寸，远小于相邻按钮 1.7% 的间距）
+    dilated = _dilate(
+        color_mask,
+        rx=max(1, int(width * 0.002)),
+        ry=max(1, int(height * 0.002)),
+    )
+    for comp in _components(dilated):
+        cx0, cy0, cx1, cy1 = comp
+        cw, ch = cx1 - cx0, cy1 - cy0
+        if ch < height * 0.024 or ch > height * 0.35:
+            continue
+        if cw < width * 0.04 or cw > width * 0.35:
+            continue
+        if cw / max(1, ch) < 1.75 or cw / max(1, ch) > 6.2:
+            continue
+
+        # 退回原始颜色像素的紧边界，剔除膨胀带来的外部 1~2px 面板边
+        sub_mask = color_mask[cy0:cy1, cx0:cx1]
+        ys, xs = np.nonzero(sub_mask)
+        if xs.size == 0:
+            continue
+        x0, x1 = cx0 + int(xs.min()), cx0 + int(xs.max()) + 1
+        y0, y1 = cy0 + int(ys.min()), cy0 + int(ys.max()) + 1
+        bw, bh = x1 - x0, y1 - y0
+        if bh < height * 0.024 or bw < width * 0.04:
+            continue
+        ar = bw / max(1, bh)
+        # 真实公招标签按钮宽高比约 3.1~3.2；1.8 下限可自然滤掉上方 3★~6★ 方形角标（~1.7）
+        if ar < 1.8 or ar > 6.0:
+            continue
+        btn_mask = color_mask[y0:y1, x0:x1]
+        # 实心底色按钮覆盖率通常 60%~92%；未勾选金字按钮仅 9%~15%，自然区分不误入
+        if float(btn_mask.mean()) < 0.45:
+            continue
+
+        crop_raw = raw[y0:y1, x0:x1]
+        crop_lm = local_mean[y0:y1, x0:x1]
+        if kind == "yellow":
+            bg_med = float(np.median(crop_raw[btn_mask]))
+            variants = (
+                crop_raw < bg_med - max(35.0, bg_med * 0.24),
+                crop_raw < bg_med - max(55.0, bg_med * 0.36),
+                (crop_lm - crop_raw > 26.0) & (crop_raw < bg_med * 0.78),
+                (~btn_mask) & (crop_raw < bg_med * 0.72),
+            )
+        else:
+            crop_red = red[y0:y1, x0:x1].astype(np.float64)
+            bg_r = float(np.median(crop_red[btn_mask]))
+            bg_g = float(np.median(crop_raw[btn_mask]))
+            variants = (
+                (crop_red - bg_r > max(42.0, (255.0 - bg_r) * 0.22)) & (crop_raw > bg_g + 18.0),
+                (crop_red - bg_r > max(68.0, (255.0 - bg_r) * 0.36)) & (crop_raw > bg_g + 28.0),
+                (crop_raw - crop_lm > 22.0) & (crop_raw > bg_g + 18.0),
+                (~btn_mask) & (crop_raw > bg_g + 35.0),
+            )
+
+        # 6 字「高级资深干员」左右留白极窄（平板端仅 ~3% 按钮宽），横向内缩必须克制
+        inset_x = max(1, int(bw * 0.025))
+        inset_y = max(2, int(bh * 0.10))
+        best_score, best_name, second, best_probe_ratio, local_box = _match_variants(
+            variants,
+            names,
+            inset_x=inset_x,
+            inset_y=inset_y,
+            strip_frame=True,
+        )
+        if best_score < _MIN_SCORE or best_score - second < _MIN_MARGIN:
+            if best_name and best_score >= 0.36 and best_score - second >= 0.04:
+                cand_tag = UI_LABELS[best_name]
+                uncertain[cand_tag] = max(uncertain.get(cand_tag, 0.0), best_score)
+            if debug:
+                print(
+                    f"  [skip:{kind}] {(x0, y0, x1, y1)} r={best_probe_ratio:.2f} "
+                    f"best={best_name}:{best_score:.3f} second={second:.3f}"
+                )
+            continue
+        tag = UI_LABELS[best_name]
+        text_box = (
+            (x0 + local_box[0], y0 + local_box[1], x0 + local_box[2], y0 + local_box[3])
+            if local_box is not None
+            else (x0, y0, x1, y1)
+        )
+        if best_score >= found.get(tag, -1.0):
+            found[tag] = best_score
+            found_boxes[tag] = text_box
+            found_colored[tag] = True
+        if debug:
+            print(
+                f"  [hit :{kind}] {best_name} -> {tag}  score={best_score:.3f} "
+                f"margin={best_score - second:.3f} box={text_box}"
+            )
 
 
 def _cache_key(source: bytes | str | Image.Image) -> Optional[str]:
     """同一条消息里 has_recruit_ui + recruit_scan_card 会各调一次，用这个做去重键。"""
     if isinstance(source, bytes):
-        return "b:" + hashlib.sha1(source).hexdigest()
+        return "b:" + hashlib.sha1(source, usedforsecurity=False).hexdigest()
     if isinstance(source, str):
         try:
             stat = os.stat(source)
@@ -389,7 +564,12 @@ def read_tags_detail(
                 _DETAIL_CACHE.move_to_end(key)
                 tags, uncertain, ui_ok = _DETAIL_CACHE[key]
                 return list(tags), list(uncertain), ui_ok
-    tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
+    try:
+        tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
+    except (ScanError, ScanUnavailable):
+        raise
+    except RuntimeError as exc:
+        raise ScanUnavailable(str(exc)) from exc
     if key is not None:
         with _SCAN_LOCK:
             _DETAIL_CACHE[key] = (list(tags), list(uncertain), ui_ok)
@@ -413,19 +593,38 @@ def _read_tags_uncached(
     source: bytes | str | Image.Image, debug: bool = False
 ) -> Tuple[List[str], List[str], bool]:
     try:
+        if isinstance(source, bytes) and len(source) > _MAX_IMAGE_BYTES:
+            raise ScanError(f"图片体积过大（{len(source) // (1024 * 1024)} MB）")
         if isinstance(source, Image.Image):
-            im = source
-        elif isinstance(source, bytes):
-            im = Image.open(io.BytesIO(source))
+            w, h = source.size
+            if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS:
+                raise ScanError(f"图片分辨率过大（{w}x{h}）")
+            # 不关闭也不原地修改调用方传入的 Image 对象
+            transposed = ImageOps.exif_transpose(source)
+            im = transposed.convert("RGB")
         else:
-            im = Image.open(source)
-        im = im.convert("RGB")
+            opened_src = io.BytesIO(source) if isinstance(source, bytes) else source
+            with Image.open(opened_src) as opened:
+                w, h = opened.size
+                if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS:
+                    raise ScanError(f"图片分辨率过大（{w}x{h}）")
+                # JPEG 场景先按目标边长草图降采样，避免整张 4K/8K 图全分辨率解码后再缩小
+                try:
+                    opened.draft("RGB", (1600, 1600))
+                except Exception:
+                    pass
+                transposed = ImageOps.exif_transpose(opened)
+                im = transposed.convert("RGB")
         # 手机原图动辄 4K，先缩到长边 1600 再识别：匹配本身对缩放不敏感
         # （960/1280/1920/2560 宽都实测过），这样钩子里的耗时稳定在 0.3s 以内。
         if max(im.size) > 1600:
             ratio = 1600 / float(max(im.size))
             im = im.resize((max(1, int(im.width * ratio)), max(1, int(im.height * ratio))),
                            Image.LANCZOS)
+    except ScanError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ScanError(f"图片分辨率过大：{exc}") from exc
     except Exception as exc:  # noqa: BLE001 - 交给调用方统一提示
         raise ScanError(f"图片读不出来：{exc}") from exc
 
@@ -435,10 +634,11 @@ def _read_tags_uncached(
     names = list(UI_LABELS)
     found: Dict[str, float] = {}
     found_boxes: Dict[str, Tuple[int, int, int, int]] = {}
+    found_colored: Dict[str, bool] = {}
     uncertain: Dict[str, float] = {}
 
-    # 版式初筛特征：插件自己渲染的浅色结果卡片（白/灰白底）高亮度像素占比 > 50%，
-    # 而明日方舟游戏内公开招募界面整体偏深灰（按钮为深灰/深蓝/黑金），据此可避免把自家卡片误当截图。
+    # 版式初筛特征：插件自己渲染的浅色结果卡片（白/灰白底）高亮度像素占比 > 70%，
+    # 而明日方舟游戏内公开招募界面整体偏深灰（全屏 ~30%，裁剪标签区 ~45%），据此避免把自家卡片误当截图。
     bright_ratio = float((raw > 225).mean())
 
     # 局部对比度二值化：比周围亮一截的像素算「字」，这样深底白字和
@@ -447,20 +647,53 @@ def _read_tags_uncached(
     local_mean = _box_mean(raw, radius)
     plain = (raw - local_mean > 32) & (raw > 120)
 
-    # 被选中的标签按钮是「金色描边 + 网格纹理 + 金字」，纹理会把 plain 打满噪点，
-    # 所以再来一份先中值滤波（抹掉小圆点纹理）再二值化的掩码。
+    # 未勾选的高星标签（资深干员 / 高级资深干员）是「深灰底 + 金色网点纹理 + 金字」，
+    # 纹理会把 plain 打满噪点，所以再来一份先中值滤波（抹掉小圆点纹理）再二值化的掩码。
     smooth_src = np.asarray(gray_img.filter(ImageFilter.MedianFilter(5)), dtype=np.float64)
     smooth_mean = _box_mean(smooth_src, radius)
     smooth = (smooth_src - smooth_mean > 26) & (smooth_src > 150)
 
-    # 被选中的标签按钮还有第三种样子：金黄色文字。白字在 RGB 三通道都亮，
-    # 金字是「红绿高、蓝低」，用色差单独抠一份，专治描边框把整行连成一片。
+    # 颜色通道掩码：
+    # - gold：未勾选高星标签的金黄色文字（红绿高、蓝低，比例约束防暖色护眼模式把灰阴影误当金色）；
+    # - yellow_btn：已被勾选的高星标签实心亮黄底（此时文字反色为深黑字，必须单独走暗字提取）；
+    # - blue_btn：已被勾选的普通标签实心亮蓝底（白字在红通道对比度 >200，且与外侧面板白底完全隔离）。
     rgb = np.asarray(im, dtype=np.int16)
     red, green, blue = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    gold = (red > 150) & (green > 110) & (blue < 120) & (red - blue > 60)
+    gold = (red > 150) & (green > 110) & (blue < 120) & (red - blue > 60) & (blue < red * 0.65)
+    yellow_btn = (red > 125) & (green > 100) & (red - blue > 65) & (green - blue > 45) & (blue < red * 0.65)
+    blue_btn = (blue > 95) & (green > 65) & (blue - red > 60) & (green - red > 35) & (red < blue * 0.55)
 
-    if not plain.any() and not smooth.any() and not gold.any():
+    if not plain.any() and not smooth.any() and not gold.any() and not yellow_btn.any() and not blue_btn.any():
         return [], [], False
+
+    # 先跑已勾选的亮黄底（暗字）与亮蓝底（白字）按钮，避免高星反色漏检或蓝底与面板光晕粘连
+    _scan_selected_buttons(
+        yellow_btn,
+        kind="yellow",
+        raw=raw,
+        local_mean=local_mean,
+        red=red,
+        names=names,
+        found=found,
+        found_boxes=found_boxes,
+        found_colored=found_colored,
+        uncertain=uncertain,
+        debug=debug,
+    )
+    _scan_selected_buttons(
+        blue_btn,
+        kind="blue",
+        raw=raw,
+        local_mean=local_mean,
+        red=red,
+        names=names,
+        found=found,
+        found_boxes=found_boxes,
+        found_colored=found_colored,
+        uncertain=uncertain,
+        debug=debug,
+    )
+
     detect = plain | smooth
     # 同一行的字粘成一个整体，按钮之间的空隙保持分离
     blobs = _dilate(detect, rx=max(4, int(width * 0.006)), ry=max(2, int(height * 0.004)))
@@ -468,7 +701,7 @@ def _read_tags_uncached(
     for box in _components(blobs):
         x0, y0, x1, y1 = box
         bw, bh = x1 - x0, y1 - y0
-        if bh < height * 0.015 or bh > height * 0.105:
+        if bh < height * 0.015 or bh > height * 0.20:
             continue
         # 放宽到 0.6W：一行里多个按钮被描边框连成一片时先留进来，下面再切开
         if bw < width * 0.02 or bw > width * 0.60:
@@ -485,60 +718,40 @@ def _read_tags_uncached(
         else:
             segs = []
         segs.append(box)
-        # 被选中而高亮的标签：按钮整体是一圈金色描边 + 网格纹理，
-        # 连通域会连同边框一起给出（宽高比偏矮，怎么匹配都不像字），
-        # 所以额外用「金黄色像素」再箍一个只含文字的分段。
+        # 未勾选高星标签按钮带金色描边 + 网点纹理，连通域有时连同边框一起给出，
+        # 额外用「金黄色像素」再箍一个只含文字的分段。
         gold_seg = _gold_segment(gold, box)
         if gold_seg is not None and gold_seg not in segs:
             segs.append(gold_seg)
         for seg in segs:
             sx0, sy0, sx1, sy1 = seg
             sw, sh = sx1 - sx0, sy1 - sy0
-            if sw < width * 0.02 or sw > width * 0.24:
+            if sw < width * 0.02 or sw > width * 0.28:
                 continue
             if sw / max(1, sh) < 1.2 or sw / max(1, sh) > 9.0:
                 continue
 
-            # 四种掩码各试一遍，取分更高者：
-            # plain  → 普通深底白字按钮
-            # smooth → 被选中标签的金色按钮（先抹掉网格纹理）
-            # 另外两种直接按绝对亮度取亮字（只在裁剪块内算，不影响前景检测）
+            # 多组掩码各试一遍，取分更高者：
+            # plain / smooth → 深底亮字与去网点金字
+            # 绝对亮度 + 块内自适应中值偏移 → 兼容低亮度/偏暗截图
             crop_raw = raw[sy0:sy1, sx0:sx1]
             crop_smooth = smooth_src[sy0:sy1, sx0:sx1]
+            crop_adapt = crop_raw > float(np.median(crop_raw)) + 42.0
             variants = (
                 plain[sy0:sy1, sx0:sx1],
                 smooth[sy0:sy1, sx0:sx1],
                 crop_raw > 165,
                 crop_smooth > 170,
+                crop_adapt,
                 gold[sy0:sy1, sx0:sx1],
             )
-            best_score, best_name, second = -1.0, "", 0.0
-            best_probe_ratio = 0.0
-            for variant in variants:
-                mask = _text_mask(variant, inset=int(sh * 0.14))
-                if mask is None:
-                    continue
-                probe = _normalize(mask)
-                if probe.shape[1] < 12:
-                    continue
-                # 把探测图拉伸到「候选标签的字数宽度」再比对：
-                # 字数对得上的那个候选几乎不需要形变，得分会明显高于其它候选。
-                probe_ratio = probe.shape[1] / max(1, probe.shape[0])
-                scored: List[Tuple[float, str]] = []
-                for name in names:
-                    cells = len(name)
-                    if abs(probe_ratio - cells * 1.12) > cells * 0.42:
-                        continue
-                    stretch = max(8, int(round(_NORM_H * cells * 1.06)))
-                    scored.append((_correlate(_stretch(probe, stretch), _stretch(template(name), stretch)), name))
-                if not scored:
-                    continue
-                scored.sort(reverse=True)
-                score, name = scored[0]
-                runner_up = scored[1][0] if len(scored) > 1 else 0.0
-                if score > best_score:
-                    best_score, best_name, second = score, name, runner_up
-                    best_probe_ratio = probe_ratio
+            inset = int(sh * 0.14)
+            best_score, best_name, second, best_probe_ratio, local_box = _match_variants(
+                variants,
+                names,
+                inset_x=inset,
+                inset_y=inset,
+            )
 
             if best_score < _MIN_SCORE or best_score - second < _MIN_MARGIN:
                 if best_name and best_score >= 0.36 and best_score - second >= 0.04:
@@ -548,12 +761,22 @@ def _read_tags_uncached(
                     print(f"  [skip] {seg} r={best_probe_ratio:.2f} best={best_name}:{best_score:.3f} second={second:.3f}")
                 continue
             tag = UI_LABELS[best_name]
+            text_box = (
+                (sx0 + local_box[0], sy0 + local_box[1], sx0 + local_box[2], sy0 + local_box[3])
+                if local_box is not None
+                else seg
+            )
             if best_score >= found.get(tag, -1.0):
                 found[tag] = best_score
-                found_boxes[tag] = seg
+                found_boxes[tag] = text_box
+                found_colored[tag] = False
             if debug:
-                print(f"  [hit ] {best_name} -> {tag}  score={best_score:.3f} margin={best_score - second:.3f} box={seg}")
+                print(f"  [hit ] {best_name} -> {tag}  score={best_score:.3f} margin={best_score - second:.3f} box={text_box}")
 
+    # 游戏内公招界面单次至多存在 5 个标签，若噪声导致命中超过 5 个则按置信度仅保留前 5 个
+    if len(found) > 5:
+        top5 = set(sorted(found, key=lambda t: -found[t])[:5])
+        found = {t: s for t, s in found.items() if t in top5}
     order = {t: i for i, t in enumerate(TAGS)}
     tags_out = sorted(found, key=lambda t: order.get(t, 99))
     uncertain_out = [
@@ -561,21 +784,23 @@ def _read_tags_uncached(
     ][:3]
 
     # 版式校验：
-    # 1) 浅色背景卡片（如插件自己渲染的白底公招结果卡，bright_ratio > 0.48）绝不当作游戏内公招截图；
-    # 2) 至少命中 2 个标签，且若只有 2 个标签时它们必须处在相近高度与同一水平行（模拟真实按钮排列）且按钮底色偏暗。
+    # 1) 浅色背景卡片（如插件自己渲染的白底公招结果卡，bright_ratio >= 0.71）绝不当作游戏内公招截图；
+    # 2) 至少命中 2 个标签，且若只有 2 个标签时它们必须处在相近高度与同一水平行，且按钮底色偏暗或为已勾选彩底。
     ui_ok = False
-    if len(tags_out) >= 2 and bright_ratio <= 0.48:
+    if len(tags_out) >= 2 and bright_ratio <= 0.56:
         boxes = [found_boxes[t] for t in tags_out if t in found_boxes]
         if len(tags_out) >= 3:
             ui_ok = True
         elif len(boxes) == 2:
+            t1, t2 = tags_out[0], tags_out[1]
             b1, b2 = boxes
             h1, h2 = max(1, b1[3] - b1[1]), max(1, b2[3] - b2[1])
             cy1, cy2 = (b1[1] + b1[3]) * 0.5, (b2[1] + b2[3]) * 0.5
             same_row = abs(cy1 - cy2) <= max(h1, h2) * 0.8 and min(h1, h2) / max(h1, h2) >= 0.65
-            # 抽查按钮局部背景是否偏暗（排除白底文字误认）
+            # 抽查按钮局部背景是否偏暗，或属于已勾选的亮蓝/亮黄按钮（排除白底文字误认）
             bg_med = float(np.median(raw[b1[1]:b1[3], b1[0]:b1[2]]))
-            ui_ok = same_row and bg_med < 175.0
+            valid_bg = bg_med < 175.0 or found_colored.get(t1, False) or found_colored.get(t2, False)
+            ui_ok = same_row and valid_bg
     return tags_out, uncertain_out, ui_ok
 
 

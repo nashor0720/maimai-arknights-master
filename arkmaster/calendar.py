@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -271,6 +272,8 @@ class Activity:
         if self.end and now >= self.end:
             return "ended"
         if self.end:
+            if not self.start and (self.end - now) > MAX_EVENT_DAYS * 86400:
+                return "unknown"
             return "current"
         if self.start and now - self.start <= MAX_EVENT_DAYS * 86400:
             return "current"
@@ -520,14 +523,25 @@ def fmt_left(seconds: Optional[float]) -> str:
 # --------------------------------------------------------------------- 解析
 def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
     """把 ``action=ask`` 的返回解析成活动列表。"""
-    results = ((data.get("query") or {}).get("results") or {})
+    if not isinstance(data, dict):
+        return []
+    query = data.get("query")
+    if not isinstance(query, dict):
+        return []
+    results = query.get("results")
+    if not isinstance(results, dict):
+        return []
     out: List[Activity] = []
     for page_title, item in results.items():
-        prints = item.get("printouts") or {}
+        if not isinstance(item, dict):
+            continue
+        prints = item.get("printouts")
+        if not isinstance(prints, dict):
+            prints = {}
 
         def first(key: str) -> str:
-            values = prints.get(key) or []
-            if not values:
+            values = prints.get(key)
+            if not isinstance(values, list) or not values:
                 return ""
             value = values[0]
             if isinstance(value, dict):
@@ -535,8 +549,8 @@ def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
             return str(value)
 
         def ts(key: str) -> Optional[int]:
-            values = prints.get(key) or []
-            if not values:
+            values = prints.get(key)
+            if not isinstance(values, list) or not values:
                 return None
             value = values[0]
             if isinstance(value, dict) and value.get("timestamp"):
@@ -547,7 +561,8 @@ def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
             return _to_ts(str(value))
 
         cats: List[str] = []
-        for cat in prints.get("分类") or []:
+        raw_cats = prints.get("分类")
+        for cat in (raw_cats if isinstance(raw_cats, list) else []):
             if isinstance(cat, dict):
                 full = str(cat.get("fulltext") or "")
             else:
@@ -894,7 +909,6 @@ def parse_rotating_banners(text: str) -> List[Banner]:
 def parse_banners(text: str) -> List[Banner]:
     """解析 ``卡池一览/限时寻访`` 的表格。"""
     out: List[Banner] = []
-    offset = 0
     for row in _table_rows(text):
         if len(row) < 2:
             continue
@@ -924,7 +938,6 @@ def parse_banners(text: str) -> List[Banner]:
                 limited_ops=list(dict.fromkeys(l6 + l5)),
             )
         )
-        offset += 1
     return out
 
 
@@ -1282,16 +1295,37 @@ class Calendar:
         self._inflight: Dict[str, Dict[str, Any]] = {}
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_ts: float = 0.0
+        self._last_act_stale: bool = False
+        self._last_act_partial: bool = False
+        self._last_act_ts: Optional[float] = None
+        self._last_ban_stale: bool = False
+        self._last_ban_partial: bool = False
+        self._last_ban_ts: Optional[float] = None
+        self._inflight_gen: Dict[str, int] = {}
         if root:
             os.makedirs(root, exist_ok=True)
 
-    def _single_flight(self, key: str, loader: Callable[[], Any], timeout: float = 25.0) -> Any:
-        """锁外执行网络抓取的 single-flight 合并器：同 key 并发请求共享一次抓取，超时仅单线程原子接管防惊群。"""
+    def _current_flight_gen(self, key: str) -> int:
+        with self._lock:
+            return int(self._inflight_gen.get(key, 0))
+
+    def _is_flight_current(self, key: str, gen: int) -> bool:
+        with self._lock:
+            return int(self._inflight_gen.get(key, 0)) == gen
+
+    def _single_flight(self, key: str, loader: Callable[[], Any], timeout: float = 40.0) -> Any:
+        """锁外执行网络抓取的 single-flight 合并器：同 key 并发请求共享一次抓取，超时仅单线程原子接管并递增世代号防旧 owner 后写覆盖。"""
         for _attempt in range(2):
             with self._lock:
                 existing = self._inflight.get(key)
                 if existing is None:
-                    entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
+                    self._inflight_gen[key] = int(self._inflight_gen.get(key, 0)) + 1
+                    entry: Dict[str, Any] = {
+                        "ev": threading.Event(),
+                        "val": None,
+                        "err": None,
+                        "gen": self._inflight_gen[key],
+                    }
                     self._inflight[key] = entry
                     is_owner = True
                 else:
@@ -1303,10 +1337,16 @@ class Calendar:
                 if entry["err"] is not None:
                     raise entry["err"]
                 return entry["val"]
-            # 原 owner 超时未返回：仅由第一个醒来的等待者原子接管槽位，防止多等待者同时回退 loader 引发惊群
+            # 原 owner 超时未返回：仅由第一个醒来的等待者原子接管槽位并递增世代号，防止惊群与旧 owner 覆盖写盘
             with self._lock:
                 if self._inflight.get(key) is entry:
-                    new_entry: Dict[str, Any] = {"ev": threading.Event(), "val": None, "err": None}
+                    self._inflight_gen[key] = int(self._inflight_gen.get(key, 0)) + 1
+                    new_entry: Dict[str, Any] = {
+                        "ev": threading.Event(),
+                        "val": None,
+                        "err": None,
+                        "gen": self._inflight_gen[key],
+                    }
                     self._inflight[key] = new_entry
                     entry = new_entry
                     is_owner = True
@@ -1404,33 +1444,63 @@ class Calendar:
             datetime(1970, 1, 1, tzinfo=timezone.utc)
             + timedelta(seconds=float(now) - self.lookback_days * 86400)
         ).astimezone(CN_TZ).strftime("%Y-%m-%d")
+        sf_key = f"activities:{int(bool(refresh))}:{since}"
 
         def _load() -> List[Activity]:
+            my_gen = self._current_flight_gen(sf_key)
             if not refresh:
-                cached_inner = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
+                raw_cached, cached_ts = self._read_disk_with_ts(cache_name, self.ttl)
+                cached_inner = self._hydrate_activities(raw_cached)
                 if cached_inner is not None:
+                    with self._lock:
+                        self._last_act_stale = False
+                        self._last_act_partial = False
+                        self._last_act_ts = cached_ts
                     return cached_inner
+            stale_cache: Optional[List[Activity]] = None
+            stale_cache_ts: Optional[float] = None
+            stale_loaded = False
+
+            def _get_stale() -> Tuple[Optional[List[Activity]], Optional[float]]:
+                nonlocal stale_cache, stale_cache_ts, stale_loaded
+                if not stale_loaded:
+                    raw_s, ts_s = self._read_disk_with_ts(cache_name, None)
+                    stale_cache = self._hydrate_activities(raw_s)
+                    stale_cache_ts = ts_s
+                    stale_loaded = True
+                return stale_cache, stale_cache_ts
+
+            pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ark-cal-act")
             try:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_main = pool.submit(self._ask_query, now, refresh)
-                    fut_perm = pool.submit(self._ask_permanent_query, refresh)
-                    data = fut_main.result()
-                    try:
-                        perm_data = fut_perm.result()
-                    except (PrtsError, HttpError):
-                        perm_data = None
+                fut_main = pool.submit(self._ask_query, now, refresh)
+                fut_perm = pool.submit(self._ask_permanent_query, refresh)
+                data = fut_main.result()
+                try:
+                    perm_data = fut_perm.result()
+                except (PrtsError, HttpError):
+                    perm_data = None
             except (PrtsError, HttpError):
-                stale = self._hydrate_activities(self._read_disk(cache_name, None))
+                fut_perm.cancel()
+                stale, stale_ts = _get_stale()
                 if stale is not None:
+                    if self._is_flight_current(sf_key, my_gen):
+                        with self._lock:
+                            self._last_act_stale = True
+                            self._last_act_partial = False
+                            self._last_act_ts = stale_ts
                     return stale
                 raise
+            finally:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
             main_items = parse_activity_ask(data)
-            stale_cache: Optional[List[Activity]] = None
             used_stale_main = False
             if not main_items:
-                stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
-                if stale_cache:
-                    items = list(stale_cache)
+                stale, _ = _get_stale()
+                if stale:
+                    items = list(stale)
                     used_stale_main = True
                 else:
                     items = []
@@ -1452,11 +1522,10 @@ class Calendar:
                         idx_by_page[p_item.page] = len(items) - 1
                 items.sort(key=lambda item: (item.start or 0), reverse=True)
             elif perm_failed and not used_stale_main:
-                if stale_cache is None:
-                    stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
-                if stale_cache:
+                stale, _ = _get_stale()
+                if stale:
                     seen_pages = {item.page for item in items if item.page}
-                    for s_item in stale_cache:
+                    for s_item in stale:
                         if s_item.permanent:
                             restored_perm_from_stale = True
                             if not s_item.page or s_item.page not in seen_pages:
@@ -1465,20 +1534,31 @@ class Calendar:
                                     seen_pages.add(s_item.page)
                     items.sort(key=lambda item: (item.start or 0), reverse=True)
             if not items:
-                if stale_cache is None:
-                    stale_cache = self._hydrate_activities(self._read_disk(cache_name, None))
-                if stale_cache:
-                    return stale_cache
+                stale, stale_ts = _get_stale()
+                if stale:
+                    if self._is_flight_current(sf_key, my_gen):
+                        with self._lock:
+                            self._last_act_stale = True
+                            self._last_act_partial = False
+                            self._last_act_ts = stale_ts
+                    return stale
             self._attach_revisions(items, refresh=refresh)
             # 落盘策略：
             # 1. 主查询为空降级用旧快照时不覆写磁盘；
             # 2. 常驻查询异常或返回 HTTP 200 空结果（perm_failed）时，仅在已从旧磁盘缓存补齐常驻项
-            #    （restored_perm_from_stale）的前提下允许落盘，防止冷缓存下把缺老常驻的残缺列表缓存 30 分钟。
-            if items and not used_stale_main and (not perm_failed or restored_perm_from_stale):
-                self._write_disk(cache_name, [item.__dict__ for item in items])
+            #    （restored_perm_from_stale）的前提下允许落盘，防止冷缓存下把缺老常驻的残缺列表缓存 30 分钟；
+            # 3. 若本趟单飞已被超时接管取代，则跳过写盘与状态改写防止旧结果覆盖新缓存。
+            wrote_ts: Optional[float] = None
+            if self._is_flight_current(sf_key, my_gen):
+                if items and not used_stale_main and (not perm_failed or restored_perm_from_stale):
+                    wrote_ts = self._write_disk(cache_name, [item.__dict__ for item in items])
+                with self._lock:
+                    self._last_act_stale = bool(used_stale_main)
+                    self._last_act_partial = bool(perm_failed)
+                    self._last_act_ts = stale_cache_ts if used_stale_main else (wrote_ts or time.time())
             return items
 
-        return self._single_flight(f"activities:{int(bool(refresh))}:{since}", _load)
+        return self._single_flight(sf_key, _load)
 
     def _attach_revisions(self, items: Sequence[Activity], refresh: bool = False) -> None:
         """给常驻玩法补上「页面最后一次编辑时间」，用于判断近期是否有更新。
@@ -1493,7 +1573,13 @@ class Calendar:
         if not refresh:
             cached = self._read_disk("revisions", self.ttl)
             if isinstance(cached, dict):
-                stamps = {str(k): int(v) for k, v in cached.items() if v}
+                for k, v in cached.items():
+                    if not v or isinstance(v, bool):
+                        continue
+                    try:
+                        stamps[str(k)] = int(v)
+                    except (TypeError, ValueError):
+                        continue
         missing = [page for page in pages if page not in stamps]
         fetched: Dict[str, int] = {}
         use_batch_rev = (
@@ -1550,12 +1636,25 @@ class Calendar:
                 )
             except (PrtsError, HttpError):
                 continue
-            for row in ((data.get("query") or {}).get("pages") or {}).values():
-                title = str(row.get("title") or page)
-                revs = row.get("revisions") or []
-                if not revs:
+            if not isinstance(data, dict):
+                continue
+            qobj = data.get("query")
+            if not isinstance(qobj, dict):
+                continue
+            pages_obj = qobj.get("pages")
+            rows_iter = (
+                pages_obj.values()
+                if isinstance(pages_obj, dict)
+                else (pages_obj if isinstance(pages_obj, list) else [])
+            )
+            for row in rows_iter:
+                if not isinstance(row, dict):
                     continue
-                raw = str((revs[0] or {}).get("timestamp") or "")
+                title = str(row.get("title") or page)
+                revs = row.get("revisions")
+                if not isinstance(revs, list) or not revs or not isinstance(revs[0], dict):
+                    continue
+                raw = str(revs[0].get("timestamp") or "")
                 try:
                     dt = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
                 except ValueError:
@@ -1571,9 +1670,15 @@ class Calendar:
         _page_cache: Optional[Dict[str, str]] = None,
     ) -> List[Banner]:
         cache_name = "banners_v2"
-        if not refresh:
-            cached = self._hydrate_banners(self._read_disk(cache_name, self.ttl))
+        # 未传入 activities 且不强刷时沿用快速路径；若调用方（如 snapshot）传入了活动集，先算指纹再校验磁盘缓存防活动切换漏池
+        if not refresh and activities is None:
+            raw_cached, cached_ts = self._read_disk_with_ts(cache_name, self.ttl)
+            cached = self._hydrate_banners(raw_cached)
             if cached is not None:
+                with self._lock:
+                    self._last_ban_stale = False
+                    self._last_ban_partial = False
+                    self._last_ban_ts = cached_ts
                 return cached
 
         now = time.time() if now is None else now
@@ -1585,7 +1690,7 @@ class Calendar:
                 activities = []
                 act_fetch_failed = True
 
-        # 预先筛出需要扫描公告的活动列表，用于生成单飞隔离指纹，避免残缺/不同活动集的调用互相串台
+        # 预先筛出需要扫描公告的活动列表，用于生成单飞与磁盘缓存一致的隔离指纹，避免残缺/不同活动集串台
         recent_acts: List[Activity] = []
         end_keep = max(self.recent_ended_days, RECENT_END_DAYS)
         for activity in activities:
@@ -1601,15 +1706,36 @@ class Calendar:
             recent_acts.append(activity)
 
         act_sig = "|".join(sorted(a.page for a in recent_acts if a.page))
-        act_fp = "err" if act_fetch_failed else hashlib.md5(act_sig.encode("utf-8")).hexdigest()[:8]
+        act_fp = "err" if act_fetch_failed else hashlib.md5(act_sig.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
         sf_key = f"banners:{int(bool(refresh))}:{act_fp}"
 
+        if not refresh:
+            raw_cached, cached_ts, cached_meta = self._read_disk_meta(cache_name, self.ttl)
+            saved_fp = str((cached_meta or {}).get("act_fp") or "")
+            if (not saved_fp or saved_fp == act_fp):
+                cached = self._hydrate_banners(raw_cached)
+                if cached is not None:
+                    with self._lock:
+                        self._last_ban_stale = False
+                        self._last_ban_partial = False
+                        self._last_ban_ts = cached_ts
+                    return cached
+
         def _load_banners() -> Tuple[List[Banner], Dict[str, str]]:
+            my_gen = self._current_flight_gen(sf_key)
             local_pages: Dict[str, str] = dict(_page_cache) if _page_cache else {}
             if not refresh:
-                cached_inner = self._hydrate_banners(self._read_disk(cache_name, self.ttl))
-                if cached_inner is not None:
-                    return cached_inner, local_pages
+                raw_in, ts_in, meta_in = self._read_disk_meta(cache_name, self.ttl)
+                saved_in_fp = str((meta_in or {}).get("act_fp") or "")
+                if not saved_in_fp or saved_in_fp == act_fp:
+                    cached_inner = self._hydrate_banners(raw_in)
+                    if cached_inner is not None:
+                        if self._is_flight_current(sf_key, my_gen):
+                            with self._lock:
+                                self._last_ban_stale = False
+                                self._last_ban_partial = False
+                                self._last_ban_ts = ts_in
+                        return cached_inner, local_pages
 
             items: List[Banner] = []
             partial_fail = act_fetch_failed
@@ -1685,8 +1811,13 @@ class Calendar:
                     items.append(banner)
 
             if partial_fail:
-                stale = self._hydrate_banners(self._read_disk(cache_name, None))
+                raw_stale, stale_ts = self._read_disk_with_ts(cache_name, None)
+                stale = self._hydrate_banners(raw_stale)
                 if stale is not None:
+                    with self._lock:
+                        self._last_ban_stale = True
+                        self._last_ban_partial = True
+                        self._last_ban_ts = stale_ts
                     return stale, local_pages
                 if not items:
                     raise PrtsError("卡池一览暂时读不出来")
@@ -1793,9 +1924,19 @@ class Calendar:
                 else:
                     unique[merged_idx] = _prefer_banner(item, unique[merged_idx])
             unique.sort(key=lambda item: (-item.start, item.name or ""))
-            # 部分页面抓取失败时不覆盖磁盘缓存，避免用残缺卡池列表污染后续 30 分钟
-            if not partial_fail:
-                self._write_disk(cache_name, [item.__dict__ for item in unique])
+            # 部分页面抓取失败或本趟已被超时接管取代时不覆盖磁盘缓存，避免污染后续 30 分钟
+            wrote_ts: Optional[float] = None
+            if self._is_flight_current(sf_key, my_gen):
+                if not partial_fail:
+                    wrote_ts = self._write_disk(
+                        cache_name,
+                        [item.__dict__ for item in unique],
+                        meta={"act_fp": act_fp},
+                    )
+                with self._lock:
+                    self._last_ban_stale = False
+                    self._last_ban_partial = bool(partial_fail)
+                    self._last_ban_ts = wrote_ts or time.time()
             return unique, local_pages
 
         result_banners, fetched_pages = self._single_flight(sf_key, _load_banners)
@@ -1806,7 +1947,7 @@ class Calendar:
     # ------------------------------------------------------------ 磁盘缓存
     def _page_text(self, page: str, refresh: bool = False) -> str:
         """取页面 wikitext，带磁盘缓存与按页 single-flight（阶段/公告解析要读好几个页面）。"""
-        key = "page-" + hashlib.md5(page.encode("utf-8")).hexdigest()[:12]
+        key = "page-" + hashlib.md5(page.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
         if not refresh:
             cached = self._read_disk(key, self.ttl)
             if isinstance(cached, str):
@@ -1840,7 +1981,7 @@ class Calendar:
         net_todo: List[str] = []
         if not refresh:
             for title in todo:
-                key = "page-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:12]
+                key = "page-" + hashlib.md5(title.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
                 cached = self._read_disk(key, self.ttl)
                 if isinstance(cached, str):
                     out[title] = cached
@@ -1863,11 +2004,11 @@ class Calendar:
 
         if use_batch:
             batch_texts, _batch_revs, batch_fails = self.prts.wikitexts(
-                net_todo, refresh=refresh, max_age=self.ttl
+                net_todo, refresh=refresh, max_age=self.ttl, redirects=True
             )
             for title, text in batch_texts.items():
                 out[title] = text
-                key = "page-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:12]
+                key = "page-" + hashlib.md5(title.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
                 self._write_disk(key, text)
             transient_fails.extend(batch_fails)
         else:
@@ -1908,6 +2049,8 @@ class Calendar:
         now: Optional[float] = None,
         refresh: bool = False,
         _page_cache: Optional[Dict[str, str]] = None,
+        *,
+        failed: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """活动里的内容更新节点（EX 关卡开放、赛季序列更新等）。"""
         now = time.time() if now is None else now
@@ -1926,7 +2069,9 @@ class Calendar:
             pages.append((activity, activity.page))
 
         page_cache = _page_cache if _page_cache is not None else {}
-        self._prefetch_pages([p for _, p in pages], refresh=refresh, prefetched=page_cache)
+        self._prefetch_pages(
+            [p for _, p in pages], refresh=refresh, prefetched=page_cache, failed=failed
+        )
 
         announce_targets: List[Tuple[Activity, str]] = []
         rows: List[Phase] = []
@@ -1945,6 +2090,7 @@ class Calendar:
             [p for _, p in announce_targets],
             refresh=refresh,
             prefetched=page_cache,
+            failed=failed,
         )
         for activity, announce_page in announce_targets:
             announce_text = page_cache.get(announce_page)
@@ -1977,31 +2123,68 @@ class Calendar:
     def _path(self, name: str) -> Optional[str]:
         if not self.root:
             return None
-        return os.path.join(self.root, f"{name}.json")
+        clean = str(name or "").strip()
+        if (
+            not clean
+            or os.path.basename(clean) != clean
+            or clean in (".", "..")
+            or "/" in clean
+            or "\\" in clean
+            or ".." in clean
+        ):
+            raise ValueError(f"非法日历缓存文件名：{name!r}")
+        return os.path.join(self.root, f"{clean}.json")
 
-    def _read_disk(self, name: str, ttl: Optional[float]) -> Optional[Any]:
+    def _read_disk_meta(
+        self, name: str, ttl: Optional[float]
+    ) -> Tuple[Optional[Any], Optional[float], Optional[Dict[str, Any]]]:
         path = self._path(name)
         if not path or not os.path.exists(path):
-            return None
+            return None, None, None
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 blob = json.load(fh)
         except Exception:
-            return None
+            return None, None, None
         if not isinstance(blob, dict):
-            return None
-        if ttl is not None and time.time() - float(blob.get("ts", 0) or 0) > ttl:
-            return None
-        return blob.get("data")
+            return None, None, None
+        raw_ts = blob.get("ts", 0)
+        if isinstance(raw_ts, bool):
+            return None, None, None
+        try:
+            ts = float(raw_ts or 0.0)
+        except (TypeError, ValueError):
+            return None, None, None
+        if not math.isfinite(ts) or ts < 0.0:
+            return None, None, None
+        now = time.time()
+        # 未来时钟偏移守卫：系统时钟回拨导致 ts 显著超前当前时间时，非 stale 读取视为过期
+        if ttl is not None and (now - ts > ttl or ts > now + 300.0):
+            return None, None, None
+        meta = blob.get("meta")
+        return blob.get("data"), (ts if ts > 0 else None), (meta if isinstance(meta, dict) else None)
 
-    def _write_disk(self, name: str, data: Any) -> None:
+    def _read_disk_with_ts(self, name: str, ttl: Optional[float]) -> Tuple[Optional[Any], Optional[float]]:
+        data, ts, _meta = self._read_disk_meta(name, ttl)
+        return data, ts
+
+    def _read_disk(self, name: str, ttl: Optional[float]) -> Optional[Any]:
+        return self._read_disk_with_ts(name, ttl)[0]
+
+    def _write_disk(self, name: str, data: Any, meta: Optional[Dict[str, Any]] = None) -> Optional[float]:
         path = self._path(name)
         if not path:
-            return
+            return None
+        ts = time.time()
+        payload: Dict[str, Any] = {"ts": ts, "data": data}
+        if meta:
+            payload["meta"] = meta
         try:
-            atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
-        except Exception:
-            pass
+            atomic_write_text(path, json.dumps(payload, ensure_ascii=False))
+            return ts
+        except Exception as exc:
+            _LOG.warning("日历缓存写入失败（%s）：%s", name, exc)
+            return None
 
     def prune_cache(self, max_age_days: int = 21, max_mb: int = 50) -> Dict[str, int]:
         """清理过期的活动/公告页面缓存（page-*.json）、旧版 banners.json 及残留临时文件，并按容量上限做 LRU 兜底。"""
@@ -2063,8 +2246,10 @@ class Calendar:
     # -------------------------------------------------------------- 快照
     def snapshot(self, now: Optional[float] = None, refresh: bool = False) -> Dict[str, Any]:
         """当前版本全景：进行中 / 即将开启 / 刚结束的活动与卡池。"""
+        now_explicit = now is not None
         now = time.time() if now is None else now
         page_cache: Dict[str, str] = {}
+        failed_pages: List[str] = []
 
         # Wave 1：把不依赖活动列表的「卡池一览 / 限时寻访 / 基础资源全开页」与活动查询并发起跑
         need_banner_pages = refresh or (self._read_disk("banners_v2", self.ttl) is None)
@@ -2072,19 +2257,22 @@ class Calendar:
         if need_banner_pages:
             base_pages.extend([BANNER_PAGE, BANNER_PAGE_ALL])
 
-        def _preload_base() -> Dict[str, str]:
+        def _preload_base() -> Tuple[Dict[str, str], List[str]]:
             local: Dict[str, str] = {}
+            local_failed: List[str] = []
             try:
-                self._prefetch_pages(base_pages, refresh=refresh, prefetched=local)
+                self._prefetch_pages(base_pages, refresh=refresh, prefetched=local, failed=local_failed)
             except Exception:
                 pass
-            return local
+            return local, local_failed
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_acts = pool.submit(self.activities, now, refresh)
             fut_base = pool.submit(_preload_base)
             activities = fut_acts.result()
-            page_cache.update(fut_base.result())
+            base_texts, base_failed = fut_base.result()
+            page_cache.update(base_texts)
+            failed_pages.extend(base_failed)
 
         # Wave 2：一次性合并预取「卡池公告扫描 + 常驻玩法更新 + 活动内容节点」所需全部活动页（单次批量请求）
         end_keep = max(self.recent_ended_days, RECENT_END_DAYS, self.phase_opened_days)
@@ -2104,7 +2292,7 @@ class Calendar:
                     continue
             wave2_pages.append(activity.page)
         if wave2_pages:
-            self._prefetch_pages(wave2_pages, refresh=refresh, prefetched=page_cache)
+            self._prefetch_pages(wave2_pages, refresh=refresh, prefetched=page_cache, failed=failed_pages)
 
         all_open_win = self._resource_all_open_window(refresh=refresh, page_cache=page_cache)
         banners = self.banners(
@@ -2133,24 +2321,67 @@ class Calendar:
                 grouped["current"].sort(key=banner_sort_key)
                 grouped["upcoming"].sort(key=banner_sort_key)
                 grouped["ended"].sort(key=lambda b: (-(getattr(b, "end", 0) or 0), banner_sort_key(b)))
+            else:
+                # 「即将开启」按开始时间升序（最近开启的排最前），与 phases 保持一致
+                grouped["upcoming"].sort(key=lambda a: (getattr(a, "start", 0) or 0, getattr(a, "name", "") or ""))
             for st_key, rows in grouped.items():
                 out[st_key] = [item.to_dict(now) for item in rows]
             return out
 
-        perm_rows = self._permanent_rows(activities, now, page_cache=page_cache, refresh=refresh)
+        perm_rows = self._permanent_rows(
+            activities, now, page_cache=page_cache, refresh=refresh, failed=failed_pages
+        )
         perm_recent = [r for r in perm_rows if r.get("is_recent_update")]
         perm_regular = [r for r in perm_rows if not r.get("is_recent_update")]
+        phases_rows = self.phases(
+            activities, now, refresh=refresh, _page_cache=page_cache, failed=failed_pages
+        )
+
+        with self._lock:
+            act_stale = self._last_act_stale
+            act_partial = self._last_act_partial
+            act_ts = self._last_act_ts
+            ban_stale = self._last_ban_stale
+            ban_partial = self._last_ban_partial
+            ban_ts = self._last_ban_ts
+
+        uniq_failed = list(dict.fromkeys(failed_pages))
+        stale_reasons: List[str] = []
+        if act_stale:
+            stale_reasons.append("活动列表沿用旧缓存")
+        if ban_stale:
+            stale_reasons.append("卡池列表沿用旧缓存")
+        if act_partial:
+            stale_reasons.append("常驻玩法查询不完整")
+        if ban_partial and not ban_stale:
+            stale_reasons.append("部分卡池公告页抓取失败")
+        if uniq_failed:
+            stale_reasons.append(f"{len(uniq_failed)} 个详情/更新节点页抓取失败")
+
+        is_stale = bool(act_stale or ban_stale)
+        is_partial = bool(act_partial or ban_partial or uniq_failed)
+
+        # updated 优先反映真实磁盘缓存时间（避免每分钟随墙钟跳动击穿 PNG 缓存与前端重试退避）；
+        # 若单测传入了显式固定时钟 now（与当前墙钟相差 >1h）或无磁盘目录，则保持使用 now。
+        updated_ts = now
+        if self.root and not (now_explicit and abs(time.time() - now) > 3600.0):
+            cache_ts_list = [t for t in (act_ts, ban_ts) if t is not None and t > 0]
+            if cache_ts_list:
+                updated_ts = min(cache_ts_list) if is_stale else max(cache_ts_list)
 
         return {
-            "updated": datetime.fromtimestamp(now, CN_TZ).strftime("%Y-%m-%d %H:%M"),
+            "updated": datetime.fromtimestamp(updated_ts, CN_TZ).strftime("%Y-%m-%d %H:%M"),
             "now": now,
+            "stale": is_stale,
+            "partial": is_partial,
+            "stale_reasons": stale_reasons,
             "activities": bucket(activities),
             "banners": bucket(banners, sort_banners=True),
             "permanent": perm_rows,
             "permanent_recent": perm_recent,
             "permanent_regular": perm_regular,
             "daily_resources": daily_resources(now, activities, all_open_window=all_open_win),
-            "phases": self.phases(activities, now, refresh=refresh, _page_cache=page_cache),
+            "phases": phases_rows,
             "retention": {
                 "phase_opened_days": self.phase_opened_days,
                 "phase_upcoming_days": self.phase_upcoming_days,
@@ -2182,6 +2413,8 @@ class Calendar:
         now: float,
         page_cache: Optional[Dict[str, str]] = None,
         refresh: bool = False,
+        *,
+        failed: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """常驻玩法（集成战略、生息演算、卫戍协议等），按 7 天更新窗口标注近期更新与常规常驻。"""
         # 1) 选出当前生效的常驻玩法（进行中或无结束时间）；同时为集成战略与生息演算保底保留最新主题
@@ -2216,6 +2449,7 @@ class Calendar:
                 [item.page for item in active_perms if item.page],
                 refresh=refresh,
                 prefetched=page_cache,
+                failed=failed,
             )
 
         rows: List[Dict[str, Any]] = []

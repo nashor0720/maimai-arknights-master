@@ -14,6 +14,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 from . import theme as T
 from .calendar import CN_TZ, RECENT_END_DAYS
+from .textutil import ellipsize
 
 WIDTH = 1080
 MARGIN = 22
@@ -21,6 +22,7 @@ INNER_W = WIDTH - MARGIN * 2  # 1036
 CARD_PAD = 22
 CARD_GAP = 14
 RADIUS = 14
+_MAX_CANVAS_H = 12000
 
 EVENT_ROW_H = 88
 PERM_ROW_H = 86
@@ -169,11 +171,7 @@ def _avatar(assets, name: str, size: int) -> Optional[Image.Image]:
 def _clip(d: ImageDraw.ImageDraw, text: str, font, max_w: float) -> str:
     if max_w <= 0:
         return ""
-    if d.textlength(text, font=font) <= max_w:
-        return text
-    while text and d.textlength(text + "…", font=font) > max_w:
-        text = text[:-1]
-    return text + "…"
+    return ellipsize(text, font, max_w)
 
 
 def _is_urgent(left_text: str) -> bool:
@@ -488,11 +486,18 @@ def render_calendar(
     up_bans: List[Dict[str, Any]] = (bans.get("upcoming") or [])[:max_banners]
 
     retention = snapshot.get("retention") or {}
-    recent_raw = retention.get("recent_ended_days")
-    recent_days = int(recent_raw) if recent_raw is not None else RECENT_END_DAYS
-    phase_up_days = int(retention.get("phase_upcoming_days") or 30)
-    phase_open_raw = retention.get("phase_opened_days")
-    phase_open_days = int(phase_open_raw) if phase_open_raw is not None else 3
+
+    def _safe_ret_int(val: Any, default: int, lo: int = 0) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return max(lo, int(val))
+        except (TypeError, ValueError):
+            return default
+
+    recent_days = _safe_ret_int(retention.get("recent_ended_days"), RECENT_END_DAYS, 0)
+    phase_up_days = _safe_ret_int(retention.get("phase_upcoming_days"), 30, 1)
+    phase_open_days = _safe_ret_int(retention.get("phase_opened_days"), 3, 0)
 
     updated = snapshot.get("updated") or "—"
     hero = _render_hero(
@@ -536,9 +541,22 @@ def render_calendar(
         rows_h = sum(_banner_row_h(item) for item in items) if kind == "banner" else row_h * len(items)
         card_heights.append(CARD_PAD + 36 + rows_h + CARD_PAD - 6)
 
-    body_h = (sum(card_heights) + CARD_GAP * (len(card_heights) - 1)) if card_heights else 110
     footer_h = 40
-    total = MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN
+    max_body_h = max(300, _MAX_CANVAS_H - (MARGIN * 2 + hero.height + footer_h + CARD_GAP * 2))
+    fitted_blocks = []
+    fitted_heights: List[int] = []
+    used_h = 0
+    for blk, ch in zip(blocks, card_heights):
+        add = ch + (CARD_GAP if fitted_heights else 0)
+        if fitted_heights and used_h + add > max_body_h:
+            break
+        fitted_blocks.append(blk)
+        fitted_heights.append(min(ch, max_body_h))
+        used_h += add
+    blocks, card_heights = fitted_blocks, fitted_heights
+
+    body_h = (sum(card_heights) + CARD_GAP * (len(card_heights) - 1)) if card_heights else 110
+    total = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN)
 
     canvas = Image.new("RGBA", (WIDTH, total), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
@@ -566,20 +584,24 @@ def render_calendar(
             y += ch + CARD_GAP
 
     # ---- 统一页脚条
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    fy = total - MARGIN - footer_h
+    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
     ff = lib.get(12, 400)
     footer = note or "数据来源：PRTS Wiki 活动一览 / 卡池一览（含常驻标准与中坚）"
-    d.text((MARGIN + 16, y + footer_h / 2), footer, font=ff, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, y + footer_h / 2), f"快照时间 {updated}", font=ff, fill=T.TEXT_DIM, anchor="rm")
+    stamp_txt = f"快照时间 {updated}"
+    stamp_w = ff.getlength(stamp_txt)
+    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(footer, ff, max(160.0, INNER_W - stamp_w - 48)), font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), stamp_txt, font=ff, fill=T.TEXT_DIM, anchor="rm")
 
     return canvas.convert("RGB")
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
     out = img
-    if max_width and img.width > max_width:
-        h = int(img.height * max_width / img.width)
-        out = img.resize((max_width, h), Image.LANCZOS)
+    mw = int(max_width or 0)
+    if mw > 0 and img.width > mw:
+        h = max(1, int(img.height * mw / float(img.width)))
+        out = img.resize((mw, h), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

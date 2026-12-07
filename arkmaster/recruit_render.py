@@ -15,6 +15,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 from . import theme as T
 from .recruit import ROBOT, SENIOR, TOP_SENIOR, Recruit, RecruitOp
+from .textutil import ellipsize
 
 WIDTH = 1080
 MARGIN = 22
@@ -22,6 +23,7 @@ INNER_W = WIDTH - MARGIN * 2  # 1036
 CARD_PAD = 22
 CARD_GAP = 14
 RADIUS = 14
+_MAX_CANVAS_H = 12000
 
 Color = Tuple[int, int, int]
 
@@ -143,7 +145,8 @@ def _chips(
     """画一排标签块，返回占用高度。"""
     cx, cy = x, y
     for tag in tags:
-        w = draw.textlength(tag, font=font) + pad * 2
+        disp = ellipsize(tag, font, max(24.0, max_w - pad * 2))
+        w = min(float(max_w), draw.textlength(disp, font=font) + pad * 2)
         if cx + w > x + max_w and cx > x:
             cx = x
             cy += h + gap
@@ -168,7 +171,7 @@ def _chips(
             outline=outline,
             width=1 if outline else 0,
         )
-        draw.text((cx + w / 2, cy + h / 2), tag, font=font, fill=fg, anchor="mm")
+        draw.text((cx + w / 2, cy + h / 2), disp, font=font, fill=fg, anchor="mm")
         cx += w + gap
     return cy + h - y
 
@@ -298,10 +301,23 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             verdict_lines = wrapped or [line1]
     verdict_h = 112 + max(0, len(verdict_lines) - 1) * 22
     table_head = 40
-    rows_h = sum(row_height(c) for c in combos) if combos else 48
-    table_card_h = CARD_PAD + 34 + table_head + rows_h + CARD_PAD
     footer_h = 40
-    total = MARGIN + hero.height + CARD_GAP + verdict_h + CARD_GAP + table_card_h + CARD_GAP + footer_h + MARGIN
+    max_rows_budget = max(
+        120,
+        _MAX_CANVAS_H - (MARGIN * 2 + hero.height + verdict_h + footer_h + CARD_GAP * 3 + CARD_PAD * 2 + 34 + table_head),
+    )
+    combos_vis: List[Combo] = []
+    rows_h = 0
+    for c in combos:
+        rh_c = row_height(c)
+        if combos_vis and rows_h + rh_c > max_rows_budget:
+            break
+        combos_vis.append(c)
+        rows_h += rh_c
+    combos = combos_vis
+    rows_h = rows_h if combos else 48
+    table_card_h = CARD_PAD + 34 + table_head + rows_h + CARD_PAD
+    total = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + verdict_h + CARD_GAP + table_card_h + CARD_GAP + footer_h + MARGIN)
 
     canvas = Image.new("RGBA", (WIDTH, total), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
@@ -391,7 +407,12 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             for op in line:
                 col = _rarity_color(op.rarity)
                 if op.name not in av_memo:
-                    av = assets.avatar(op.name) if assets is not None else None
+                    av = None
+                    if assets is not None and hasattr(assets, "avatar"):
+                        try:
+                            av = assets.avatar(op.name)
+                        except Exception:
+                            av = None
                     av_memo[op.name] = (
                         _roundify(av.convert("RGBA").resize((34, 34), Image.LANCZOS), 8)
                         if av is not None
@@ -417,16 +438,17 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
     ff = lib.get(12, 400)
     left_txt = note or "识别自聊天中的公开招募截图  ·  数据来源：PRTS 明日方舟 Wiki（prts.wiki）"
-    d.text((MARGIN + 16, y + footer_h / 2), left_txt, font=ff, fill=T.TEXT_DIM, anchor="lm")
+    d.text((MARGIN + 16, y + footer_h / 2), ellipsize(left_txt, ff, INNER_W - 32), font=ff, fill=T.TEXT_DIM, anchor="lm")
 
     return canvas.convert("RGB")
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
     out = img
-    if max_width and img.width > max_width:
-        h = int(img.height * max_width / img.width)
-        out = img.resize((max_width, h), Image.LANCZOS)
+    mw = int(max_width or 0)
+    if mw > 0 and img.width > mw:
+        h = max(1, int(img.height * mw / float(img.width)))
+        out = img.resize((mw, h), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

@@ -2,8 +2,9 @@
 
 用法：
 
-    python tools\\package.py                 # 重新生成 dist/arkmaster_arknights_master{,.zip}
-    python tools\\package.py --install       # 顺便覆盖已安装的那份（保留其 config.toml 里的个人设置）
+    python tools\\package.py                           # 重新生成 dist/arkmaster_arknights_master{,.zip}
+    python tools\\package.py --install                 # 顺便覆盖已安装的那份（保留其 config.toml 里的个人设置）
+    python tools\\package.py --install --copy-local-config  # 首次全新安装时显式拷贝仓库根本地 config.toml
 """
 
 from __future__ import annotations
@@ -100,10 +101,27 @@ def build() -> int:
             if path.is_file():
                 zf.write(path, Path(NAME) / path.relative_to(TARGET))
 
+    # 产物净度强校验：严禁夹带个人 config.toml、字节码缓存或审计报告
+    with zipfile.ZipFile(ZIP, "r") as zf:
+        bad_entries: list[str] = []
+        for entry in zf.namelist():
+            parts = [p for p in entry.replace("\\", "/").split("/") if p]
+            base = parts[-1] if parts else ""
+            if (
+                base == "config.toml"
+                or "__pycache__" in parts
+                or base.endswith((".pyc", ".pyo"))
+                or (base.upper().startswith("AUDIT") and base.lower().endswith(".md"))
+            ):
+                bad_entries.append(entry)
+        if bad_entries:
+            ZIP.unlink(missing_ok=True)
+            raise SystemExit(f"打包产物包含禁止分发文件：{bad_entries}")
+
     files = [p for p in TARGET.rglob("*") if p.is_file()]
     print(f"目录：{TARGET}")
     print(f"文件：{len(files)} 个")
-    print(f"zip ：{ZIP}（{ZIP.stat().st_size / 1024:.1f} KB）")
+    print(f"zip ：{ZIP}（{ZIP.stat().st_size / 1024:.1f} KB，净度校验通过）")
     return 0
 
 
@@ -122,8 +140,8 @@ def _carry_over_personal_config() -> str | None:
     return text
 
 
-def install() -> int:
-    """覆盖已安装目录里的代码文件，但保留用户自己改过的 config.toml。"""
+def install(*, copy_local_config: bool = False) -> int:
+    """覆盖已安装目录里的代码文件，保留目标目录已有的 config.toml（全新安装默认不私自拷贝仓库本地配置）。"""
     if not INSTALLED.parent.exists():
         print(f"未找到 MaiBot 插件目录：{INSTALLED.parent}")
         return 1
@@ -139,8 +157,11 @@ def install() -> int:
     if keep is not None:
         (INSTALLED / "config.toml").write_bytes(keep.encode("utf-8"))
         print("已保留已安装目录里的 config.toml（个人设置不丢）")
-    elif (ROOT / "config.toml").exists():
+    elif copy_local_config and (ROOT / "config.toml").exists():
         _copy_text(ROOT / "config.toml", INSTALLED / "config.toml")
+        print("已按 --copy-local-config 拷贝仓库本地 config.toml")
+    else:
+        print("全新安装未拷贝本地 config.toml：首次启动 MaiBot 时将自动生成默认配置")
 
     removed = 0
     for cache in INSTALLED.rglob("__pycache__"):
@@ -153,7 +174,7 @@ def install() -> int:
 def main(argv: list[str]) -> int:
     rc = build()
     if "--install" in argv:
-        rc |= install()
+        rc |= install(copy_local_config="--copy-local-config" in argv)
     return rc
 
 

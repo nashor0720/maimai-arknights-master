@@ -6,8 +6,13 @@ PRTS 的干员页面由一组模板构成（``{{CharinfoV2}}``、``{{属性}}``�
 
 from __future__ import annotations
 
+import html
+import logging
 import re
 from typing import Dict, List, Optional, Tuple
+
+_LOG = logging.getLogger(__name__)
+_MAX_TEMPLATE_DEPTH = 16
 
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _BR_RE = re.compile(r"<br\s*/?>", re.I)
@@ -29,42 +34,49 @@ def strip_comments(text: str) -> str:
 def find_templates(
     text: str, names: Optional[set] = None, _depth: int = 0
 ) -> List[Tuple[str, str, int, int]]:
-    """扫描模板调用。
+    """单趟栈式扫描模板调用（O(n)，未闭合的 ``{{`` 不会截断后续有效模板）。
 
     返回 ``(模板名, 模板体(不含外层花括号), 起始下标, 结束下标)``。
     * ``names is None``：仅返回互不重叠的顶层模板（供 :func:`_render_wikitext` 原地切片替换）。
-    * ``names`` 非空：当外层模板不在目标集合中时，自动递归深入模板体查找嵌套目标（最大深度 16）。
+    * ``names`` 非空：当外层模板不在目标集合中时，自动匹配其内部嵌套目标（不再受未闭合前缀拖累）。
     """
-    out: List[Tuple[str, str, int, int]] = []
+    stack: List[int] = []
+    spans: List[Tuple[int, int, str, str]] = []
     i, n = 0, len(text)
-    while True:
-        start = text.find("{{", i)
-        if start < 0:
-            break
-        depth = 0
-        j = start
-        while j < n:
-            if text.startswith("{{", j):
-                depth += 1
-                j += 2
+    while i < n:
+        if text.startswith("{{", i):
+            stack.append(i)
+            i += 2
+            continue
+        if text.startswith("}}", i) and stack:
+            start = stack.pop()
+            end = i + 2
+            body = text[start + 2 : i]
+            spans.append((start, end, _template_name(body), body))
+            i = end
+            continue
+        i += 1
+    if stack:
+        _LOG.debug("wikitext 存在 %d 处未闭合的 '{{'，已跳过并保留其余完整模板", len(stack))
+    if not spans:
+        return []
+    # 按起始位置升序、同起点按跨度降序（外层在前），保证扫描顺序与区间严格单调不重叠
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    out: List[Tuple[str, str, int, int]] = []
+    last_end = -1
+    if names is None:
+        for start, end, name, body in spans:
+            if start < last_end:
                 continue
-            if text.startswith("}}", j):
-                depth -= 1
-                j += 2
-                if depth == 0:
-                    break
+            out.append((name, body, start, end))
+            last_end = end
+    else:
+        for start, end, name, body in spans:
+            if start < last_end:
                 continue
-            j += 1
-        if depth != 0:
-            break
-        body = text[start + 2 : j - 2]
-        name = _template_name(body)
-        if names is None or name in names:
-            out.append((name, body, start, j))
-        elif _depth < 16 and "{{" in body:
-            for sub_name, sub_body, s, e in find_templates(body, names, _depth + 1):
-                out.append((sub_name, sub_body, start + 2 + s, start + 2 + e))
-        i = j
+            if name in names:
+                out.append((name, body, start, end))
+                last_end = end
     return out
 
 
@@ -184,8 +196,14 @@ def clean_links(text: str) -> str:
     return "".join(out)
 
 
-def _render_template(name: str, body: str) -> str:
-    """把一个模板渲染成可见文本（递归处理嵌套模板）。"""
+def _render_template(name: str, body: str, _depth: int = 0) -> str:
+    """把一个模板渲染成可见文本（递归处理嵌套模板，限制最大嵌套深度防栈溢出）。"""
+    if _depth >= _MAX_TEMPLATE_DEPTH:
+        return ""
+    # MediaWiki parser function（#if/#switch/#vardefine/#var/#invoke/#lsth/#widget 等）直接跳过，
+    # 避免误把最后位置参数（如 else 分支或变量值）污染进展示文本。
+    if name.startswith("#"):
+        return ""
     if name in _DROP:
         return ""
     if name in ("br", "换行"):
@@ -194,28 +212,30 @@ def _render_template(name: str, body: str) -> str:
     if name.lower() == "mdi":
         return "◆" if positional and "diamond" in positional[0].lower() else ""
     if name == "异常效果" and len(positional) >= 2:
-        return "".join(_render_wikitext(p) for p in positional[:2])
+        return "".join(_render_wikitext(p, _depth + 1) for p in positional[:2])
     if name == "修正lite" and positional:
-        return _render_wikitext(positional[0])
+        return _render_wikitext(positional[0], _depth + 1)
     if name == "变动数值" and len(positional) >= 2:
         # PRTS 常见写法为 {{变动数值|20001|+}} 或 {{变动数值|5%|-}}（值在前、方向在后）
         if positional[-1].strip().lower() in _CHANGE_DIRS:
-            return _render_wikitext(positional[0])
+            return _render_wikitext(positional[0], _depth + 1)
     if positional:
-        return _render_wikitext(positional[-1])
+        return _render_wikitext(positional[-1], _depth + 1)
     for key in ("内容", "文本", "text", "1"):
         if key in params:
-            return _render_wikitext(params[key])
+            return _render_wikitext(params[key], _depth + 1)
     return ""
 
 
-def _render_wikitext(text: str) -> str:
+def _render_wikitext(text: str, _depth: int = 0) -> str:
     """就地消解所有顶层模板；嵌套模板交由 :func:`_render_template` 递归处理。"""
+    if _depth >= _MAX_TEMPLATE_DEPTH:
+        return text
     out: List[str] = []
     cursor = 0
     for name, body, start, end in find_templates(text):
         out.append(text[cursor:start])
-        out.append(_render_template(name, body))
+        out.append(_render_template(name, body, _depth + 1))
         cursor = end
     out.append(text[cursor:])
     return "".join(out)
@@ -229,6 +249,7 @@ def strip_markup(text: str) -> str:
     s = _BR_RE.sub("\n", s)
     s = _TAG_RE.sub("", s)
     s = clean_links(s)
+    s = html.unescape(s)
     s = s.replace("'''", "").replace("''", "")
     s = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", s)
     s = re.sub(r"([，。！？；：、])[ \t]+", r"\1", s)

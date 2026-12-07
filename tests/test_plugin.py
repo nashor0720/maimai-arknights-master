@@ -106,12 +106,22 @@ async def test_usage_help(p) -> None:
 
 
 async def test_operator(p) -> None:
+    import io
+    from PIL import Image as _PILImage
+    from arkmaster import theme as _theme
+
     await call_hook(p, "/ark 逻各斯")
     assert p.ctx.send.texts or p.ctx.send.images, "没有任何输出"
+    if p.config.render.send_image and _theme.has_cjk_font():
+        assert p.ctx.send.images, "开启 send_image 且有中文字体时应发出干员卡片 PNG"
     if p.ctx.send.images:
         stream, b64 = p.ctx.send.images[-1]
         assert stream == "sess-1"
+        raw = base64.b64decode(b64)
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", raw[:8]
         assert len(b64) > 100000, f"图片太小：{len(b64)}"
+        with _PILImage.open(io.BytesIO(raw)) as im:
+            assert im.width >= 600 and im.height >= 400, f"干员卡片尺寸异常：{im.size}"
         print(f"  ✓ 干员卡片图片已发送（base64 {len(b64) // 1024} KB）")
     else:
         stream, text = p.ctx.send.texts[-1]
@@ -140,14 +150,22 @@ async def test_no_double_send(p) -> None:
 
 
 async def test_drop(p) -> None:
+    import io
+    from PIL import Image as _PILImage
+    from arkmaster import theme as _theme
+
     before_img = len(p.ctx.send.images)
     before_txt = len(p.ctx.send.texts)
     await call_hook(p, "/ark 刷 固源岩")
+    if p.config.render.send_image and _theme.has_cjk_font():
+        assert len(p.ctx.send.images) > before_img, "开启 send_image 且有中文字体时应发出材料刷取 PNG"
     if len(p.ctx.send.images) > before_img:
         _, b64 = p.ctx.send.images[-1]
         raw = base64.b64decode(b64)
-        assert raw[:4] == b"\x89PNG", raw[:8]
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", raw[:8]
         assert len(raw) > 20000, f"图片太小：{len(raw)}"
+        with _PILImage.open(io.BytesIO(raw)) as im:
+            assert im.width >= 600 and im.height >= 300, f"材料刷取图尺寸异常：{im.size}"
         if len(p.ctx.send.texts) > before_txt:
             _, text = p.ctx.send.texts[-1]
             assert "固源岩" in text and "效率" in text, text
@@ -231,97 +249,144 @@ async def test_config(p) -> None:
     assert "325是什么意思" in p.config.keyword.keywords
     assert "真拿你没办法，坐好喽" in p.config.keyword.reply_text, "325 默认回复文案不能为空"
     assert 0.0 <= p.config.delay.send_delay_seconds <= 30.0
-    print(f"  ✓ 配置模型可实例化（含嵌套段，config_version={p.config.plugin.config_version}）")
+    # 真实解析 config.example.toml，验证段名集合与 config_version 与模型一致
+    example_path = Path(ROOT) / "config.example.toml"
+    assert example_path.is_file(), "缺少 config.example.toml"
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+    if tomllib is not None:
+        with example_path.open("rb") as fh:
+            parsed_example = tomllib.load(fh)
+        expected_secs = {
+            "plugin", "basic", "render", "data", "sync", "calendar",
+            "broadcast", "permission", "access", "keyword", "delay",
+        }
+        assert expected_secs <= set(parsed_example.keys()), f"config.example.toml 缺段：{expected_secs - set(parsed_example.keys())}"
+        assert parsed_example["plugin"]["config_version"] == plugin_mod.CONFIG_VERSION, parsed_example["plugin"]
+    print(f"  ✓ 配置模型与 config.example.toml 校验通过（config_version={p.config.plugin.config_version}）")
 
 
 async def test_keyword_reply(p) -> None:
     """从 325 插件合并来的关键词固定回复：命中→单条原样文案→abort；回显不触发；延迟生效。"""
     cfg = p.config
-    cfg.keyword.enabled = True
-    cfg.keyword.keywords = ["325是什么意思"]
-    cfg.keyword.reply_text = "坐好喽，答案是325分"
-    cfg.keyword.cooldown_seconds = 0
-    cfg.keyword.reply_in_group = True
-    cfg.delay.send_delay_seconds = 0.0  # 测试不等延迟
-    cfg.access.mode = "off"
+    orig_kw = (
+        cfg.keyword.enabled,
+        list(cfg.keyword.keywords),
+        cfg.keyword.reply_text,
+        cfg.keyword.cooldown_seconds,
+        cfg.keyword.reply_in_group,
+    )
+    orig_delay = cfg.delay.send_delay_seconds
+    orig_acc = (
+        cfg.access.mode,
+        list(cfg.access.group_whitelist),
+        list(cfg.access.user_blacklist),
+        cfg.access.refused_hint,
+    )
+    orig_admins = list(cfg.permission.admin_users)
+    orig_send_delayed = p._send_text_delayed
+    try:
+        cfg.keyword.enabled = True
+        cfg.keyword.keywords = ["325是什么意思"]
+        cfg.keyword.reply_text = "坐好喽，答案是325分"
+        cfg.keyword.cooldown_seconds = 0
+        cfg.keyword.reply_in_group = True
+        cfg.delay.send_delay_seconds = 0.0  # 测试不等延迟
+        cfg.access.mode = "off"
 
-    _reset_send(p)
-    p._keyword_last_at.clear()
-    p._keyword_last_msg.clear()
-    p._self_ids = set()
+        _reset_send(p)
+        p._keyword_last_at.clear()
+        p._keyword_last_msg.clear()
+        p._self_ids = set()
 
-    # 1) 命中关键词 → 原样单条回复 + abort
-    res = await call_hook(p, "325是什么意思？", group_id="726536549")
-    assert isinstance(res, dict) and res.get("action") == "abort", res
-    assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "坐好喽，答案是325分", p.ctx.send.texts
-    assert len(p.ctx.send.texts) == 1, "关键词只回一条"
-    assert not p.ctx.send.images
-    print("  ✓ 关键词命中：单条原样回复并 abort")
+        # 1) 命中关键词 → 原样单条回复 + abort
+        res = await call_hook(p, "325是什么意思？", group_id="726536549")
+        assert isinstance(res, dict) and res.get("action") == "abort", res
+        assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "坐好喽，答案是325分", p.ctx.send.texts
+        assert len(p.ctx.send.texts) == 1, "关键词只回一条"
+        assert not p.ctx.send.images
+        print("  ✓ 关键词命中：单条原样回复并 abort")
 
-    # 2) 回显片段（文案自身）→ 不触发，放行给正常链路
-    _reset_send(p)
-    res = await call_hook(p, "真拿你没办法，坐好喽", group_id="726536549")
-    assert res is None, res
-    assert not p.ctx.send.texts
-    print("  ✓ 自身回显不触发（防自问自答）")
+        # 2) 回显片段（文案自身）→ 不触发，放行给正常链路
+        _reset_send(p)
+        res = await call_hook(p, "真拿你没办法，坐好喽", group_id="726536549")
+        assert res is None, res
+        assert not p.ctx.send.texts
+        print("  ✓ 自身回显不触发（防自问自答）")
 
-    # 3) 机器人自己的账号发的 → 不触发
-    _reset_send(p)
-    p._self_ids = {"99999"}
-    res = await call_hook(p, "325是什么意思", user_id="99999", group_id="726536549")
-    assert res is None, res
-    assert not p.ctx.send.texts
-    p._self_ids = set()
-    print("  ✓ 自身消息不触发")
+        # 3) 机器人自己的账号发的 → 不触发
+        _reset_send(p)
+        p._self_ids = {"99999"}
+        res = await call_hook(p, "325是什么意思", user_id="99999", group_id="726536549")
+        assert res is None, res
+        assert not p.ctx.send.texts
+        p._self_ids = set()
+        print("  ✓ 自身消息不触发")
 
-    # 4) 无关消息不触发
-    _reset_send(p)
-    res = await call_hook(p, "今天天气不错", group_id="726536549")
-    assert res is None, res
-    print("  ✓ 无关消息放行")
+        # 4) 无关消息不触发
+        _reset_send(p)
+        res = await call_hook(p, "今天天气不错", group_id="726536549")
+        assert res is None, res
+        print("  ✓ 无关消息放行")
 
-    # 5) 延迟配置真的被读取（用 monkeypatch 计数 sleep）
-    cfg.delay.send_delay_seconds = 2.0
-    slept = []
-    orig_sleep = p._send_text_delayed
-    async def spy(text, stream):
-        slept.append(cfg.delay.send_delay_seconds)
-        await orig_sleep(text, stream)
-    p._send_text_delayed = spy  # type: ignore[assignment]
-    _reset_send(p)
-    cfg.keyword.reply_text = "延迟测试"
-    await call_hook(p, "325是什么意思", group_id="726536549")
-    assert slept and slept[0] == 2.0, "关键词回复应走延迟发送路径"
-    p._send_text_delayed = orig_sleep  # type: ignore[assignment]
-    cfg.delay.send_delay_seconds = 0.0
-    print("  ✓ 回复延迟路径已接入")
+        # 5) 延迟配置真的被读取（用 monkeypatch 计数 sleep）
+        cfg.delay.send_delay_seconds = 2.0
+        slept = []
+        async def spy(text, stream):
+            slept.append(cfg.delay.send_delay_seconds)
+            await orig_send_delayed(text, stream)
+        p._send_text_delayed = spy  # type: ignore[assignment]
+        _reset_send(p)
+        cfg.keyword.reply_text = "延迟测试"
+        await call_hook(p, "325是什么意思", group_id="726536549")
+        assert slept and slept[0] == 2.0, "关键词回复应走延迟发送路径"
+        p._send_text_delayed = orig_send_delayed  # type: ignore[assignment]
+        cfg.delay.send_delay_seconds = 0.0
+        print("  ✓ 回复延迟路径已接入")
 
-    # 6) 关键词回复受 [access] 黑白名单约束（不可绕过访问限制）
-    cfg.access.mode = "whitelist"
-    cfg.access.group_whitelist = ["888888"]
-    cfg.access.refused_hint = ""
-    cfg.permission.admin_users = ["10000"]
-    _reset_send(p)
-    res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
-    assert res is None and not p.ctx.send.texts, f"非白名单群不应触发关键词回复: {res} {p.ctx.send.texts}"
-    # 管理员豁免仍可触发
-    _reset_send(p)
-    res = await call_hook(p, "325是什么意思", user_id="10000", group_id="726536549")
-    assert isinstance(res, dict) and res.get("action") == "abort" and p.ctx.send.texts, "管理员豁免应触发"
-    # 黑名单用户 + 统一拦截提示
-    cfg.access.mode = "off"
-    cfg.access.user_blacklist = ["20001"]
-    cfg.access.refused_hint = "暂未开放"
-    _reset_send(p)
-    res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
-    assert isinstance(res, dict) and res.get("action") == "abort", res
-    assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "暂未开放", p.ctx.send.texts
-    # 还原
-    cfg.access.user_blacklist = []
-    cfg.access.group_whitelist = []
-    cfg.access.refused_hint = ""
-    cfg.permission.admin_users = []
-    print("  ✓ 关键词回复受黑白名单约束（含静默/统一提示/管理员豁免）")
+        # 6) 关键词回复受 [access] 黑白名单约束（不可绕过访问限制）
+        cfg.access.mode = "whitelist"
+        cfg.access.group_whitelist = ["888888"]
+        cfg.access.refused_hint = ""
+        cfg.permission.admin_users = ["10000"]
+        _reset_send(p)
+        res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
+        assert res is None and not p.ctx.send.texts, f"非白名单群不应触发关键词回复: {res} {p.ctx.send.texts}"
+        # 管理员豁免仍可触发
+        _reset_send(p)
+        res = await call_hook(p, "325是什么意思", user_id="10000", group_id="726536549")
+        assert isinstance(res, dict) and res.get("action") == "abort" and p.ctx.send.texts, "管理员豁免应触发"
+        # 黑名单用户 + 统一拦截提示
+        cfg.access.mode = "off"
+        cfg.access.user_blacklist = ["20001"]
+        cfg.access.refused_hint = "暂未开放"
+        _reset_send(p)
+        res = await call_hook(p, "325是什么意思", user_id="20001", group_id="726536549")
+        assert isinstance(res, dict) and res.get("action") == "abort", res
+        assert p.ctx.send.texts and p.ctx.send.texts[-1][1] == "暂未开放", p.ctx.send.texts
+        print("  ✓ 关键词回复受黑白名单约束（含静默/统一提示/管理员豁免）")
+    finally:
+        (
+            cfg.keyword.enabled,
+            cfg.keyword.keywords,
+            cfg.keyword.reply_text,
+            cfg.keyword.cooldown_seconds,
+            cfg.keyword.reply_in_group,
+        ) = orig_kw
+        cfg.delay.send_delay_seconds = orig_delay
+        (
+            cfg.access.mode,
+            cfg.access.group_whitelist,
+            cfg.access.user_blacklist,
+            cfg.access.refused_hint,
+        ) = orig_acc
+        cfg.permission.admin_users = orig_admins
+        p._send_text_delayed = orig_send_delayed  # type: ignore[assignment]
+        p._self_ids = set()
+        p._keyword_last_at.clear()
+        p._keyword_last_msg.clear()
 
 
 async def test_fuzzy_item(p) -> None:
@@ -383,95 +448,116 @@ async def test_access(p) -> None:
     gid, uid, other = "828684887", "10001", "20002"
     gsess = real_session(group_id=gid)
     psess = real_session(user_id=uid)
+    orig_acc = (
+        cfg.access.mode,
+        cfg.access.allow_group,
+        list(cfg.access.group_whitelist),
+        list(cfg.access.group_blacklist),
+        list(cfg.access.private_whitelist),
+        list(cfg.access.private_blacklist),
+        list(cfg.access.user_blacklist),
+    )
+    orig_admins = list(cfg.permission.admin_users)
+    try:
+        # 关键回归：真实 session_id 是 MD5，群聊必须靠 message_info.group_info 判定
+        cfg.access.mode = "whitelist"
+        cfg.access.group_whitelist = [gid]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
+        assert p.ctx.send.texts, "群聊白名单命中却被拦（MD5 会话号判定失败）"
+        print("  ✓ 群聊白名单命中（MD5 会话号 + group_info）")
 
-    # 关键回归：真实 session_id 是 MD5，群聊必须靠 message_info.group_info 判定
-    cfg.access.mode = "whitelist"
-    cfg.access.group_whitelist = [gid]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
-    assert p.ctx.send.texts, "群聊白名单命中却被拦（MD5 会话号判定失败）"
-    print("  ✓ 群聊白名单命中（MD5 会话号 + group_info）")
+        # 群聊白名单未命中 → 静默（即便发送者在私聊白名单里也不该放行群聊）
+        cfg.access.private_whitelist = [other]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=real_session(group_id="999999"), group_id="999999")
+        assert not p.ctx.send.texts, "白名单外的群仍被响应"
+        print("  ✓ 群聊白名单未命中 → 静默（私聊白名单不参与群聊判定）")
 
-    # 群聊白名单未命中 → 静默（即便发送者在私聊白名单里也不该放行群聊）
-    cfg.access.private_whitelist = [other]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=real_session(group_id="999999"), group_id="999999")
-    assert not p.ctx.send.texts, "白名单外的群仍被响应"
-    print("  ✓ 群聊白名单未命中 → 静默（私聊白名单不参与群聊判定）")
+        # 私聊白名单命中 → 有响应；未命中 → 静默
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=psess)
+        assert p.ctx.send.texts, "私聊白名单命中却没响应"
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id="30003", session=real_session(user_id="30003"))
+        assert not p.ctx.send.texts, "私聊白名单外仍被响应"
+        print("  ✓ 私聊白名单只作用于私聊")
 
-    # 私聊白名单命中 → 有响应；未命中 → 静默
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=psess)
-    assert p.ctx.send.texts, "私聊白名单命中却没响应"
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id="30003", session=real_session(user_id="30003"))
-    assert not p.ctx.send.texts, "私聊白名单外仍被响应"
-    print("  ✓ 私聊白名单只作用于私聊")
+        # 群聊黑名单优先于群聊白名单
+        cfg.access.group_blacklist = [gid]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
+        assert not p.ctx.send.texts, "群聊黑名单没有优先于白名单"
+        print("  ✓ 群聊黑名单优先")
+        cfg.access.group_blacklist = []
 
-    # 群聊黑名单优先于群聊白名单
-    cfg.access.group_blacklist = [gid]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
-    assert not p.ctx.send.texts, "群聊黑名单没有优先于白名单"
-    print("  ✓ 群聊黑名单优先")
-    cfg.access.group_blacklist = []
+        # 私聊黑名单
+        cfg.access.mode = "off"
+        cfg.access.private_blacklist = [other]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=psess)
+        assert not p.ctx.send.texts, "私聊黑名单没有生效"
+        print("  ✓ 私聊黑名单生效")
+        cfg.access.private_blacklist = []
 
-    # 私聊黑名单
-    cfg.access.mode = "off"
-    cfg.access.private_blacklist = [other]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=psess)
-    assert not p.ctx.send.texts, "私聊黑名单没有生效"
-    print("  ✓ 私聊黑名单生效")
-    cfg.access.private_blacklist = []
+        # 全局用户黑名单：群里也挡
+        cfg.access.user_blacklist = [other]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
+        assert not p.ctx.send.texts, "全局用户黑名单没有生效"
+        print("  ✓ 全局用户黑名单")
+        cfg.access.user_blacklist = []
 
-    # 全局用户黑名单：群里也挡
-    cfg.access.user_blacklist = [other]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
-    assert not p.ctx.send.texts, "全局用户黑名单没有生效"
-    print("  ✓ 全局用户黑名单")
-    cfg.access.user_blacklist = []
+        # 管理员豁免
+        cfg.access.mode = "whitelist"
+        cfg.permission.admin_users = [uid]
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=uid, session=real_session(group_id="777777"), group_id="777777")
+        assert p.ctx.send.texts, "管理员没有被豁免"
+        print("  ✓ 管理员豁免")
 
-    # 管理员豁免
-    cfg.access.mode = "whitelist"
-    cfg.permission.admin_users = [uid]
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=uid, session=real_session(group_id="777777"), group_id="777777")
-    assert p.ctx.send.texts, "管理员没有被豁免"
-    print("  ✓ 管理员豁免")
+        # 关掉群聊
+        cfg.access.mode = "off"
+        cfg.access.allow_group = False
+        _reset_send(p)
+        await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
+        assert not p.ctx.send.texts, "allow_group=false 仍然响应"
+        print("  ✓ allow_group 开关生效")
 
-    # 关掉群聊
-    cfg.access.mode = "off"
-    cfg.access.allow_group = False
-    _reset_send(p)
-    await call_hook(p, "/ark", user_id=other, session=gsess, group_id=gid)
-    assert not p.ctx.send.texts, "allow_group=false 仍然响应"
-    print("  ✓ allow_group 开关生效")
+        # 工具入口同样受名单约束（传入宿主真实上下文 stream_id/group_id/user_id，绝不依赖全局 _last_*）
+        cfg.access.allow_group = True
+        cfg.access.user_blacklist = [other]
+        res = await p.tool_drop(item="固源岩", stream_id=gsess, group_id=gid, user_id=other)
+        # 工具入口的拒答不应泄漏具体拦截原因（如「你在黑名单里」），只给通用文案
+        assert "不可用" in res["content"] and "黑名单" not in res["content"], res
+        print("  ✓ @Tool 入口也走黑白名单（且不泄漏拦截原因）")
 
-    # 工具入口同样受名单约束（传入宿主真实上下文 stream_id/group_id/user_id，绝不依赖全局 _last_*）
-    cfg.access.allow_group = True
-    cfg.access.user_blacklist = [other]
-    res = await p.tool_drop(item="固源岩", stream_id=gsess, group_id=gid, user_id=other)
-    # 工具入口的拒答不应泄漏具体拦截原因（如「你在黑名单里」），只给通用文案
-    assert "不可用" in res["content"] and "黑名单" not in res["content"], res
-    print("  ✓ @Tool 入口也走黑白名单（且不泄漏拦截原因）")
+        # 还原并测状态查询
+        cfg.access.user_blacklist = []
+        cfg.permission.admin_users = []
+        cfg.access.group_whitelist = []
+        cfg.access.private_whitelist = []
+        p._last_user_id = uid
+        p._last_stream_id = gsess
 
-    # 还原
-    cfg.access.user_blacklist = []
-    cfg.permission.admin_users = []
-    cfg.access.group_whitelist = []
-    cfg.access.private_whitelist = []
-    p._last_user_id = uid
-    p._last_stream_id = gsess
-
-    # 状态查询：应认得出群聊与群号
-    _reset_send(p)
-    await call_hook(p, "/ark 状态", user_id=uid, session=gsess, group_id=gid)
-    _, text = p.ctx.send.texts[-1]
-    assert "会话号" in text and "名单模式" in text, text
-    assert "群聊" in text and gid in text, text
-    print("  ✓ 状态自查（认得群聊 + 群号）")
+        # 状态查询：应认得出群聊与群号
+        _reset_send(p)
+        await call_hook(p, "/ark 状态", user_id=uid, session=gsess, group_id=gid)
+        _, text = p.ctx.send.texts[-1]
+        assert "会话号" in text and "名单模式" in text, text
+        assert "群聊" in text and gid in text, text
+        print("  ✓ 状态自查（认得群聊 + 群号）")
+    finally:
+        (
+            cfg.access.mode,
+            cfg.access.allow_group,
+            cfg.access.group_whitelist,
+            cfg.access.group_blacklist,
+            cfg.access.private_whitelist,
+            cfg.access.private_blacklist,
+            cfg.access.user_blacklist,
+        ) = orig_acc
+        cfg.permission.admin_users = orig_admins
 
 
 async def test_recruit_scan(p) -> None:
@@ -533,6 +619,63 @@ async def test_recruit_scan_gold5(p) -> None:
     missing = [t for t in expect if t not in tags]
     assert not missing, f"没认出来：{missing}（实际 {tags}）"
     print(f"  ✓ 金色高亮的资深干员也能认出（{len(tags)} 个）")
+
+
+async def test_recruit_scan_selected(p) -> None:
+    """公招截图中已被勾选的标签（亮蓝底白字 + 高星亮黄底黑字）及裁剪面板均能准确识别。"""
+    from PIL import Image, ImageDraw
+    from arkmaster import recruit_render, recruit_scan
+    from arkmaster.recruit import RecruitOp
+
+    assert recruit_scan.np is not None, "缺少 numpy 依赖，公招识图回归不能假通过"
+    f = recruit_scan._font(18)
+
+    # 1. 混合勾选场景：已勾选普通(蓝底白字) + 已勾选6★/5★(黄底黑字) + 未勾选普通(灰底白字)
+    canvas = Image.new("RGB", (1024, 576), (60, 60, 65))
+    d = ImageDraw.Draw(canvas)
+    d.rectangle((158, 265, 858, 405), fill=(240, 240, 240))
+    buttons = [
+        ("近卫干员", (300, 288), (1, 153, 221), (250, 255, 255)),      # 已勾选普通
+        ("高级资深干员", (434, 288), (255, 217, 4), (32, 22, 5)),      # 已勾选 6★（反色黑字）
+        ("资深干员", (568, 288), (255, 217, 4), (32, 22, 5)),          # 已勾选 5★（反色黑字）
+        ("快速复活", (300, 346), (45, 45, 45), (230, 230, 230)),       # 未勾选普通
+        ("支援机械", (434, 346), (45, 45, 45), (230, 230, 230)),       # 未勾选普通
+    ]
+    for label, (bx, by), bg, fg in buttons:
+        d.rectangle((bx, by + 3, bx + 116, by + 40), fill=(195, 195, 195))
+        d.rectangle((bx, by, bx + 116, by + 37), fill=bg)
+        d.text((bx + 58, by + 18), label, font=f, fill=fg, anchor="mm")
+
+    expect = ["近卫", "快速复活", "支援机械", "资深干员", "高级资深干员"]
+    tags, _unc, ui_ok = recruit_scan.read_tags_detail(canvas)
+    assert ui_ok is True, f"已勾选混合截图未通过版式校验：tags={tags}"
+    assert [t for t in expect if t not in tags] == [], f"已勾选混合截图漏检：{tags} (expect {expect})"
+
+    # 2. 仅裁剪出 5 个标签按钮区域也要能识别
+    cropped = canvas.crop((285, 275, 700, 398))
+    c_tags, _c_unc, c_ok = recruit_scan.read_tags_detail(cropped)
+    assert c_ok is True and [t for t in expect if t not in c_tags] == [], (
+        f"裁剪标签面板识别异常：ok={c_ok} tags={c_tags}"
+    )
+
+    # 3. 仅 2 个标签且含亮黄底高资时，ui_ok 仍应放行（不能因黄底高亮度误拒）
+    two = Image.new("RGB", (1024, 576), (60, 60, 65))
+    d2 = ImageDraw.Draw(two)
+    d2.rectangle((158, 265, 858, 405), fill=(240, 240, 240))
+    d2.rectangle((300, 288, 416, 325), fill=(255, 217, 4))
+    d2.text((358, 306), "高级资深干员", font=f, fill=(32, 22, 5), anchor="mm")
+    d2.rectangle((434, 288, 550, 325), fill=(1, 153, 221))
+    d2.text((492, 306), "近卫干员", font=f, fill=(250, 255, 255), anchor="mm")
+    t2, _u2, ok2 = recruit_scan.read_tags_detail(two)
+    assert ok2 is True and set(t2) == {"近卫", "高级资深干员"}, f"2 标签已勾选校验失败：ok={ok2} tags={t2}"
+
+    # 4. 插件自家渲染的含高资+小车公招结果卡仍绝不误判为截图
+    gold_card = recruit_render.render_recruit(
+        expect,
+        [recruit_render.Combo(("高级资深干员", "近卫"), [RecruitOp("银灰", 6, ["近卫", "高级资深干员"])])],
+    )
+    assert recruit_scan.has_recruit_ui(gold_card) is False, "渲染的含高资结果卡被误判成公招截图"
+    print(f"  ✓ 已勾选亮蓝/亮黄标签与裁剪面板均可准确识别（{len(tags)} 个）且自家结果卡零误触")
 
 
 async def test_schema_labels(p) -> None:
@@ -673,56 +816,59 @@ async def test_auto_sync(p) -> None:
     tmp = tempfile.mkdtemp(prefix="arksync-")
     orig_cache = p.config.basic.cache_dir
     orig_service = p._service
-    p.config.basic.cache_dir = os.path.join(tmp, "cache")  # 状态文件落在 tmp 里，互不干扰
-
-    # 1. 同步时间落盘 + 人类可读
-    assert p._read_last_sync() == 0.0
-    p._write_last_sync(12345.0)
-    assert abs(p._read_last_sync() - 12345.0) < 1e-6
-    assert "从未" in p._fmt_ago(0.0)
-    assert p._fmt_ago(time.time()) == "刚刚"
-    assert "小时前" in p._fmt_ago(time.time() - 7200)
-    print("  ✓ 同步时间落盘与格式化")
-
-    # 2. 跑一次自动更新（走替身，不联网）
-    fake = _FakeSvc()
-    p._service = fake  # type: ignore[assignment]
-    p._write_last_sync(0.0)
-    await p._auto_sync_once()
-    assert fake.calls == 1, fake.calls
-    assert p._read_last_sync() > 0, "更新后应记录时间"
-    print("  ✓ 自动更新执行一次并记录时间")
-
-    # 3. 关掉自动更新后，循环不会去同步
-    p.config.sync.enabled = False
-    fake.calls = 0
-    task = asyncio.create_task(p._auto_sync_loop())
-    await asyncio.sleep(0.1)
-    task.cancel()
+    orig_warmup = p._warmup
     try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    assert fake.calls == 0, fake.calls
-    print("  ✓ 关闭自动更新后不再同步")
+        p.config.basic.cache_dir = os.path.join(tmp, "cache")  # 状态文件落在 tmp 里，互不干扰
 
-    # 4. 生命周期：on_load 起任务、on_unload 收任务
-    async def _noop() -> None:
-        return None
+        # 1. 同步时间落盘 + 人类可读
+        assert p._read_last_sync() == 0.0
+        p._write_last_sync(12345.0)
+        assert abs(p._read_last_sync() - 12345.0) < 1e-6
+        assert "从未" in p._fmt_ago(0.0)
+        assert p._fmt_ago(time.time()) == "刚刚"
+        assert "小时前" in p._fmt_ago(time.time() - 7200)
+        print("  ✓ 同步时间落盘与格式化")
 
-    p._warmup = _noop  # type: ignore[assignment]  # 避免预热联网
-    await p.on_load()
-    assert p._sync_task is not None, "on_load 应启动自动更新任务"
-    await p.on_unload()
-    assert p._sync_task is None, "on_unload 应停掉自动更新任务"
-    print("  ✓ on_load 起任务 / on_unload 收任务")
+        # 2. 跑一次自动更新（走替身，不联网）
+        fake = _FakeSvc()
+        p._service = fake  # type: ignore[assignment]
+        p._write_last_sync(0.0)
+        await p._auto_sync_once()
+        assert fake.calls == 1, fake.calls
+        assert p._read_last_sync() > 0, "更新后应记录时间"
+        print("  ✓ 自动更新执行一次并记录时间")
 
-    # 还原现场，别污染后面的用例（重新 on_load 恢复已加载生命周期状态）
-    p.config.basic.cache_dir = orig_cache
-    p.config.sync.enabled = True
-    await p.on_load()
-    p._service = orig_service
-    shutil.rmtree(tmp, ignore_errors=True)
+        # 3. 关掉自动更新后，循环不会去同步
+        p.config.sync.enabled = False
+        fake.calls = 0
+        task = asyncio.create_task(p._auto_sync_loop())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert fake.calls == 0, fake.calls
+        print("  ✓ 关闭自动更新后不再同步")
+
+        # 4. 生命周期：on_load 起任务、on_unload 收任务
+        async def _noop() -> None:
+            return None
+
+        p._warmup = _noop  # type: ignore[assignment]  # 避免预热联网
+        await p.on_load()
+        assert p._sync_task is not None, "on_load 应启动自动更新任务"
+        await p.on_unload()
+        assert p._sync_task is None, "on_unload 应停掉自动更新任务"
+        print("  ✓ on_load 起任务 / on_unload 收任务")
+    finally:
+        # 还原现场，别污染后面的用例（重新 on_load 恢复已加载生命周期状态）
+        p.config.basic.cache_dir = orig_cache
+        p.config.sync.enabled = True
+        p._warmup = orig_warmup  # type: ignore[assignment]
+        await p.on_load()
+        p._service = orig_service
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def test_riic_removed(p) -> None:
@@ -913,183 +1059,192 @@ async def test_broadcast(p) -> None:
     orig_service = p._service
     orig_ids = list(p.config.broadcast.group_ids)
     orig_enabled = p.config.broadcast.enabled
-    p.config.basic.cache_dir = os.path.join(tmp, "cache")
-    p.config.broadcast.enabled = True
-    p.config.broadcast.group_ids = ["828684887"]
-    p.config.broadcast.at_hour = 16
-    p._announced = {}
-
-    end = time.time() + 6 * 3600  # 6 小时后结束
-    rows = [{"type": "activity", "name": "测试活动", "left": "剩 6.0 小时",
-             "end": "11-08 22:00", "end_ts": end,
-             "key": f"activity:测试活动:{int(end)}"}]
-    fake = _FakeCalendarSvc(rows=rows)
-    p._service = fake  # type: ignore[assignment]
-
-    # 1. 还没到「结束前一天 16:00」→ 不播报
-    assert await p._broadcast_once(now=end - 3 * 86400) == []
-    assert fake.cards == 0
-    print("  ✓ 未到提醒时间不播报")
-
-    # 2. 到点后 → 往白名单群发图 + 文字（人设不可用时退回固定文案）
-    _reset_send(p)
-    p.ctx.persona_text = ""
-    fired = await p._broadcast_once(now=end - 6 * 3600)
-    assert fired, "到点却没有播报"
-    assert fake.cards == 1
-    assert p.ctx.send.images, "播报没发图"
-    stream, b64 = p.ctx.send.images[-1]
-    assert stream == p._guess_stream("qq", "828684887"), stream
-    assert base64.b64decode(b64)[:4] == b"\x89PNG"
-    assert p.ctx.send.texts, "既没人设文案也没有兜底文字"
-    assert "活动即将结束" in p.ctx.send.texts[-1][1], p.ctx.send.texts[-1]
-    print("  ✓ 到点向播报白名单群发图 + 兜底文字")
-
-    # 2b. 人设可用时用宿主回复人设生成的文案
-    p._announced = {}
-    _reset_send(p)
-    p.ctx.persona_text = "兄弟们，签到别拖到最后一天啊，今晚就过期了。"
-    await p._broadcast_once(now=end - 6 * 3600)
-    assert p.ctx.send.texts[-1][1] == p.ctx.persona_text, p.ctx.send.texts[-1]
-    assert any(m == "maisaka.reply.generate" for m, _ in p.ctx.capabilities), p.ctx.capabilities
-    print("  ✓ 优先使用宿主回复人设生成的文案")
-
-    # 3. 同一条活动不重复播报（记录已落盘）
-    assert p._announced, "没有记录已播报"
-    assert await p._broadcast_once(now=end - 5 * 3600) == [], "重复播报了"
-    assert fake.cards == 2
-    saved = json.loads(p._state_file("broadcast_state.json").read_text(encoding="utf-8"))
-    assert saved["announced"], saved
-    print("  ✓ 同一活动不重复播报，且已持久化")
-
-    # 3b. 错过窗口（那段时间机器人不在线）→ 结束后 12 小时内补一句
-    p._announced = {}
-    p.ctx.persona_text = ""
-    _reset_send(p)
-    assert await p._broadcast_once(now=end + 3 * 3600), "错过窗口后没有补发"
-    assert p.ctx.send.texts, "补发只有图没有文字"
-    p._announced = {}
-    _reset_send(p)
-    assert await p._broadcast_once(now=end + 20 * 3600) == [], "超过宽限期还在播报"
-    print("  ✓ 错过窗口 12 小时内补发，超过则不再提")
-
-    # 4. 学到真实会话号后优先用它
-    p._known_sessions = {"828684887": "learned-session"}
-    p._announced = {}
-    _reset_send(p)
-    await p._broadcast_once(now=end - 4 * 3600)
-    assert p.ctx.send.images[-1][0] == "learned-session", p.ctx.send.images[-1]
-    print("  ✓ 优先使用学到的群会话号")
-
-    # 4b. 状态文案：不暴露具体群号，只提示本群是否在白名单（严格按显式 chat_id，不借用 _last_chat_id）
-    p._last_chat_id = "828684887"
-    text_no_ctx = p._broadcast_status_text()
-    assert "本群：" not in text_no_ctx, f"缺 chat_id 时误借了 _last_chat_id：{text_no_ctx}"
-    text = p._broadcast_status_text(chat_id="828684887")
-    assert "828684887" not in text, "播报状态不能列出具体群号"
-    assert "本群：在播报白名单内" in text and "16:00" in text, text
-    assert "本群：不在播报白名单内" in p._broadcast_status_text(chat_id="别的群")
-    p.config.broadcast.group_ids = []
-    assert "没有配置播报白名单群" in p._broadcast_status_text(chat_id="828684887")
-    p.config.broadcast.group_ids = orig_ids
-    print("  ✓ 播报状态文案脱敏（只提示本群是否在名单，且严禁借用 _last_chat_id）")
-
-    # 4c. 指令： 播报 / 播报 测试
-    assert p._parse_command("播报")[0] == "broadcast"
-    assert p._parse_command("播报 测试")[1]["action"] == "test"
-    p._announced = {}
-    _reset_send(p)
-    p._last_stream_id = "learned-session"
-    body_no_ctx, img_no_ctx = await p._answer("broadcast", {"action": "test"})
-    assert img_no_ctx is None and "缺少会话上下文" in body_no_ctx and not p.ctx.send.images
-    body, image = await p._answer("broadcast", {"action": "test", "_ctx": {"stream_id": "learned-session"}})
-    assert image is None and body == "", (body, image)
-    assert p.ctx.send.images and p.ctx.send.images[-1][0] == "learned-session"
-    assert p.ctx.send.texts, "测试播报没有文字"
-    p._last_stream_id = ""
-    print("  ✓ /ark 播报 测试 在当前会话立刻试发（无上下文不串台）")
-
-    # 5. 开播播报：刚开启的活动即时提醒
-    saved_rows = fake.rows
-    fake.rows = []
-    p.config.broadcast.group_ids = ["828684887"]
-    started = time.time() - 3600
-    fake.start_rows = [
-        {
-            "type": "activity",
-            "name": "新活动",
-            "display_name": "新活动",
-            "span": "11-22 16:00 → 12-02 03:59",
-            "start": "2026-11-22 16:00",
-            "end": "2026-12-02 03:59",
-            "left": "剩 9.7 天",
-            "status": "current",
-            "start_ts": started,
-        }
-    ]
-    p.config.broadcast.notify_start = True
-    p._announced = {}
-    p.ctx.persona_text = ""
-    _reset_send(p)
-    fired = await p._broadcast_once(now=started + 3600)
-    assert fired, f"活动开启却没有播报 texts={p.ctx.send.texts} logs={p.ctx.logger.records[-6:]}"
-    assert "新活动开启" in p.ctx.send.texts[-1][1], p.ctx.send.texts[-1]
-    assert any(k.startswith("start:") for k in p._announced), p._announced
-    print("  ✓ 活动开始也会播报")
-
-    # 5b. 关掉开播开关后安静
-    p.config.broadcast.notify_start = False
-    p._announced = {}
-    _reset_send(p)
-    assert await p._broadcast_once(now=started + 3600) == []
-    assert not p.ctx.send.images
-    p.config.broadcast.notify_start = True
-    fake.start_rows = []
-    fake.rows = saved_rows
-    p.config.broadcast.group_ids = orig_ids
-    print("  ✓ 关闭开播提醒后安静")
-
-    # 5c. 启动初期适配器未连接（ctx.send.image / text 返回 False 而不抛异常）：
-    #     绝不能误记为已播报，等适配器恢复后下一轮必须能自动补发
-    p.config.broadcast.group_ids = ["828684887"]
-    p._announced = {}
-    _reset_send(p)
+    orig_at_hour = p.config.broadcast.at_hour
+    orig_notify_start = p.config.broadcast.notify_start
     orig_send_img = p.ctx.send.image
     orig_send_txt = p.ctx.send.text
+    orig_persona = p.ctx.persona_text
+    try:
+        p.config.basic.cache_dir = os.path.join(tmp, "cache")
+        p.config.broadcast.enabled = True
+        p.config.broadcast.group_ids = ["828684887"]
+        p.config.broadcast.at_hour = 16
+        p._announced = {}
 
-    async def _fail_img(b64: str, stream_id: str = "") -> bool:
-        return False
+        end = time.time() + 6 * 3600  # 6 小时后结束
+        rows = [{"type": "activity", "name": "测试活动", "left": "剩 6.0 小时",
+                 "end": "11-08 22:00", "end_ts": end,
+                 "key": f"activity:测试活动:{int(end)}"}]
+        fake = _FakeCalendarSvc(rows=rows)
+        p._service = fake  # type: ignore[assignment]
 
-    async def _fail_txt(txt: str, stream_id: str = "") -> bool:
-        return False
+        # 1. 还没到「结束前一天 16:00」→ 不播报
+        assert await p._broadcast_once(now=end - 3 * 86400) == []
+        assert fake.cards == 0
+        print("  ✓ 未到提醒时间不播报")
 
-    p.ctx.send.image = _fail_img  # type: ignore[assignment]
-    p.ctx.send.text = _fail_txt  # type: ignore[assignment]
-    assert await p._broadcast_once(now=end - 3 * 3600) == [], "发送返回 False 时不应算播报成功"
-    assert not p._announced, f"发送失败时绝不能写入 _announced：{p._announced}"
-    p.ctx.send.image = orig_send_img  # type: ignore[assignment]
-    p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
-    recovered = await p._broadcast_once(now=end - 3 * 3600 + 60)
-    assert recovered, "适配器恢复后下一轮应成功补发"
-    assert p._announced, "补发成功后应记录去重状态"
-    p.config.broadcast.group_ids = orig_ids
-    print("  ✓ 适配器未就绪（send 返回 False）时不吞去重状态，恢复后自动补发")
+        # 2. 到点后 → 往白名单群发图 + 文字（人设不可用时退回固定文案）
+        _reset_send(p)
+        p.ctx.persona_text = ""
+        fired = await p._broadcast_once(now=end - 6 * 3600)
+        assert fired, "到点却没有播报"
+        assert fake.cards == 1
+        assert p.ctx.send.images, "播报没发图"
+        stream, b64 = p.ctx.send.images[-1]
+        assert stream == p._guess_stream("qq", "828684887"), stream
+        assert base64.b64decode(b64)[:4] == b"\x89PNG"
+        assert p.ctx.send.texts, "既没人设文案也没有兜底文字"
+        assert "活动即将结束" in p.ctx.send.texts[-1][1], p.ctx.send.texts[-1]
+        print("  ✓ 到点向播报白名单群发图 + 兜底文字")
 
-    # 6. 关掉总开关就什么都不做
-    p.config.broadcast.enabled = False
-    p._announced = {}
-    _reset_send(p)
-    assert await p._broadcast_once(now=end - 2 * 3600) == []
-    assert not p.ctx.send.images
-    print("  ✓ 关闭后不播报")
+        # 2b. 人设可用时用宿主回复人设生成的文案
+        p._announced = {}
+        _reset_send(p)
+        p.ctx.persona_text = "兄弟们，签到别拖到最后一天啊，今晚就过期了。"
+        await p._broadcast_once(now=end - 6 * 3600)
+        assert p.ctx.send.texts[-1][1] == p.ctx.persona_text, p.ctx.send.texts[-1]
+        assert any(m == "maisaka.reply.generate" for m, _ in p.ctx.capabilities), p.ctx.capabilities
+        print("  ✓ 优先使用宿主回复人设生成的文案")
 
-    p.config.broadcast.enabled = orig_enabled
-    p.config.broadcast.group_ids = orig_ids
-    p.config.basic.cache_dir = orig_cache
-    p._service = orig_service
-    p._announced = {}
-    p._known_sessions = {}
-    shutil.rmtree(tmp, ignore_errors=True)
+        # 3. 同一条活动不重复播报（记录已落盘）
+        assert p._announced, "没有记录已播报"
+        assert await p._broadcast_once(now=end - 5 * 3600) == [], "重复播报了"
+        assert fake.cards == 2
+        saved = json.loads(p._state_file("broadcast_state.json").read_text(encoding="utf-8"))
+        assert saved["announced"], saved
+        print("  ✓ 同一活动不重复播报，且已持久化")
+
+        # 3b. 错过窗口（那段时间机器人不在线）→ 结束后 12 小时内补一句
+        p._announced = {}
+        p.ctx.persona_text = ""
+        _reset_send(p)
+        assert await p._broadcast_once(now=end + 3 * 3600), "错过窗口后没有补发"
+        assert p.ctx.send.texts, "补发只有图没有文字"
+        p._announced = {}
+        _reset_send(p)
+        assert await p._broadcast_once(now=end + 20 * 3600) == [], "超过宽限期还在播报"
+        print("  ✓ 错过窗口 12 小时内补发，超过则不再提")
+
+        # 4. 学到真实会话号后优先用它
+        p._known_sessions = {"828684887": "learned-session"}
+        p._announced = {}
+        _reset_send(p)
+        await p._broadcast_once(now=end - 4 * 3600)
+        assert p.ctx.send.images[-1][0] == "learned-session", p.ctx.send.images[-1]
+        print("  ✓ 优先使用学到的群会话号")
+
+        # 4b. 状态文案：不暴露具体群号，只提示本群是否在白名单（严格按显式 chat_id，不借用 _last_chat_id）
+        p._last_chat_id = "828684887"
+        text_no_ctx = p._broadcast_status_text()
+        assert "本群：" not in text_no_ctx, f"缺 chat_id 时误借了 _last_chat_id：{text_no_ctx}"
+        text = p._broadcast_status_text(chat_id="828684887")
+        assert "828684887" not in text, "播报状态不能列出具体群号"
+        assert "本群：在播报白名单内" in text and "16:00" in text, text
+        assert "本群：不在播报白名单内" in p._broadcast_status_text(chat_id="别的群")
+        p.config.broadcast.group_ids = []
+        assert "没有配置播报白名单群" in p._broadcast_status_text(chat_id="828684887")
+        p.config.broadcast.group_ids = orig_ids
+        print("  ✓ 播报状态文案脱敏（只提示本群是否在名单，且严禁借用 _last_chat_id）")
+
+        # 4c. 指令： 播报 / 播报 测试
+        assert p._parse_command("播报")[0] == "broadcast"
+        assert p._parse_command("播报 测试")[1]["action"] == "test"
+        p._announced = {}
+        _reset_send(p)
+        p._last_stream_id = "learned-session"
+        body_no_ctx, img_no_ctx = await p._answer("broadcast", {"action": "test"})
+        assert img_no_ctx is None and "缺少会话上下文" in body_no_ctx and not p.ctx.send.images
+        body, image = await p._answer("broadcast", {"action": "test", "_ctx": {"stream_id": "learned-session"}})
+        assert image is None and body == "", (body, image)
+        assert p.ctx.send.images and p.ctx.send.images[-1][0] == "learned-session"
+        assert p.ctx.send.texts, "测试播报没有文字"
+        p._last_stream_id = ""
+        print("  ✓ /ark 播报 测试 在当前会话立刻试发（无上下文不串台）")
+
+        # 5. 开播播报：刚开启的活动即时提醒
+        saved_rows = fake.rows
+        fake.rows = []
+        p.config.broadcast.group_ids = ["828684887"]
+        started = time.time() - 3600
+        fake.start_rows = [
+            {
+                "type": "activity",
+                "name": "新活动",
+                "display_name": "新活动",
+                "span": "11-22 16:00 → 12-02 03:59",
+                "start": "2026-11-22 16:00",
+                "end": "2026-12-02 03:59",
+                "left": "剩 9.7 天",
+                "status": "current",
+                "start_ts": started,
+            }
+        ]
+        p.config.broadcast.notify_start = True
+        p._announced = {}
+        p.ctx.persona_text = ""
+        _reset_send(p)
+        fired = await p._broadcast_once(now=started + 3600)
+        assert fired, f"活动开启却没有播报 texts={p.ctx.send.texts} logs={p.ctx.logger.records[-6:]}"
+        assert "新活动开启" in p.ctx.send.texts[-1][1], p.ctx.send.texts[-1]
+        assert any(k.startswith("start:") for k in p._announced), p._announced
+        print("  ✓ 活动开始也会播报")
+
+        # 5b. 关掉开播开关后安静
+        p.config.broadcast.notify_start = False
+        p._announced = {}
+        _reset_send(p)
+        assert await p._broadcast_once(now=started + 3600) == []
+        assert not p.ctx.send.images
+        p.config.broadcast.notify_start = True
+        fake.start_rows = []
+        fake.rows = saved_rows
+        p.config.broadcast.group_ids = orig_ids
+        print("  ✓ 关闭开播提醒后安静")
+
+        # 5c. 启动初期适配器未连接（ctx.send.image / text 返回 False 而不抛异常）：
+        #     绝不能误记为已播报，等适配器恢复后下一轮必须能自动补发
+        p.config.broadcast.group_ids = ["828684887"]
+        p._announced = {}
+        _reset_send(p)
+
+        async def _fail_img(b64: str, stream_id: str = "") -> bool:
+            return False
+
+        async def _fail_txt(txt: str, stream_id: str = "") -> bool:
+            return False
+
+        p.ctx.send.image = _fail_img  # type: ignore[assignment]
+        p.ctx.send.text = _fail_txt  # type: ignore[assignment]
+        assert await p._broadcast_once(now=end - 3 * 3600) == [], "发送返回 False 时不应算播报成功"
+        assert not p._announced, f"发送失败时绝不能写入 _announced：{p._announced}"
+        p.ctx.send.image = orig_send_img  # type: ignore[assignment]
+        p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
+        recovered = await p._broadcast_once(now=end - 3 * 3600 + 60)
+        assert recovered, "适配器恢复后下一轮应成功补发"
+        assert p._announced, "补发成功后应记录去重状态"
+        p.config.broadcast.group_ids = orig_ids
+        print("  ✓ 适配器未就绪（send 返回 False）时不吞去重状态，恢复后自动补发")
+
+        # 6. 关掉总开关就什么都不做
+        p.config.broadcast.enabled = False
+        p._announced = {}
+        _reset_send(p)
+        assert await p._broadcast_once(now=end - 2 * 3600) == []
+        assert not p.ctx.send.images
+        print("  ✓ 关闭后不播报")
+    finally:
+        p.ctx.send.image = orig_send_img  # type: ignore[assignment]
+        p.ctx.send.text = orig_send_txt  # type: ignore[assignment]
+        p.ctx.persona_text = orig_persona
+        p.config.broadcast.enabled = orig_enabled
+        p.config.broadcast.group_ids = orig_ids
+        p.config.broadcast.at_hour = orig_at_hour
+        p.config.broadcast.notify_start = orig_notify_start
+        p.config.basic.cache_dir = orig_cache
+        p._service = orig_service
+        p._announced = {}
+        p._known_sessions = {}
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def test_single_char_and_followup_suppression(p) -> None:
@@ -1318,12 +1473,12 @@ async def test_v266_audit_regressions(p) -> None:
     peng._items = [{"itemId": "1", "name": "异铁", "alias": {}}, {"itemId": "2", "name": "糖", "alias": {}}]
     peng._items_ts = time.time()
     assert peng.find_item("铁") is None and (peng.find_item("糖") or {}).get("name") == "糖"
-    peng._stages = [
+    peng._stages["CN"] = [
         {"stageId": "main_01-07", "code": "1-7", "stageType": "MAIN", "apCost": 6},
         {"stageId": "act_old_01", "code": "OLD-1", "stageType": "ACTIVITY", "apCost": 18,
          "existence": {"CN": {"exist": True, "openTime": 1000, "closeTime": 2000}}},
     ]
-    peng._stages_ts = time.time()
+    peng._stages_ts["CN"] = time.time()
     assert [s["stageId"] for s in peng.usable_stages()] == ["main_01-07"]
     scaled_png = op_render.to_png_bytes(_PILImage.new("RGB", (1080, 540), (20, 24, 30)), 400)
     with _PILImage.open(io.BytesIO(scaled_png)) as im_check:
@@ -1388,14 +1543,17 @@ async def test_v266_audit_regressions(p) -> None:
 
     # 11c. close_http_pool 后禁止重建连接池，reopen_http_pool 后恢复
     if ark_net._httpx is not None:
-        ark_net.reopen_http_pool()
-        cli_a = ark_net._get_http_client()
-        assert cli_a is not None
-        ark_net.close_http_pool()
-        assert ark_net._get_http_client() is None, "close_http_pool 后仍重建了无人回收的连接池"
-        ark_net.reopen_http_pool()
-        cli_b = ark_net._get_http_client()
-        assert cli_b is not None and cli_b is not cli_a
+        try:
+            ark_net.reopen_http_pool()
+            cli_a = ark_net._get_http_client()
+            assert cli_a is not None
+            ark_net.close_http_pool()
+            assert ark_net._get_http_client() is None, "close_http_pool 后仍重建了无人回收的连接池"
+            ark_net.reopen_http_pool()
+            cli_b = ark_net._get_http_client()
+            assert cli_b is not None and cli_b is not cli_a
+        finally:
+            ark_net.reopen_http_pool()
 
     # 11d. find_enemy(allow_network=False, allow_disk=False) 严格纯内存零盘读
     tmp_mem = tempfile.mkdtemp(prefix="ark-memonly-")
@@ -2793,8 +2951,10 @@ class FakeEl {
     this.attrs = {};
     this._cls = new Set();
     this._innerHTML = "";
+    this._innerHTMLWrites = 0;
     this.textContent = "";
     this.disabled = false;
+    this.inert = false;
     this.src = "";
     this.alt = "";
     this.className = "";
@@ -2815,10 +2975,13 @@ class FakeEl {
       toggle: (c, f) => (f === undefined ? (this._cls.has(c) ? this._cls.delete(c) : this._cls.add(c)) : (f ? this._cls.add(c) : this._cls.delete(c))),
     };
   }
-  set innerHTML(v) { this._innerHTML = String(v); }
+  get isConnected() { return this.connected; }
+  set innerHTML(v) { this._innerHTMLWrites += 1; this._innerHTML = String(v); }
   get innerHTML() { return this._innerHTML; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  focus() { fakeDoc.activeElement = this; }
   addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
   dispatch(ev, e = {}) { (this.listeners[ev] || []).forEach(fn => fn.call(this, e)); }
   querySelectorAll() { return []; }
@@ -2827,30 +2990,45 @@ class FakeEl {
 
 const byId = {};
 for (const id of [
-  "tabBar", "btnRefresh", "btnSync", "pdClose", "modalClose", "modalMask", "modalStage",
-  "modalTitle", "modalSubtitle", "modalBody", "modalPosterImg", "modalHdBadge",
+  "mainWrap", "tabBar", "btnRefresh", "btnSync", "pdClose", "modalClose", "modalMask", "modalStage",
+  "modalDialog", "modalTitle", "modalSubtitle", "modalBody", "modalPosterImg", "modalHdBadge",
   "content", "errBox", "toast", "progressDrawer", "pdTitle", "pdMeta", "pdFill", "pdList",
   "stCur", "stBan", "stUp", "stPerm", "stPermLab", "cntBanners", "cntActs", "cntPerm",
   "cntPhases", "cntArchive", "updatedText", "footerStamp", "lastSyncText",
 ]) {
   byId[id] = new FakeEl(id);
 }
+byId.modalDialog.querySelectorAll = () => [byId.modalClose];
+
+const tabEls = ["all", "banners", "acts", "perm", "phases", "archive"].map((t, i) => {
+  const el = new FakeEl("tab-" + t, "button");
+  el.setAttribute("data-tab", t);
+  el.setAttribute("role", "tab");
+  el.setAttribute("aria-selected", i === 0 ? "true" : "false");
+  el.setAttribute("tabindex", i === 0 ? "0" : "-1");
+  if (i === 0) el.classList.add("active");
+  return el;
+});
 
 const posterImgs = [];
 const intervals = [];
 const timeouts = [];
 let nowFake = 1000000;
+const docListeners = {};
 
 const fakeDoc = {
   visibilityState: "visible",
+  activeElement: null,
   documentElement: Object.assign(new FakeEl("html", "html"), { clientHeight: 800 }),
   body: Object.assign(new FakeEl("body", "body"), { getBoundingClientRect: () => ({ height: 2000, width: 1200 }) }),
   getElementById: (id) => byId[id] || (byId[id] = new FakeEl(id)),
   createElement: (tag) => new FakeEl("", tag),
   contains: (el) => !!(el && el.connected),
-  addEventListener() {},
+  addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  dispatch(ev, e = {}) { (docListeners[ev] || []).forEach(fn => fn.call(fakeDoc, e)); },
   querySelectorAll(sel) {
     if (sel === "img[data-poster-file]") return posterImgs;
+    if (sel === "#tabBar .tab") return tabEls;
     return [];
   },
 };
@@ -2858,10 +3036,14 @@ const fakeDoc = {
 const pendingDeferreds = {};
 let calUpdated = "2026-12-03 22:00";
 let calOverride = null;
+let mediaOverride = null;
 let calCallCount = 0;
 let mediaCalls = [];
 let actionCalls = [];
 let forceSyncThrow = false;
+const FAKE_LOW = "data:image/webp;base64,TE9X";
+const FAKE_MODAL = "data:image/webp;base64,TU9EQUwxNTYwcHg=";
+const FAKE_CARD = "data:image/webp;base64,Q0FSRDEwNDBweA==";
 
 function mkDeferred() {
   let resolve, reject;
@@ -2874,14 +3056,14 @@ const samplePayload = () => ({
   loading: false,
   degraded: false,
   activities: {
-    current: [{ name: "A1", full_name: "A1", kind: "支线故事", status: "current", span: "12-01 → 12-15", left: "剩 5 天", image: "p1.png", thumb: "data:low" }],
+    current: [{ name: "A1", full_name: "A1", kind: "支线故事", status: "current", span: "12-01 → 12-15", left: "剩 5 天", image: "p1.png", thumb: FAKE_LOW }],
     upcoming: [],
-    ended: [{ name: "E1", full_name: "E1", kind: "故事集", status: "ended", span: "11-01 → 11-10", left: "已结束", image: "ended1.png", thumb: "data:low" }],
+    ended: [{ name: "E1", full_name: "E1", kind: "故事集", status: "ended", span: "11-01 → 11-10", left: "已结束", image: "ended1.png", thumb: FAKE_LOW }],
   },
   banners: { current: [], upcoming: [], ended: [{ name: "BEnd", image: "bend1.png", status: "ended" }] },
-  permanent: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: "data:low" }],
+  permanent: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: FAKE_LOW }],
   permanent_recent: [],
-  permanent_regular: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: "data:low" }],
+  permanent_regular: [{ name: "P1", full_name: "P1", kind: "集成战略", status: "current", span: "<img src=x onerror=alert(1)>", updated: "2026-11-01 10:00", is_recent_update: false, image: "bad404.png", thumb: FAKE_LOW }],
   phases: [],
   stats: { current: 1, upcoming: 0, ended: 1, banners: 0, permanent: 1, permanent_recent: 0, permanent_regular: 1, phases: 0 },
   refresh_status: {},
@@ -2921,6 +3103,7 @@ const win = {
       }
       if (name === "media") {
         mediaCalls.push(args);
+        if (typeof mediaOverride === "function") return mediaOverride(args);
         if (pendingDeferreds[args.mode]) return pendingDeferreds[args.mode].promise;
         return Promise.resolve({ items: {}, missing: String(args.files || "").split("\n").filter(Boolean) });
       }
@@ -2961,7 +3144,7 @@ const ctx = vm.createContext({
 // 暴露内部测试钩子（只附加在 IIFE 尾部前，不修改任何业务逻辑）
 const instrumented = m[1].replace(
   /\}\)\(\);\s*$/,
-  'window.__TEST__ = { applyPosterToDom, runHdUpgradeStep, upgradeModalPoster, callHost, loadCalendar, triggerForceRefresh, triggerFullSync, syncModalViewport, renderActivitySpotlight, putHdCache, collectPosterFiles, switchTab, getState: () => ({ state, inflight, hdFailed, hdCardCache, hdModalCache, pendingReload, silentFailCount, activeModalFile }) };\n})();'
+  'window.__TEST__ = { applyPosterToDom, runHdUpgradeStep, upgradeModalPoster, callHost, loadCalendar, triggerForceRefresh, triggerFullSync, syncModalViewport, renderActivitySpotlight, putHdCache, collectPosterFiles, switchTab, safeImgUrl, kindShort, getAvatar, openModal, closeModal, render, getState: () => ({ state, inflight, hdFailed, hdCardCache, hdModalCache, pendingReload, silentFailCount, activeModalFile, currentTab }) };\n})();'
 );
 
 async function runChecks() {
@@ -2982,7 +3165,7 @@ async function runChecks() {
   const imgEl = new FakeEl("", "img");
   imgEl.setAttribute("data-poster-file", "p1.png");
   imgEl.setAttribute("data-poster-tier", "0");
-  imgEl.src = "data:low";
+  imgEl.src = FAKE_LOW;
   posterImgs.push(imgEl);
 
   const dCard = mkDeferred();
@@ -2991,14 +3174,14 @@ async function runChecks() {
   pendingDeferreds.modal = dModal;
   T.runHdUpgradeStep();
   T.upgradeModalPoster("p1.png");
-  dModal.resolve({ items: { "p1.png": "data:modal-1560px" } });
+  dModal.resolve({ items: { "p1.png": FAKE_MODAL } });
   await new Promise(r => setImmediate(r));
-  assert.strictEqual(imgEl.src, "data:modal-1560px");
+  assert.strictEqual(imgEl.src, FAKE_MODAL);
   assert.strictEqual(imgEl.getAttribute("data-poster-tier"), "2");
-  dCard.resolve({ items: { "p1.png": "data:card-1040px" } });
+  dCard.resolve({ items: { "p1.png": FAKE_CARD } });
   await new Promise(r => setImmediate(r));
-  assert.strictEqual(imgEl.src, "data:modal-1560px", "card 覆盖了已加载的 modal 原图");
-  assert.strictEqual(T.getState().hdCardCache["p1.png"], "data:modal-1560px");
+  assert.strictEqual(imgEl.src, FAKE_MODAL, "card 覆盖了已加载的 modal 原图");
+  assert.strictEqual(T.getState().hdCardCache["p1.png"], FAKE_MODAL);
   delete pendingDeferreds.card;
   delete pendingDeferreds.modal;
 
@@ -3111,12 +3294,12 @@ async function runChecks() {
 
   // 6) P1-2 高清图缓存有界淘汰（card <= 24，modal <= 8）+ 按当前标签过滤收集
   for (let i = 0; i < 28; i++) {
-    T.putHdCache("card", "c_" + i + ".png", "data:card_" + i);
+    T.putHdCache("card", "c_" + i + ".png", "data:image/webp;base64,Q0FSR" + i);
   }
   assert.strictEqual(Object.keys(T.getState().hdCardCache).length, 24, "hdCardCache 未按 24 张上限淘汰");
   assert(!T.getState().hdCardCache["c_0.png"] && !!T.getState().hdCardCache["c_27.png"]);
   for (let i = 0; i < 11; i++) {
-    T.putHdCache("modal", "m_" + i + ".png", "data:modal_" + i);
+    T.putHdCache("modal", "m_" + i + ".png", "data:image/webp;base64,TU9EQUw" + i);
   }
   assert.strictEqual(Object.keys(T.getState().hdModalCache).length, 8, "hdModalCache 未按 8 张上限淘汰");
   assert(!T.getState().hdModalCache["m_0.png"] && !!T.getState().hdModalCache["m_10.png"]);
@@ -3135,15 +3318,23 @@ async function runChecks() {
   assert(fakeDoc.documentElement.classList.contains("dark"), "maibot:context theme=dark 未生效");
   win.dispatch("maibot:context", { detail: { theme: "light" } });
   assert(!fakeDoc.documentElement.classList.contains("dark"), "maibot:context theme=light 未切回浅色");
-  win.dispatch("message", { data: { type: "theme", theme: "dark" } });
+  win.dispatch("message", { source: win.parent, data: { type: "theme", theme: "dark" } });
   assert(fakeDoc.documentElement.classList.contains("dark"), "postMessage theme=dark 未激活 :root.dark");
-  win.dispatch("message", { data: { type: "theme", theme: "light" } });
+  win.dispatch("message", { source: win.parent, data: { type: "theme", theme: "light" } });
   assert(!fakeDoc.documentElement.classList.contains("dark") && fakeDoc.documentElement.classList.contains("light"), "postMessage theme=light 未切换回浅色");
+  // 非宿主来源（ev.source !== window.parent）的 postMessage 必须被静默忽略
+  win.dispatch("message", { source: {}, data: { type: "theme", theme: "dark" } });
+  assert(!fakeDoc.documentElement.classList.contains("dark"), "伪造 source 的 theme postMessage 未被拦截");
 
   byId.modalMask.classList.add("open");
-  win.dispatch("message", { data: { type: "viewport", top: 320, height: 640 } });
+  win.dispatch("message", { source: win.parent, data: { type: "viewport", top: 320, height: 640 } });
   assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "320px", "viewport postMessage top 被丢弃");
   assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-height"), "640px", "viewport postMessage height 被丢弃");
+  // 越界 viewport 尺寸应钳制或拒绝
+  win.dispatch("message", { source: win.parent, data: { type: "viewport", top: 500000, height: 600 } });
+  assert.strictEqual(byId.modalStage.style.getPropertyValue("--modal-top"), "1400px", "viewport top 未被安全钳制到页面可视区内");
+  win.dispatch("message", { source: win.parent, data: { type: "viewport", top: 100, height: 99999 } });
+  assert.notStrictEqual(byId.modalStage.style.getPropertyValue("--modal-height"), "99999px", "越界 viewport height 未被拒绝");
   // 宿主通过私有 MessagePort 改写 documentElement.style 时，MutationObserver 应即时重算并覆盖旧 hostViewport
   fakeDoc.documentElement.style.setProperty("--maibot-viewport-top", "420px");
   fakeDoc.documentElement.style.setProperty("--maibot-viewport-height", "580px");
@@ -3152,7 +3343,7 @@ async function runChecks() {
   // 清理变量后，游离 triggerEl 不得写入 0-rect 定位
   fakeDoc.documentElement.style.removeProperty("--maibot-viewport-top");
   fakeDoc.documentElement.style.removeProperty("--maibot-viewport-height");
-  win.dispatch("message", { data: { type: "viewport" } });
+  win.dispatch("message", { source: win.parent, data: { type: "viewport" } });
   const detached = new FakeEl("oldCard");
   detached.connected = false;
   byId.modalStage.style.removeProperty("--modal-top");
@@ -3181,6 +3372,131 @@ async function runChecks() {
   assert.strictEqual(T.getState().pendingReload, false, "loadCalendar 已拿到最新快照却误置了 pendingReload 二次重载");
   calOverride = null;
 
+  // 9) v2.6.10 审计回归：normStatus 防属性注入、数字型 item.updated 不崩溃、stale/partial 非破坏性提示
+  const injHtml = T.renderActivitySpotlight(
+    { name: "X1", full_name: "X1", kind: "集成战略", status: 'current" onclick="alert(1)', span: "常驻", updated: 1733200000 },
+    { perm: true, permMode: "regular" }
+  );
+  assert(!injHtml.includes('onclick="alert(1)"'), "恶意 status 字符串未被白名单过滤：" + injHtml);
+  assert(injHtml.includes("1733200000"), "数字型 item.updated 渲染异常：" + injHtml);
+
+  calOverride = () => Promise.resolve(Object.assign(samplePayload(), {
+    updated: "2026-12-07 12:00",
+    stale: true,
+    partial: true,
+    stale_reasons: ["PRTS 缓存降级"],
+    degraded: false,
+  }));
+  T.loadCalendar(false);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(T.getState().state.updated, "2026-12-07 12:00", "stale 有效快照未被正常渲染");
+  assert(byId.updatedText.textContent.includes("缓存") || byId.footerStamp.textContent.includes("缓存"), "stale/partial 未给出温和缓存提示");
+  calOverride = null;
+
+  // 10) cooldown / started:false / disabled 动作响应处理
+  pendingDeferreds.action_refresh = mkDeferred();
+  T.triggerForceRefresh();
+  pendingDeferreds.action_refresh.resolve({ done: true, ok: false, cooldown: true, retry_after: 15, error: "刷新冷却中，请 15 秒后再试" });
+  await new Promise(r => setImmediate(r));
+  assert(byId.toast.textContent.includes("冷却"), "刷新冷却未给出提示：" + byId.toast.textContent);
+  delete pendingDeferreds.action_refresh;
+
+  pendingDeferreds.action_sync = mkDeferred();
+  T.triggerFullSync();
+  pendingDeferreds.action_sync.resolve({ ok: true, started: false, status: { refresh: {}, sync: { running: true, step: 2, total: 11, label: "进行中", results: [] } } });
+  await new Promise(r => setImmediate(r));
+  assert(byId.toast.textContent.includes("已有数据同步"), "started:false 误报已启动：" + byId.toast.textContent);
+  delete pendingDeferreds.action_sync;
+  // 让 sync 结束以便后续测试
+  pendingDeferreds.action_sync = mkDeferred();
+  calOverride = () => Promise.resolve(Object.assign(samplePayload(), {
+    enabled: false,
+    disabled: true,
+    error: "明日方舟插件当前已停用",
+  }));
+  T.loadCalendar(false);
+  await new Promise(r => setImmediate(r));
+  assert(byId.btnRefresh.disabled && byId.btnSync.disabled, "插件停用时未禁用 WebUI 操作按钮");
+  assert(byId.errBox.textContent.includes("停用"), "插件停用时未显示停用提示");
+  calOverride = null;
+  delete pendingDeferreds.action_sync;
+
+  // 11) 恢复启用态并验证 v2.6.10 Round-2 WebUI 安全/性能/无障碍回归 (WU-03/04/06/07/08/09/10/11/12)
+  T.loadCalendar(false);
+  await new Promise(r => setImmediate(r));
+  assert(!byId.btnRefresh.disabled, "恢复启用态失败");
+
+  // WU-03: safeImgUrl 协议与 MIME 严格白名单
+  assert.strictEqual(T.safeImgUrl(FAKE_LOW), FAKE_LOW);
+  assert.strictEqual(T.safeImgUrl("blob:https://local/123"), "blob:https://local/123");
+  assert.strictEqual(T.safeImgUrl("https://evil.example/a.png"), "", "外域 https 图片未被 safeImgUrl 过滤");
+  assert.strictEqual(T.safeImgUrl("javascript:alert(1)"), "", "javascript: 未被 safeImgUrl 过滤");
+  assert.strictEqual(T.safeImgUrl("data:image/svg+xml;base64,PHN2Zz4="), "", "SVG data URI 未被 safeImgUrl 过滤");
+  const evilSpot = T.renderActivitySpotlight({ name: "Evil", kind: "支线故事", thumb: "https://evil.example/x.png" });
+  assert(!evilSpot.includes("evil.example"), "非法外链 thumb 仍被渲染进 <img>：" + evilSpot);
+
+  // WU-04: 60s 静默轮询数据未变时跳过 content.innerHTML 重建
+  const writesBefore = byId.content._innerHTMLWrites;
+  T.loadCalendar(true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(byId.content._innerHTMLWrites, writesBefore, "静默轮询同数据仍重建了 #content.innerHTML");
+
+  // WU-06 & WU-07: Tab 方向键 + roving tabindex + 弹窗 inert/aria-hidden + closeModal 幂等 + Tab 焦点陷阱
+  T.switchTab("all");
+  byId.tabBar.dispatch("keydown", { key: "ArrowRight", preventDefault() {} });
+  assert.strictEqual(T.getState().currentTab, "banners", "ArrowRight 未切换到下一个 Tab");
+  assert.strictEqual(tabEls[1].getAttribute("tabindex"), "0", "活动 Tab tabindex 应为 0");
+  assert.strictEqual(tabEls[0].getAttribute("tabindex"), "-1", "非活动 Tab tabindex 应为 -1");
+  assert.strictEqual(byId.content.getAttribute("aria-labelledby"), "tab-banners");
+  byId.tabBar.dispatch("keydown", { key: "End", preventDefault() {} });
+  assert.strictEqual(T.getState().currentTab, "archive", "End 未跳转到末位 Tab");
+  byId.tabBar.dispatch("keydown", { key: "Home", preventDefault() {} });
+  assert.strictEqual(T.getState().currentTab, "all", "Home 未跳回首位 Tab");
+
+  const trig = new FakeEl("cardTrigger", "article");
+  T.openModal({ type: "activity", item: { name: "M1", kind: "支线故事", span: "12-01" } }, trig);
+  assert.strictEqual(byId.mainWrap.inert, true, "打开弹窗时未对 #mainWrap 置 inert");
+  assert.strictEqual(byId.mainWrap.getAttribute("aria-hidden"), "true", "打开弹窗时未置 aria-hidden");
+  assert.strictEqual(fakeDoc.activeElement, byId.modalClose, "打开弹窗时焦点未进入关闭按钮");
+  let tabPrevented = false;
+  fakeDoc.dispatch("keydown", { key: "Tab", preventDefault() { tabPrevented = true; } });
+  assert(tabPrevented && fakeDoc.activeElement === byId.modalClose, "弹窗 Tab 焦点陷阱未生效");
+  T.closeModal();
+  assert.strictEqual(byId.mainWrap.inert, false, "关闭弹窗未恢复 #mainWrap.inert");
+  assert.strictEqual(fakeDoc.activeElement, trig, "关闭弹窗未还原触发焦点");
+  // 二次调用 closeModal 幂等早退不报错
+  T.closeModal();
+
+  // WU-08 & WU-09: WCAG AA 对比度 + prefers-reduced-motion
+  assert(html.includes("--text-faint: #5c687c") && html.includes("--text-faint: #8fa0bc"), "未更新 --text-faint 对比度");
+  assert(html.includes("@media (prefers-reduced-motion: reduce)"), "缺少 prefers-reduced-motion 适配");
+
+  // WU-10 & WU-11: visibilityState === hidden 暂停高清队列 + 瞬时 busy/429 不消耗 HD_MAX_RETRY
+  fakeDoc.visibilityState = "hidden";
+  const mediaBeforeHidden = mediaCalls.length;
+  T.runHdUpgradeStep();
+  assert.strictEqual(mediaCalls.length, mediaBeforeHidden, "页面 hidden 时高清队列仍在发请求");
+  fakeDoc.visibilityState = "visible";
+  const timersBeforeVis = timeouts.length;
+  fakeDoc.dispatch("visibilitychange", {});
+  assert(timeouts.length > timersBeforeVis, "页面恢复 visible 时未重启高清队列");
+
+  // 瞬时 429/繁忙报错不消耗 hdFailed 配额
+  T.switchTab("archive");
+  mediaOverride = () => Promise.reject(new Error("HTTP 429 rate limit"));
+  const prevFailedEnd = T.getState().hdFailed["ended1.png"];
+  T.runHdUpgradeStep();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(T.getState().hdFailed["ended1.png"], prevFailedEnd, "瞬时 429 错误不应计入单图 hdFailed 配额");
+  mediaOverride = null;
+
+  // WU-12: 原型链键名（constructor/toString）防护
+  assert.strictEqual(T.getAvatar("constructor"), "", "getAvatar('constructor') 泄漏了 Object.prototype");
+  assert.strictEqual(T.kindShort("toString"), "toString", "kindShort('toString') 泄漏了 Object.prototype.toString");
+
+  // 12) beforeunload 清理定时器不抛错
+  win.dispatch("beforeunload", {});
+
   console.log("JS_HARNESS_OK");
 }
 
@@ -3196,11 +3512,802 @@ runChecks().catch((err) => { console.error(err); process.exit(1); });
     assert proc.returncode == 0 and "JS_HARNESS_OK" in proc.stdout, (
         f"WebUI JS 自动化沙盒校验失败 rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
     )
-    print("  ✓ [R2-4/P0-1/P1-1..3/P2-8..10] WebUI 全部前端状态机与安全修复通过 Node.js 沙盒实跑回归")
+    print("  ✓ [R2-4/P0-1/P1-1..3/P2-8..10/v2.6.10] WebUI 全部前端状态机与安全修复通过 Node.js 沙盒实跑回归")
+
+
+async def test_v2610_audit_regressions(p: ArknightsMasterPlugin) -> None:
+    """v2.6.9 独立代码审计（P1/P2/P3 Quick Wins）全链路离线回归测试。"""
+    import base64
+    import gzip
+    import io
+    import math
+    import shutil
+    import tempfile
+    import threading
+    from PIL import Image as _PILImage
+
+    import arkmaster.assets as assets_mod
+    import arkmaster.calendar as cal_mod
+    import arkmaster.calendar_render as cal_render_mod
+    import arkmaster.drop_render as drop_render_mod
+    import arkmaster.enemy_render as enemy_render_mod
+    import arkmaster.net as ark_net
+    import arkmaster.recruit as recruit_mod
+    import arkmaster.recruit_render as recruit_render_mod
+    import arkmaster.recruit_scan as rscan_mod
+    import arkmaster.render as op_render_mod
+    import arkmaster.textutil as textutil_mod
+    import arkmaster.wikitext as wt_mod
+    from arkmaster.calendar import Activity, Calendar
+    from arkmaster.drops import Penguin
+    from arkmaster.model import Operator, parse_operator
+    from arkmaster.prts import Prts, PrtsError
+    from arkmaster.service import ArkService, ServiceConfig
+    from arkmaster.yituliu import Yituliu
+
+    tmp = tempfile.mkdtemp(prefix="ark2610-")
+    try:
+        # 1) P1-1: 非干员页拒绝误解析 + Operator.rarity 默认 5 + 极简/1★无技能干员兼容
+        assert Operator().rarity == 5, f"Operator 默认 rarity 不应为 6(7★)：{Operator().rarity}"
+        assert parse_operator("这是一篇关于源石和公开招募的普通词条。", "源石").name == ""
+        assert parse_operator("{{CharinfoV2|干员名=测试干员}}", "测试干员").name == "测试干员"
+        op_1s = parse_operator("{{CharinfoV2|干员名=Lancet-2|稀有度=0|职业=医疗}}", "Lancet-2")
+        assert op_1s.name == "Lancet-2" and op_1s.rarity == 0
+        assert op_render_mod._rarity_stars(Operator(rarity=99)) == 6
+        assert op_render_mod._rarity_stars(Operator(rarity=-3)) == 1
+        print("  ✓ [P1-1] 非干员页拦截、默认星级与星标越界钳制通过")
+
+        # 2) P1-2 & P3-08: _cache_dir 相对路径锚定 _HERE，不可写路径安全回退 tempdir
+        p_cd = make_plugin()
+        p_cd.config.basic.cache_dir = "rel_cache_test"
+        resolved_rel = Path(p_cd._cache_dir())
+        try:
+            assert resolved_rel.is_absolute() and resolved_rel.parent == plugin_mod._HERE, resolved_rel
+        finally:
+            if resolved_rel.name == "rel_cache_test" and resolved_rel.is_dir():
+                shutil.rmtree(resolved_rel, ignore_errors=True)
+        blocker_file = os.path.join(tmp, "blocker_file")
+        Path(blocker_file).write_text("x", encoding="utf-8")
+        p_cd.config.basic.cache_dir = os.path.join(blocker_file, "nested_cache")
+        fb_dir = p_cd._cache_dir()
+        assert "arkmaster_cache" in fb_dir and os.path.isdir(fb_dir), fb_dir
+        print("  ✓ [P1-2/P3-08] cache_dir 相对路径锚定与不可写回退 tempdir 通过")
+
+        # 3) P1-3 & P1-4 & P3-33: ACL 静默前置拦截 + 图数/体积/魔数/像素上限 + 限频 + EXIF 旋转
+        p_img = make_plugin()
+        await p_img.on_load()
+        try:
+            p_img.config.access.mode = "whitelist"
+            p_img.config.access.group_whitelist = ["999999"]
+            extract_calls = [0]
+            orig_extract = p_img._extract_images
+
+            def _spy_extract(msg):
+                extract_calls[0] += 1
+                return orig_extract(msg)
+
+            p_img._extract_images = _spy_extract  # type: ignore[assignment]
+            tiny_im = _PILImage.new("RGB", (200, 200))
+            tiny_im.putdata([(x % 256, y % 256, (x + y) % 256) for y in range(200) for x in range(200)])
+            tiny_png_buf = io.BytesIO()
+            tiny_im.save(tiny_png_buf, format="PNG")
+            tiny_png = tiny_png_buf.getvalue()
+            tiny_b64 = base64.b64encode(tiny_png).decode("ascii")
+            blocked_msg = {
+                "session_id": "qq:group:111111",
+                "user_id": "20001",
+                "platform": "qq",
+                "message_info": {"group_info": {"group_id": "111111"}, "user_info": {"user_id": "20001"}},
+                "raw_message": [{"type": "image", "binary_data_base64": tiny_b64}],
+            }
+            res_blk = await p_img.handle_command(message=blocked_msg)
+            assert res_blk is None and extract_calls[0] == 0, f"ACL 未命中仍解码了图片：{extract_calls[0]}"
+            p_img._extract_images = orig_extract  # type: ignore[assignment]
+
+            # _extract_images 上限 3 张、过滤 GIF 魔数、拒收 >8MB 大图
+            gif_b64 = base64.b64encode(b"GIF89a" + b"\x00" * 1024).decode("ascii")
+            huge_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * (9 * 1024 * 1024)).decode("ascii")
+            seg_list = [
+                {"type": "image", "binary_data_base64": gif_b64},
+                {"type": "image", "binary_data_base64": huge_b64},
+                {"type": "image", "binary_data_base64": tiny_b64},
+                {"type": "image", "binary_data_base64": tiny_b64},
+                {"type": "image", "binary_data_base64": tiny_b64},
+                {"type": "image", "binary_data_base64": tiny_b64},
+            ]
+            got_imgs = p_img._extract_images({"raw_message": seg_list})
+            assert len(got_imgs) == 3 and all(im.startswith(b"\x89PNG") for im in got_imgs), len(got_imgs)
+
+            # 每人每分钟最多 6 张静默限频
+            for i in range(6):
+                assert p_img._consume_recruit_quota("user_rl_1") is True, f"第 {i+1} 次应放行"
+            assert p_img._consume_recruit_quota("user_rl_1") is False, "第 7 次应被静默限频"
+            assert p_img._consume_recruit_quota("user_rl_2") is True, "不同用户不应互相影响"
+
+            # recruit_scan 原始字节上限与 40MP 像素炸弹解前拦截
+            try:
+                rscan_mod.read_tags_detail(b"\x89PNG\r\n\x1a\n" + b"0" * (13 * 1024 * 1024))
+                raise AssertionError("超 12MB 原图未被拒绝")
+            except rscan_mod.ScanError:
+                pass
+            # 构造超 40MP 的 1-bit PNG（仅几 KB 但展开 >40MP），验证在 decode 前即报 ScanError
+            old_max_px = _PILImage.MAX_IMAGE_PIXELS
+            try:
+                _PILImage.MAX_IMAGE_PIXELS = None
+                bomb_buf = io.BytesIO()
+                _PILImage.new("1", (7000, 7000), 0).save(bomb_buf, format="PNG")
+                bomb_bytes = bomb_buf.getvalue()
+            finally:
+                _PILImage.MAX_IMAGE_PIXELS = old_max_px
+            try:
+                rscan_mod.read_tags_detail(bomb_bytes)
+                raise AssertionError("49MP 像素炸弹未被拦截")
+            except rscan_mod.ScanError:
+                pass
+
+            # EXIF Orientation=6 旋转后的真实公招标签图应被自动扶正并正常识别
+            from PIL import ImageDraw as _IDraw
+            from arkmaster.theme import fonts as _fonts_ex
+            rot_canvas = _PILImage.new("RGB", (1280, 720), (35, 38, 45))
+            d_ex = _IDraw.Draw(rot_canvas)
+            d_ex.rectangle((180, 260, 1080, 480), fill=(235, 236, 238))
+            f_ex = _fonts_ex().bold(28)
+            for idx_ex, label_ex in enumerate(["近卫干员", "快速复活", "支援机械"]):
+                bx = 220 + idx_ex * 260
+                d_ex.rectangle((bx, 310, bx + 220, 385), fill=(48, 48, 48))
+                d_ex.text((bx + 42, 330), label_ex, font=f_ex, fill=(245, 245, 245))
+            # 逆时针旋 90° 后写入 Orientation=6（需顺时针旋 90° 扶正）
+            rotated_src = rot_canvas.rotate(90, expand=True)
+            exif = rotated_src.getexif()
+            exif[274] = 6
+            rot_buf = io.BytesIO()
+            rotated_src.save(rot_buf, format="JPEG", quality=95, exif=exif.tobytes())
+            rot_tags, _, _ = rscan_mod.read_tags_detail(rot_buf.getvalue())
+            assert {"近卫", "快速复活", "支援机械"} <= set(rot_tags), f"EXIF 旋转公招图未扶正识别：{rot_tags}"
+        finally:
+            await p_img.on_unload()
+            ark_net.reopen_http_pool()
+        print("  ✓ [P1-3/P1-4/P3-33] 公招识图 ACL 前置拦截、图数/体积/魔数/40MP 防护、6次/分限频与 EXIF 纠正通过")
+
+        # 4) P1-5 & P2-17: 掉率预热预算硬上限不阻塞 + 超时不重复二次查 drop
+        svc_dl = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "dl")))
+        try:
+            def _slow_hang(*_a, **_kw):
+                time.sleep(2.0)
+                return []
+
+            svc_dl.penguin.stages = _slow_hang  # type: ignore[assignment]
+            svc_dl.penguin.matrix = _slow_hang  # type: ignore[assignment]
+            svc_dl.penguin.items = _slow_hang  # type: ignore[assignment]
+            svc_dl.yituliu.item_values = _slow_hang  # type: ignore[assignment]
+            t0_dl = time.monotonic()
+            svc_dl._prefetch_drop_sources(deadline=time.monotonic() + 0.12)
+            assert (time.monotonic() - t0_dl) < 0.6, "掉率预热未在 deadline 内非阻塞退出"
+
+            # drop_card 发生异常时优雅返回 (None, error_msg) 而不崩
+            svc_dl._drop_table_with_min_times = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("network down"))  # type: ignore[assignment]
+            img_err, txt_err = svc_dl.drop_card("固源岩")
+            assert img_err is None and "暂时拿不到" in txt_err, (img_err, txt_err)
+        finally:
+            svc_dl.close()
+
+        # plugin._answer("drop") 超时不二次调用 svc.drop()
+        p_drp = make_plugin()
+        await p_drp.on_load()
+        try:
+            drop_text_calls = [0]
+            svc_real = p_drp.svc
+            orig_dc = svc_real.drop_card
+            orig_dt = svc_real.drop
+            svc_real.drop_card = lambda *_a, **_kw: (time.sleep(0.25), (None, ""))[1]  # type: ignore[assignment]
+            svc_real.drop = lambda *_a, **_kw: (drop_text_calls.__setitem__(0, drop_text_calls[0] + 1) or "txt")  # type: ignore[assignment]
+            p_drp.config.render.timeout_sec = 5.0
+            # 直接缩短本次 wait_for 通过 monkeypatch wait_for 模拟 drop_card 超时
+            orig_wf = asyncio.wait_for
+
+            async def _fast_timeout(coro, timeout=None):
+                return await orig_wf(coro, timeout=0.05)
+
+            asyncio.wait_for = _fast_timeout  # type: ignore[assignment]
+            try:
+                ans_txt, ans_img = await p_drp._answer("drop", {"item": "固源岩", "limit": 5})
+            finally:
+                asyncio.wait_for = orig_wf  # type: ignore[assignment]
+                svc_real.drop_card = orig_dc  # type: ignore[assignment]
+                svc_real.drop = orig_dt  # type: ignore[assignment]
+            assert ans_img is None and "超时" in ans_txt and drop_text_calls[0] == 0, (ans_txt, drop_text_calls[0])
+        finally:
+            await p_drp.on_unload()
+            ark_net.reopen_http_pool()
+        print("  ✓ [P1-5/P2-17] 掉率弱网 deadline 非阻塞退出，超时不重复二次拉取")
+
+        # 5) P2-01..08 & P3: normalize_plugin_config、on_config_update 不无故重建、WebUI 停用/冷却/限长
+        p_cfg = make_plugin()
+        clamped, changed = p_cfg.normalize_plugin_config({
+            "render": {"max_width": 99999, "timeout_sec": 1.0},
+            "data": {"prts_ttl_hours": 9999, "sample_size": 50000, "min_samples": -10},
+            "keyword": {"cooldown_seconds": -5.0},
+        })
+        assert changed is True
+        assert clamped["render"]["max_width"] == 4096 and clamped["render"]["timeout_sec"] == 5.0
+        assert clamped["data"]["prts_ttl_hours"] == 720.0 and clamped["data"]["sample_size"] == 2000
+        assert clamped["data"]["min_samples"] == 1 and clamped["keyword"]["cooldown_seconds"] == 0
+
+        await p_cfg.on_load()
+        try:
+            svc0 = p_cfg.svc
+            await p_cfg.on_config_update("bot", {}, {})
+            assert p_cfg._service is svc0, "bot 配置变更不应重建 ArkService"
+            await p_cfg.on_config_update("plugin", {}, {})
+            assert p_cfg._service is svc0, "ServiceConfig 未变时不应重建 ArkService"
+
+            # WebUI 冷却：仅成功冷却，失败不冷却
+            p_cfg._webui_refresh_last_ok = time.time()
+            res_cd = await p_cfg.api_calendar_refresh()
+            assert res_cd.get("cooldown") is True and res_cd.get("ok") is False, res_cd
+            p_cfg._webui_refresh_last_ok = 0.0
+            p_cfg._webui_sync_last_ok = time.time()
+            res_scd = await p_cfg.api_sync()
+            assert res_scd.get("cooldown") is True and res_scd.get("ok") is False, res_scd
+            p_cfg._webui_sync_last_ok = 0.0
+
+            # api_calendar_media 超大非法输入 missing 有界（<=12 且截断）
+            big_files = "\n".join(f"evil_{i}_" + "a" * 300 + ".png" for i in range(30))
+            res_med = await p_cfg.api_calendar_media(files=big_files, mode="card")
+            assert len(res_med["missing"]) <= 12 and all(len(x) <= 200 for x in res_med["missing"]), res_med
+
+            # plugin.enabled=False 拦截所有 WebUI 写/同步/媒体接口并复位任务状态
+            p_cfg.config.plugin.enabled = False
+            await p_cfg.on_config_update("plugin", {}, {})
+            assert (await p_cfg.api_calendar()).get("disabled") is True
+            assert (await p_cfg.api_calendar_refresh()).get("disabled") is True
+            assert (await p_cfg.api_sync()).get("disabled") is True
+            assert (await p_cfg.api_calendar_media(files="a.png")).get("disabled") is True
+            assert (await p_cfg.api_sync_status()).get("enabled") is False
+        finally:
+            await p_cfg.on_unload()
+            ark_net.reopen_http_pool()
+        print("  ✓ [P2-01..08/P2-22] 配置归一化、不无故重建服务、WebUI 停用隔离与成功冷却通过")
+
+        # 6) P2-09..16 & P3: recruit ROOKIE、yituliu/drops 脏写防护与 NaN、find_char、wikitext、net、textutil、render
+        import arkmaster.yituliu as yituliu_mod
+        # recruit ROOKIE（无 NameError）与 _infer_table_rarity 不跨表污染
+        before_tbl = "== 6★ ==\n{| class='wikitable'\n|-\n| 银灰\n|}\n== 其他表格 ==\n"
+        assert recruit_mod.Recruit._infer_table_rarity("", before_tbl) == 0
+        rec_helper = recruit_mod.Recruit(Prts(os.path.join(tmp, "rec")))
+        rec_wiki = (
+            "\n== 未知星级表 ==\n"
+            "\n{| class='wikitable'\n"
+            "! 干员 !! 锁定 !! 该干员所有TAG\n|-\n"
+            "| {{干员头像|巡林者}} || / || 新手、狙击干员\n"
+            "\n|}\n"
+        )
+        rec_matrix, _ = rec_helper._parse_page(rec_wiki)
+        assert "巡林者" in rec_matrix and rec_matrix["巡林者"].rarity == 2, rec_matrix
+
+        # yituliu & drops 空载荷/坏结构不覆盖有效缓存 + NaN 过滤
+        ytl = Yituliu(os.path.join(tmp, "ytl"))
+        valid_ytl = [{"stageCode": "1-7", "itemName": "固源岩", "itemValueAp": 4.2, "stageEfficiency": 1.1}]
+        ytl._write("items_300", valid_ytl)
+        assert ytl._valid_rows([], require_key="itemName") is None
+        assert ytl._valid_rows([{"foo": 1}], require_key="itemName") is None
+        assert yituliu_mod._safe_float("nan", 0.0) == 0.0 and yituliu_mod._safe_float(float("inf"), 1.0) == 1.0
+        assert ytl._read("items_300") == valid_ytl
+
+        pg = Penguin(os.path.join(tmp, "pg"))
+        assert pg._valid_payload("stages", []) is None
+        assert pg._valid_payload("stages", [{"stageId": "main_01-07"}]) is not None
+        assert pg._valid_payload("matrix", {"matrix": []}) is None
+        assert pg._valid_payload("matrix", {"matrix": [{"stageId": "main_01-07", "itemId": "30011"}]}) is not None
+
+        # find_char 单字精确匹配、暮落同干员去重、拒绝单字子串与多义平局
+        prts_fc = Prts(os.path.join(tmp, "prts_fc"))
+        prts_fc._chars = [
+            {"cn": "芬", "en": "Fang", "id": "char_123_fang"},
+            {"cn": "W", "en": "W", "id": "char_113_cqbw"},
+            {"cn": "暮落", "en": "Shalem", "id": "char_4025_aprot2"},
+            {"cn": "暮落", "en": "Shalem", "id": "char_4025_aprot2"},
+            {"cn": "夜莺", "en": "Nightingale", "id": "char_179_cgbird"},
+            {"cn": "夜刀", "en": "Yato", "id": "char_502_nblade"},
+            {"cn": "阿尔图罗", "en": "Virtuosa", "id": "char_245_cello"},
+        ]
+        prts_fc._chars_ts = time.time()
+        assert prts_fc.find_char("芬") == "芬"
+        assert prts_fc.find_char("w") == "W"
+        assert prts_fc.find_char("暮落") == "暮落"
+        assert prts_fc.find_char("夜") is None, "单字子串应被拒绝"
+        assert prts_fc.find_char("阿尔") == "阿尔图罗"
+
+        # wikitext 未闭合模板恢复 + #if/#vardefine 解析函数剥离
+        t_list = wt_mod.find_templates("前缀 {{Outer|a={{Inner|k=1}} 尾部无闭合")
+        assert any(t[0] == "Inner" for t in t_list), t_list
+        assert wt_mod.strip_markup("测试{{#if:1|甲|乙}}{{#vardefine:x|123}}完成") == "测试完成"
+
+        # net._decode 逗号分隔 Content-Encoding 与截断 gzip 抛错
+        class _FakeResp:
+            def __init__(self, data: bytes, enc: str) -> None:
+                self._data = data
+                self.headers = {"Content-Encoding": enc}
+            def read(self) -> bytes:
+                return self._data
+
+        raw_payload = b'{"ok": true}'
+        gz_payload = gzip.compress(raw_payload)
+        assert ark_net._decode(_FakeResp(gz_payload, "gzip")) == raw_payload
+        assert ark_net._decode(_FakeResp(gzip.compress(gz_payload), "gzip, gzip")) == raw_payload
+        trunc_failed = False
+        try:
+            ark_net._decode(_FakeResp(gz_payload[:10], "gzip"))
+        except Exception:
+            trunc_failed = True
+        assert trunc_failed, "截断 gzip 未抛错供重试"
+
+        # textutil max_width<=0 不崩、to_png_bytes 负宽/极窄安全
+        from arkmaster.theme import fonts as _fonts
+        f_test = _fonts().get(18)
+        assert textutil_mod.wrap_runs([("测试文本", (0, 0, 0))], f_test, 0)
+        assert textutil_mod.ellipsize("测试文本", f_test, -10) == "…"
+        wide_im = _PILImage.new("RGB", (500, 10), (30, 40, 50))
+        for rmod in (op_render_mod, enemy_render_mod, cal_render_mod, drop_render_mod, recruit_render_mod):
+            b_neg = rmod.to_png_bytes(wide_im, max_width=-100)
+            b_tiny = rmod.to_png_bytes(wide_im, max_width=1)
+            with _PILImage.open(io.BytesIO(b_neg)) as im_n:
+                assert im_n.size == (500, 10)
+            with _PILImage.open(io.BytesIO(b_tiny)) as im_t:
+                assert im_t.width == 1 and im_t.height >= 1
+
+        # peek_store 不复活已关闭 AssetStore；close(close_store=True) 不触发复活
+        store_dir = os.path.join(tmp, "peek_store")
+        assert assets_mod.peek_store(store_dir) is None
+        svc_pk = ArkService(ServiceConfig(cache_dir=store_dir))
+        st_open = svc_pk.store
+        assert assets_mod.peek_store(store_dir) is st_open and not st_open._closed
+        svc_pk.close(close_store=True)
+        assert assets_mod.peek_store(store_dir) is st_open and st_open._closed is True
+        svc_pk.close(close_store=True)  # 二次关闭不应重建或复活新 store
+        assert assets_mod.peek_store(store_dir) is st_open and st_open._closed is True
+        assert svc_pk._store_is_closed() is True
+
+        # Calendar: 无 start 且 end>MAX_EVENT_DAYS 返 unknown；snapshot 透传 stale/partial 且 upcoming 升序
+        now_c = 1765000000.0
+        far_act = Activity(name="远期占位", kind="其他", start=None, end=int(now_c + 400 * 86400))
+        assert far_act.status(now_c) == "unknown"
+        cal_st = Calendar(Prts(os.path.join(tmp, "cal_st")), root=os.path.join(tmp, "cal_st", "calendar"))
+        def _stub_acts(*a, **kw):
+            cal_st._last_act_stale = True
+            cal_st._last_act_ts = now_c - 600
+            return [
+                Activity(name="晚开始活动", kind="支线故事", start=int(now_c + 20 * 86400), end=int(now_c + 30 * 86400)),
+                Activity(name="早开始活动", kind="支线故事", start=int(now_c + 5 * 86400), end=int(now_c + 15 * 86400)),
+            ]
+
+        def _stub_bans(*a, **kw):
+            cal_st._last_ban_partial = True
+            cal_st._last_ban_ts = now_c - 300
+            return []
+
+        cal_st.activities = _stub_acts  # type: ignore[assignment]
+        cal_st.banners = _stub_bans  # type: ignore[assignment]
+        cal_st._prefetch_pages = lambda *a, **kw: None  # type: ignore[assignment]
+        cal_st._resource_all_open_window = lambda *a, **kw: None  # type: ignore[assignment]
+        cal_st.phases = lambda *a, **kw: []  # type: ignore[assignment]
+        snap_st = cal_st.snapshot(now=now_c)
+        assert snap_st["stale"] is True and snap_st["partial"] is True, snap_st
+        assert len(snap_st["stale_reasons"]) >= 2, snap_st["stale_reasons"]
+        up_names = [a["name"] for a in snap_st["activities"]["upcoming"]]
+        assert up_names == ["早开始活动", "晚开始活动"], f"upcoming 未按开始时间升序：{up_names}"
+        print("  ✓ [P2-09..16/P2-23] recruit/yituliu/drops/prts/wikitext/net/render/peek_store/calendar 回归通过")
+
+        # 7) _session_info 拒收 32 位 MD5、_tool_block 反查 _known_sessions 与未知 MD5 有规则时 fail-closed、stop_after_execution
+        p_sec = make_plugin()
+        await p_sec.on_load()
+        try:
+            md5_sid = "1234567890abcdef1234567890abcdef"
+            assert p_sec._session_info(md5_sid) == ("", False, "")
+            # 无任何限制时开放模式兼容
+            p_sec.config.access.mode = "off"
+            assert p_sec._tool_block("arknights_operator_values", {"stream_id": md5_sid}) is None
+            # 启用白名单时，未知 MD5 必须 fail-closed；一旦记入 _known_sessions 且在白名单内则放行
+            p_sec.config.access.mode = "whitelist"
+            p_sec.config.access.group_whitelist = ["888888"]
+            assert p_sec._tool_block("arknights_operator_values", {"stream_id": md5_sid}) is not None
+            p_sec._known_sessions["888888"] = md5_sid
+            assert p_sec._tool_block("arknights_operator_values", {"stream_id": md5_sid}) is None
+
+            # tool_operator / tool_drop 发图成功返回 stop_after_execution=True
+            p_sec.config.access.mode = "off"
+            orig_ans = p_sec._answer
+            p_sec._answer = lambda *_a, **_kw: asyncio.sleep(0, result=("", b"\x89PNG\r\n\x1a\n" + b"0" * 64))  # type: ignore[assignment]
+            res_op_tool = await p_sec.tool_operator(name="银灰", stream_id="qq:group:888888")
+            res_dr_tool = await p_sec.tool_drop(item="固源岩", stream_id="qq:group:888888")
+            p_sec._answer = orig_ans  # type: ignore[assignment]
+            assert res_op_tool.get("stop_after_execution") is True, res_op_tool
+            assert res_dr_tool.get("stop_after_execution") is True, res_dr_tool
+
+            # _dispatch 异常但发送了错误提示文本时必须返回 True（避免后续再走 LLM 双回复）
+            p_sec._answer = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[assignment]
+            dispatched = await p_sec._dispatch({}, "operator", {"name": "银灰"}, "qq:group:888888")
+            p_sec._answer = orig_ans  # type: ignore[assignment]
+            assert dispatched is True, "_dispatch 已发送错误提示却返回 False"
+        finally:
+            await p_sec.on_unload()
+            ark_net.reopen_http_pool()
+        print("  ✓ [P2-18/P2-19/P3-31] MD5 会话防误截、@Tool 权限 fail-closed、stop_after_execution 与 _dispatch 防双回通过")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def test_v2610_round2_audit_regressions(p: ArknightsMasterPlugin) -> None:
+    """v2.6.10 Round-2 独立审计加固（P1/P2/P3）全离线回归测试。"""
+    import base64
+    import gzip
+    import io
+    import shutil
+    import tempfile
+    import threading
+    from PIL import Image as _PILImage
+
+    import arkmaster.assets as assets_mod
+    import arkmaster.calendar as cal_mod
+    import arkmaster.net as ark_net
+    import arkmaster.recruit_scan as rscan_mod
+    import arkmaster.render as op_render_mod
+    import arkmaster.textutil as textutil_mod
+    import arkmaster.theme as theme_mod
+    import arkmaster.wikitext as wt_mod
+    from arkmaster.calendar import Activity, Calendar
+    from arkmaster.drops import Penguin
+    from arkmaster.prts import Prts
+    from arkmaster.service import ArkService, ServiceConfig
+    from arkmaster.yituliu import Yituliu
+
+    tmp = tempfile.mkdtemp(prefix="ark2610r2-")
+    try:
+        # 1) PL-01 & PL-18 & PL-02: 超长消息零卡顿 + _fuzzy_item_name 长度上限/缓存 + 去除裸 "是什么" 误触
+        saved_items = p._item_names
+        saved_skills = p._skill_names
+        try:
+            p._item_names = {"半自然溶剂", "精炼溶剂", "固源岩", "异铁组", "糖组"}
+            p._skill_names = {"爆裂黎明": "逻各斯"}
+            long_msg = "刷固源岩掉率" + ("这是一段很长的日常聊天文本。" * 800)
+            t0 = time.perf_counter()
+            assert p._parse_natural(long_msg) is None, "超 300 字消息应直接跳过自然语言解析"
+            assert (time.perf_counter() - t0) < 0.05, "超长消息解析耗时超 50ms"
+            assert p._fuzzy_item_name("半自动溶剂" + "很长" * 40) == "", "超 64 字文本应跳过滑窗模糊匹配"
+            assert p._fuzzy_item_name("半自动溶剂怎么刷") == "半自然溶剂"
+            assert p._fuzzy_item_name("半自动溶剂怎么刷") == "半自然溶剂"
+            # PL-02: 裸 "是什么" 不再误触技能查询，显式 "技能是什么" 或已缓存技能名仍命中
+            assert p._parse_natural("今天这个是什么？") is None
+            assert p._parse_natural("红豆面包是什么") is None
+            assert p._parse_natural("未知神技技能是什么") == ("skill", {"op": "", "selector": "未知神技", "quiet": True})
+            assert p._parse_natural("爆裂黎明是什么") == ("skill", {"op": "逻各斯", "selector": "爆裂黎明", "quiet": True})
+        finally:
+            p._item_names = saved_items
+            p._skill_names = saved_skills
+        print("  ✓ [PL-01/PL-02/PL-18] 超长消息防卡顿、滑窗限长与裸「是什么」防误触通过")
+
+        # 2) ND-01 & ND-02 & ND-07 & ND-08: URL 白名单/防 SSRF、有界流读与 gzip 炸弹拦截、URL 编码与 deadline
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://prts.wiki/api.php",
+            "https://127.0.0.1/api.php",
+            "https://evil.example.com/api.php",
+            "https://prts.wiki.evil.com/api.php",
+        ):
+            try:
+                ark_net._validate_url(bad_url)
+                raise AssertionError(f"非法 URL 未被拦截：{bad_url}")
+            except ark_net.HttpError as he:
+                assert he.status == 403, he
+        ark_net._validate_url("https://prts.wiki/api.php")
+        ark_net._validate_url("https://media.prts.wiki/1/12/test.png")
+        ark_net._validate_url("https://penguin-stats.cn/PenguinStats/api/v2/stages")
+        ark_net._validate_url("https://backend.yituliu.cn/item/value")
+
+        # ND-01: gzip 炸弹解压上限拦截（小体积压缩包展开 > limit 必须立即抛 HttpError(413)）
+        gz_bomb = gzip.compress(b"A" * (512 * 1024))
+        try:
+            ark_net._decompress_bounded(gz_bomb, "gzip", 64 * 1024)
+            raise AssertionError("gzip 炸弹未被 _decompress_bounded 拦截")
+        except ark_net.HttpError as he:
+            assert he.status == 413, he
+
+        # ND-02 & ND-01: 重定向至非白名单域必须被拦 + 超限响应体拦截 + deadline 408
+        orig_get_cli = ark_net._get_http_client
+        try:
+            class _FakeStreamResp:
+                def __init__(self, status, headers, chunks):
+                    self.status_code = status
+                    self.headers = headers
+                    self._chunks = chunks
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+                def iter_raw(self, chunk_size=65536):
+                    for ch in self._chunks:
+                        yield ch
+
+            class _RedirectCli:
+                is_closed = False
+                def stream(self, *_a, **_kw):
+                    return _FakeStreamResp(302, {"location": "http://127.0.0.1:8080/secret"}, [])
+
+            ark_net._get_http_client = lambda: _RedirectCli()  # type: ignore[assignment]
+            try:
+                ark_net.fetch("https://prts.wiki/redirect_test", retries=1)
+                raise AssertionError("恶意跨站 302 重定向未被拦截")
+            except ark_net.HttpError as he:
+                assert he.status == 403, he
+
+            class _BigCli:
+                is_closed = False
+                def stream(self, *_a, **_kw):
+                    return _FakeStreamResp(200, {}, [b"x" * 2048, b"y" * 2048])
+
+            ark_net._get_http_client = lambda: _BigCli()  # type: ignore[assignment]
+            try:
+                ark_net.fetch("https://prts.wiki/big_test", retries=1, max_bytes=3000)
+                raise AssertionError("超限响应体未被拦截")
+            except ark_net.HttpError as he:
+                assert he.status == 413, he
+
+            try:
+                ark_net.fetch("https://prts.wiki/expired", retries=1, deadline=time.monotonic() - 1.0)
+                raise AssertionError("已过期 deadline 未抛 HttpError(408)")
+            except ark_net.HttpError as he:
+                assert he.status == 408, he
+        finally:
+            ark_net._get_http_client = orig_get_cli  # type: ignore[assignment]
+        print("  ✓ [ND-01/ND-02/ND-07/ND-08] URL 白名单/防 SSRF/重定向校验、gzip 炸弹与响应上限拦截通过")
+
+        # 3) ND-04 & ND-11 & ND-05 & ND-12 & ND-14 & ND-15 & ND-18 & ND-19
+        prts_pg = Prts(os.path.join(tmp, "prts_pg"))
+        cargo_offsets: list[int] = []
+
+        def _fake_cargo(tables, fields, where="", limit=500, *, offset=0, refresh=False, **_kw):
+            cargo_offsets.append(offset)
+            if offset == 0:
+                return [{"name": f"干员{i}"} for i in range(500)]
+            return [{"name": f"干员{500 + i}"} for i in range(42)]
+
+        prts_pg.cargo = _fake_cargo  # type: ignore[assignment]
+        pg_rows, pg_complete = prts_pg._cargo_paginated("char_data", "name", page_size=500, max_pages=5)
+        assert pg_complete is True and len(pg_rows) == 542 and cargo_offsets == [0, 500], (pg_complete, len(pg_rows), cargo_offsets)
+
+        # ND-11: 含 '|' 标题分流不破坏批量查询
+        batch_seen: list[str] = []
+        single_seen: list[str] = []
+        orig_fj_wt = ark_net.fetch_json
+
+        def _fake_fj_wt(_url, *, params=None, **_kw):
+            p_d = params or {}
+            if p_d.get("action") == "parse":
+                single_seen.append(str(p_d.get("page") or ""))
+                return {"parse": {"wikitext": "single_ok"}}
+            batch_seen.append(str(p_d.get("titles") or ""))
+            return {"query": {"pages": [{"title": str(p_d.get("titles") or ""), "revisions": [{"slots": {"main": {"content": "batch_ok"}}}]}]}}
+
+        ark_net.fetch_json = _fake_fj_wt  # type: ignore[assignment]
+        try:
+            wt_texts, _wt_revs, wt_fails = prts_pg.wikitexts(["普通页", "含|管道页"], refresh=True)
+        finally:
+            ark_net.fetch_json = orig_fj_wt  # type: ignore[assignment]
+        assert wt_texts.get("普通页") == "batch_ok" and wt_texts.get("含|管道页") == "single_ok" and not wt_fails, (wt_texts, wt_fails)
+        assert batch_seen == ["普通页"] and single_seen == ["含|管道页"], (batch_seen, single_seen)
+
+        # ND-05 & ND-12: Penguin 按 server 隔离内存缓存 + 拒绝非法 server
+        pg_srv = Penguin(os.path.join(tmp, "penguin_srv"))
+        try:
+            pg_srv.stage_map("../../etc")
+            raise AssertionError("非法 server 未被拒绝")
+        except ValueError:
+            pass
+        pg_srv._stages["CN"] = [{"stageId": "s1", "code": "1-7"}]
+        pg_srv._stages_ts["CN"] = time.time()
+        pg_srv._stages["US"] = [{"stageId": "s2", "code": "US-1"}]
+        pg_srv._stages_ts["US"] = time.time()
+        assert pg_srv.stage_map("CN") == {"s1": {"stageId": "s1", "code": "1-7"}}
+        assert pg_srv.stage_map("US") == {"s2": {"stageId": "s2", "code": "US-1"}}
+
+        # ND-14 & ND-15: 一图流前缀优先 + 同长子串歧义拒判 + prune_cache
+        ytl = Yituliu(os.path.join(tmp, "ytl"))
+        ytl._values = {
+            "固源岩": {"itemName": "固源岩", "itemValueAp": 5.0},
+            "大固源岩块": {"itemName": "大固源岩块", "itemValueAp": 20.0},
+            "小固源岩块": {"itemName": "小固源岩块", "itemValueAp": 20.0},
+        }
+        ytl._values_sample = 300
+        ytl._values_ts = time.time()
+        assert (ytl.item_value("固源岩") or {}).get("itemValueAp") == 5.0
+        assert ytl.item_value("固源岩块") is None, "同长度多子串歧义不应任意返回"
+        os.makedirs(ytl.cache_dir, exist_ok=True)
+        old_ytl = Path(ytl.cache_dir) / "yituliu_values_999.json"
+        old_ytl.write_text("{}", encoding="utf-8")
+        os.utime(old_ytl, (time.time() - 30 * 86400, time.time() - 30 * 86400))
+        pruned_ytl = ytl.prune_cache(keep_sample_size=300, max_age_days=14)
+        assert pruned_ytl["removed_files"] >= 1 and not old_ytl.exists(), pruned_ytl
+
+        # ND-18 & ND-19: 深嵌套模板有深度上限不栈溢出 + strip_markup HTML 反转义
+        deep_wt = "{{A|" * 64 + "内层" + "}}" * 64
+        rendered_deep = wt_mod.strip_markup(deep_wt)
+        assert isinstance(rendered_deep, str)
+        assert wt_mod.strip_markup("攻击&amp;防御 &lt;100&gt;") == "攻击&防御 <100>"
+
+        # ND-16: recruit_scan 缺字体 RuntimeError 统一转为 ScanUnavailable
+        orig_uncached = rscan_mod._read_tags_uncached
+        try:
+            rscan_mod._read_tags_uncached = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no cjk font"))  # type: ignore[assignment]
+            tiny_buf = io.BytesIO()
+            _PILImage.new("RGB", (640, 360), (20, 20, 20)).save(tiny_buf, format="PNG")
+            try:
+                rscan_mod.read_tags_detail(tiny_buf.getvalue())
+                raise AssertionError("缺字体异常未转为 ScanUnavailable")
+            except rscan_mod.ScanUnavailable:
+                pass
+        finally:
+            rscan_mod._read_tags_uncached = orig_uncached  # type: ignore[assignment]
+        print("  ✓ [ND-04/05/11/12/14/15/16/18/19] Cargo 分页、分服隔离、歧义拒判、模板深度与识图异常封装通过")
+
+        # 4) RD-01/02/03/04/05/14: 精二立绘先裁后转 RGBA、字体缓存上限、二分截断与 4 类卡片无字体降级
+        from arkmaster.model import Operator as _Op
+
+        big_rgb = _PILImage.new("RGB", (3200, 3200), (40, 60, 80))
+        hero_out = op_render_mod._prepare_hero_portrait(big_rgb, _Op(name="测试", elite={"e2": {}}), 420, 560)
+        assert hero_out.size == (420, 560) and hero_out.mode == "RGBA", hero_out.size
+        # 验证 FontLibrary 缓存有界
+        fl = theme_mod.fonts()
+        assert hasattr(fl, "_CACHE_MAX") and fl._CACHE_MAX <= 128
+        # 验证 textutil.ellipsize 二分截断精确控宽
+        f16 = fl.get(16, 400)
+        long_txt = "罗德岛干员档案测试字符串" * 10
+        clipped = textutil_mod.ellipsize(long_txt, f16, 120)
+        assert clipped.endswith("…") and f16.getlength(clipped) <= 120.5
+
+        # RD-05: enemy/skill/module/_try_recruit_scan 渲染失败时自动纯文本降级
+        p_fb = make_plugin()
+        await p_fb.on_load()
+        try:
+            class _FontFailSvc:
+                def enemy_card(self, *_a, **_kw):
+                    raise RuntimeError("font missing")
+                def enemy_summary(self, name):
+                    return f"敌人纯文本摘要:{name}"
+                def skill_card(self, *_a, **_kw):
+                    raise RuntimeError("font missing")
+                def skill_summary(self, op, sel):
+                    return f"技能纯文本摘要:{op}:{sel}"
+                def module_card(self, *_a, **_kw):
+                    raise RuntimeError("font missing")
+                def module_summary(self, op, sel):
+                    return f"模组纯文本摘要:{op}:{sel}"
+                def recruit_scan_card(self, *_a, **_kw):
+                    raise RuntimeError("font missing")
+                def recruit_scan_summary(self, _img):
+                    return "公招纯文本摘要:高资+近卫"
+
+            p_fb._service = _FontFailSvc()  # type: ignore[assignment]
+            p_fb.config.render.send_image = True
+            p_fb.config.render.text_fallback = True
+            t_en, i_en = await p_fb._answer("enemy", {"name": "爱国者"})
+            t_sk, i_sk = await p_fb._answer("skill", {"op": "逻各斯", "selector": "3"})
+            t_md, i_md = await p_fb._answer("module", {"op": "逻各斯", "selector": "y"})
+            assert i_en is None and "敌人纯文本摘要:爱国者" in t_en, (t_en, i_en)
+            assert i_sk is None and "技能纯文本摘要:逻各斯:3" in t_sk, (t_sk, i_sk)
+            assert i_md is None and "模组纯文本摘要:逻各斯:y" in t_md, (t_md, i_md)
+            orig_has_ui = rscan_mod.has_recruit_ui
+            try:
+                rscan_mod.has_recruit_ui = lambda _raw: True  # type: ignore[assignment]
+                _reset_send(p_fb)
+                ok_scan = await p_fb._try_recruit_scan({}, [b"\x89PNG\r\n\x1a\n" + b"0" * 32], "sess-fb", user_id="10001")
+                assert ok_scan and any("公招纯文本摘要" in txt for _, txt in p_fb.ctx.send.texts), p_fb.ctx.send.texts
+            finally:
+                rscan_mod.has_recruit_ui = orig_has_ui  # type: ignore[assignment]
+        finally:
+            await p_fb.on_unload()
+            ark_net.reopen_http_pool()
+        print("  ✓ [RD-01..05/14] 先裁后转 RGBA、字体缓存上限与 4 类卡片无字体文本降级通过")
+
+        # 5) SV-01/03/05/06/07/09/10/11/12: ArkService 关闭禁复活与唤醒等待、脱敏、日历未来时钟/act_fp/去重
+        svc_r2 = ArkService(ServiceConfig(cache_dir=os.path.join(tmp, "svc_r2")))
+        # SV-10 & SV-09
+        empty_enr = svc_r2.calendar_webui_enrich(None)  # type: ignore[arg-type]
+        assert isinstance(empty_enr, dict) and empty_enr.get("permanent") == [] and empty_enr.get("avatars") == {}, empty_enr
+        # SV-11 错误脱敏
+        san = ArkService._safe_error_summary(RuntimeError(r"failed at C:\Users\alice\secret.txt https://internal.local/a"))
+        assert "alice" not in san and "internal.local" not in san, san
+        # SV-05 media 去重（等价文件名 File:TestBanner.png 与 TestBanner.png 按 norm 去重只返回 1 份）
+        svc_r2._record_allowed_images({
+            "activities": {"current": [{"image": "TestBanner.png"}], "upcoming": [], "ended": []},
+            "banners": {"current": [], "upcoming": [], "ended": []},
+            "permanent": [],
+        })
+        poster_seen: list[str] = []
+        orig_poster = svc_r2.store.poster
+
+        def _fake_poster(fn, **_kw):
+            poster_seen.append(str(fn))
+            return _PILImage.new("RGB", (64, 32), (10, 20, 30))
+
+        svc_r2.store.poster = _fake_poster  # type: ignore[assignment]
+        try:
+            mb = svc_r2.calendar_media_batch(["File:TestBanner.png", "TestBanner.png"], mode="card")
+            assert len(mb["items"]) == 1 and all(x == "TestBanner.png" for x in poster_seen), (poster_seen, mb)
+        finally:
+            svc_r2.store.poster = orig_poster  # type: ignore[assignment]
+
+        # SV-01 & SV-03: close() 后 store 抛 RuntimeError 且唤醒 _stages_cached 等待者
+        ev_close_wait = threading.Event()
+        svc_r2._stage_inflight = {"ev": ev_close_wait, "gen": 1, "ok": False, "val": None}
+        svc_r2.close()
+        assert ev_close_wait.is_set(), "close() 未唤醒 _stage_inflight 等待事件"
+        try:
+            _ = svc_r2.store
+            raise AssertionError("ArkService.close() 后访问 .store 仍复活了 AssetStore")
+        except RuntimeError:
+            pass
+
+        # SV-12: Calendar 未来时钟偏移守卫
+        cal_clk = Calendar(Prts(os.path.join(tmp, "cal_clk")), root=os.path.join(tmp, "cal_clk", "calendar"))
+        os.makedirs(cal_clk.root, exist_ok=True)
+        Path(cal_clk._path("future_test")).write_text(
+            json.dumps({"ts": time.time() + 7200, "data": [{"ok": True}]}),
+            encoding="utf-8",
+        )
+        assert cal_clk._read_disk("future_test", 3600) is None, "未来时钟偏移的缓存未按过期处理"
+        assert cal_clk._read_disk("future_test", None) is not None, "stale 读仍应可读回退"
+        print("  ✓ [SV-01/03/05/09/10/11/12] 服务关闭禁复活、脱敏、媒体去重与日历时钟偏移守卫通过")
+
+        # 6) PL-06/07/08/09/13/15/20: 宿主边界、隐私打码、api_calendar 严格布尔与冷却、图片预筛、WebUI 独立池
+        assert p._mask_id("726536549") == "726***549"
+        assert p._mask_id("1234") == "***"
+        assert p._parse_bool("false") is False and p._parse_bool("0") is False and p._parse_bool("true") is True
+        # PL-06: group_info=None 保持私聊；group_info={} 空字典视为群聊 fail-closed
+        assert p._chat_context({"platform": "qq", "session_id": "abc", "message_info": {"group_info": None, "user_info": {"user_id": "1001"}}}) == ("qq", False, "1001")
+        assert p._chat_context({"platform": "qq", "session_id": "abc", "message_info": {"group_info": {}, "user_info": {"user_id": "1001"}}}) == ("qq", True, "")
+        # PL-07: 畸形 message_info / user_info 不抛 AttributeError
+        res_bad = await p.handle_command(message={"session_id": "s_bad", "message_info": "not_a_dict", "processed_plain_text": ""})
+        assert res_bad is None
+        # PL-09: _extract_images 最多扫描 12 段且先跳过 GIF 魔数
+        gif_b64 = base64.b64encode(b"GIF89a" + b"\x00" * 128).decode("ascii")
+        png_buf = io.BytesIO()
+        _PILImage.new("RGB", (32, 32), (1, 2, 3)).save(png_buf, format="PNG")
+        png_b64 = base64.b64encode(png_buf.getvalue()).decode("ascii")
+        segs_15 = [{"type": "image", "binary_data_base64": gif_b64}] * 13 + [{"type": "image", "binary_data_base64": png_b64}]
+        assert p._extract_images({"raw_message": segs_15}) == [], "超过 12 个图片段后仍继续扫描"
+        # PL-08 & PL-20 & PL-15: api_calendar 严格布尔 + 20s 冷却 + 独立 _webui_executor
+        p_wui = make_plugin()
+        await p_wui.on_load()
+        try:
+            assert p_wui._webui_executor is not None and p_wui._webui_executor is not p_wui._executor
+            p_wui._webui_refresh_last_ok = time.time()
+            orig_deadline_fn = p_wui._api_calendar_with_deadline
+            seen_refresh_flags: list[bool] = []
+
+            async def _spy_cal(*, refresh: bool = False, deadline: float):
+                seen_refresh_flags.append(refresh)
+                return p_wui._empty_calendar_payload()
+
+            p_wui._api_calendar_with_deadline = _spy_cal  # type: ignore[assignment]
+            res_str_false = await p_wui.api_calendar(refresh="false")
+            assert seen_refresh_flags[-1] is False and "cooldown" not in res_str_false
+            res_cd = await p_wui.api_calendar(refresh=True)
+            assert seen_refresh_flags[-1] is False and res_cd.get("cooldown") is True, res_cd
+            p_wui._api_calendar_with_deadline = orig_deadline_fn  # type: ignore[assignment]
+        finally:
+            await p_wui.on_unload()
+            ark_net.reopen_http_pool()
+        assert p_wui._webui_executor is None, "on_unload 未回收 _webui_executor"
+        print("  ✓ [PL-06/07/08/09/13/15/20] 上下文边界、畸形报文、图片段上限、隐私打码与 WebUI 独立池/冷却通过")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def main(argv) -> int:
+    import arkmaster.net as ark_net
+
     quick = "quick" in argv
+    strict = "--strict" in argv
     p = make_plugin()
     await p.on_load()
 
@@ -3209,7 +4316,8 @@ async def main(argv) -> int:
              test_auto_sync, test_fuzzy_item, test_natural_language,
              test_single_char_and_followup_suppression, test_v266_audit_regressions,
              test_v267_fixlist_regressions, test_v267_round3_audit_regressions,
-             test_webui_calendar_js, test_riic_removed, test_broadcast]
+             test_v2610_audit_regressions, test_v2610_round2_audit_regressions,
+             test_recruit_scan_selected, test_webui_calendar_js, test_riic_removed, test_broadcast]
     if not quick:
         cases += [test_operator, test_no_double_send, test_drop, test_drop_rules,
                   test_recruit_scan, test_recruit_scan_gold, test_recruit_scan_gold5,
@@ -3229,12 +4337,24 @@ async def main(argv) -> int:
             failed += 1
             print(f"  ✗ 失败（{time.time() - t0:.1f}s）")
             traceback.print_exc()
+        finally:
+            # 用例间状态隔离复位，避免单个用例失败或修改内存状态污染后续用例
+            _reset_send(p)
+            p._served.clear()
+            p._suppress_reply_until.clear()
+            p._session_ctx.clear()
+            p._keyword_last_at.clear()
+            p._keyword_last_msg.clear()
+            p._recruit_rate.clear()
+            ark_net.reopen_http_pool()
     await p.on_unload()
     summary = f"{failed} 个用例失败" if failed else "全部通过"
     if skipped:
         summary += f"，{skipped} 个跳过（缺可选夹具）"
     print(f"\n{summary}")
-    return 1 if failed else 0
+    if failed or (strict and skipped):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

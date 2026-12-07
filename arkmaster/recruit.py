@@ -147,18 +147,35 @@ class Recruit:
 
     @staticmethod
     def _infer_table_rarity(table: str, prefix: str) -> int:
-        """从表前小节标题或表内星级标记推断该矩阵表对应的干员稀有度。"""
-        tail = (prefix or "")[-220:]
-        for star, pats in (
+        """从表前最近小节标题或表内星级标记推断该矩阵表对应的干员稀有度。"""
+        # 截断上一张表的结尾，避免前表末尾的「高级资深干员」等字样跨表污染当前表
+        chunk = (prefix or "").rsplit("|}", 1)[-1]
+        headings = list(re.finditer(r"(?m)^=+\s*([^\n=]+?)\s*=+\s*$", chunk))
+        search_area = chunk[headings[-1].start() :] if headings else chunk[-260:]
+        star_pats = (
             (6, ("6★", "六星", "6星", "高级资深干员")),
             (5, ("5★", "五星", "5星", "资深干员")),
             (4, ("4★", "四星", "4星")),
             (3, ("3★", "三星", "3星")),
             (2, ("2★", "二星", "2星")),
             (1, ("1★", "一星", "1星", "支援机械")),
-        ):
-            if any(p in tail for p in pats):
-                return star
+        )
+        # 优先看最近一个标题本身（精确），再按表前正文最后一次出现位置判定（防长注记误抢）
+        if headings:
+            title_txt = headings[-1].group(1)
+            for star, pats in star_pats:
+                if any(p in title_txt for p in pats):
+                    return star
+        best_pos = -1
+        best_star = 0
+        for star, pats in star_pats:
+            for p in pats:
+                pos = search_area.rfind(p)
+                if pos > best_pos:
+                    best_pos = pos
+                    best_star = star
+        if best_star:
+            return best_star
         if "高级资深干员" in table:
             return 6
         if "资深干员" in table:
@@ -201,7 +218,7 @@ class Recruit:
                         op_rarity = 5
                     elif ROBOT in tags:
                         op_rarity = 1
-                    elif NEWBIE in tags:
+                    elif ROOKIE in tags:
                         op_rarity = 2
                 matrix[name_m.group(1).strip()] = RecruitOp(
                     name=name_m.group(1).strip(),

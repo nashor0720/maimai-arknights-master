@@ -20,9 +20,11 @@ import difflib
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -78,7 +80,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.9"
+CONFIG_VERSION = "2.6.10"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -355,23 +357,27 @@ class RenderConfig(PluginConfigBase):
     )
     max_width: int = Field(
         default=1080,
-        description="卡片图片的最大宽度（像素），建议 900~1400",
+        ge=0,
+        le=4096,
+        description="卡片图片的最大宽度（像素），0 表示不缩放，建议 900~1400",
         json_schema_extra=_ui(
             "图片最大宽度（像素）",
-            "默认 1080，兼顾手机端清晰度与体积；过大容易被聊天软件二次压缩变糊",
-            min=600,
-            max=2000,
+            "默认 1080（0 表示原尺寸不缩放），兼顾手机端清晰度与体积；过大容易被聊天软件二次压缩变糊",
+            min=0,
+            max=4096,
             step=20,
         ),
     )
     timeout_sec: float = Field(
         default=45.0,
+        ge=5.0,
+        le=300.0,
         description="拉取素材与渲染图片的总超时时间（秒），超时后回退文字",
         json_schema_extra=_ui(
             "渲染超时时间（秒）",
             "包含拉取立绘、图标与排版出图的总时限；首次查询需下载素材，网络较慢时可适当调大",
             min=5,
-            max=180,
+            max=300,
             step=5,
         ),
     )
@@ -394,6 +400,8 @@ class DataConfig(PluginConfigBase):
 
     prts_ttl_hours: float = Field(
         default=168.0,
+        ge=1.0,
+        le=720.0,
         description="PRTS Wiki 数据缓存时长（小时，默认 7 天）",
         json_schema_extra=_ui(
             "PRTS 缓存时长（小时）",
@@ -405,6 +413,8 @@ class DataConfig(PluginConfigBase):
     )
     drops_ttl_hours: float = Field(
         default=6.0,
+        ge=0.5,
+        le=72.0,
         description="企鹅物流掉率统计缓存时长（小时）",
         json_schema_extra=_ui(
             "企鹅物流缓存时长（小时）",
@@ -416,6 +426,8 @@ class DataConfig(PluginConfigBase):
     )
     yituliu_ttl_hours: float = Field(
         default=12.0,
+        ge=0.5,
+        le=168.0,
         description="一图流材料理智估值缓存时长（小时）",
         json_schema_extra=_ui(
             "一图流缓存时长（小时）",
@@ -427,6 +439,8 @@ class DataConfig(PluginConfigBase):
     )
     sample_size: int = Field(
         default=300,
+        ge=50,
+        le=2000,
         description="一图流材料理智估值的取样样本量（最小 50）",
         json_schema_extra=_ui(
             "估值取样样本量",
@@ -438,6 +452,8 @@ class DataConfig(PluginConfigBase):
     )
     min_samples: int = Field(
         default=30,
+        ge=1,
+        le=10000,
         description="企鹅物流掉率统计的最低样本数，低于该次数的关卡不参与推荐排序",
         json_schema_extra=_ui(
             "最低掉率样本数",
@@ -825,8 +841,15 @@ class KeywordConfig(PluginConfigBase):
     cooldown_seconds: int = Field(
         default=3,
         ge=0,
+        le=3600,
         description="同一会话两次触发的最短冷却时间（秒），0 表示不限制",
-        json_schema_extra=_ui("触发冷却时间（秒）", "同一会话两次触发之间的最短间隔（0 表示不限制），防止被短时间刷屏"),
+        json_schema_extra=_ui(
+            "触发冷却时间（秒）",
+            "同一会话两次触发之间的最短间隔（0 表示不限制），防止被短时间刷屏",
+            min=0,
+            max=3600,
+            step=1,
+        ),
     )
     echo_guard_phrases: List[str] = Field(
         default=["真拿你没办法，坐好喽"],
@@ -889,9 +912,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _last_chat_id: str = ""
     _service: Optional[ArkService] = None
     _executor: Optional[ThreadPoolExecutor] = None
+    _bg_executor: Optional[ThreadPoolExecutor] = None
+    _webui_executor: Optional[ThreadPoolExecutor] = None
     _sync_task: Optional["asyncio.Task[None]"] = None
     _broadcast_task: Optional["asyncio.Task[None]"] = None
     _warmup_task: Optional["asyncio.Task[None]"] = None
+    _names_task: Optional["asyncio.Task[None]"] = None
     _webui_refresh_task: Optional["asyncio.Task[None]"] = None
     _webui_sync_task: Optional["asyncio.Task[None]"] = None
     _webui_refresh_state: Dict[str, Any]
@@ -914,6 +940,85 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     _keyword_last_msg: Dict[str, str]
     _self_ids: set
 
+    _LEGACY_NUM_BOUNDS: Dict[str, Dict[str, Tuple[float, float, type]]] = {
+        "render": {
+            "max_width": (0, 4096, int),
+            "timeout_sec": (5.0, 300.0, float),
+        },
+        "data": {
+            "prts_ttl_hours": (1.0, 720.0, float),
+            "drops_ttl_hours": (0.5, 72.0, float),
+            "yituliu_ttl_hours": (0.5, 168.0, float),
+            "sample_size": (50, 2000, int),
+            "min_samples": (1, 10000, int),
+        },
+        "keyword": {
+            "cooldown_seconds": (0, 3600, int),
+        },
+    }
+
+    _WEBUI_REFRESH_COOLDOWN: float = 20.0
+    _WEBUI_SYNC_COOLDOWN: float = 60.0
+    _MAX_SCAN_IMAGES_PER_MSG: int = 3
+    _MAX_SCAN_SEGMENTS_PER_MSG: int = 12
+    _MAX_SCAN_IMAGE_BYTES: int = 8 * 1024 * 1024
+    _MAX_SCAN_IMAGE_B64: int = 11_200_000
+    _RECRUIT_RATE_WINDOW: float = 60.0
+    _RECRUIT_RATE_MAX: int = 6
+
+    @staticmethod
+    def _mask_id(val: Any) -> str:
+        """日志隐私平衡脱敏：保留首尾便于群主核对，隐藏中间数字。"""
+        s = str(val or "").strip()
+        if not s:
+            return "-"
+        if len(s) <= 4:
+            return "***"
+        if len(s) <= 6:
+            return s[0] + "***" + s[-1]
+        return s[:3] + "***" + s[-3:]
+
+    @staticmethod
+    def _parse_bool(val: Any) -> bool:
+        """严格布尔入参解析：避免字符串 'false'/'0'/'no' 被 Python bool() 误判为 True。"""
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        s = str(val or "").strip().lower()
+        return s in ("1", "true", "yes", "on")
+
+    def normalize_plugin_config(self, config_data: Any) -> Tuple[Dict[str, Any], bool]:
+        """兼容老版本配置文件中可能存在的越界数值：在交给 SDK 校验前安全 clamp，避免升级激活失败。"""
+        clamped = False
+        sanitized: Any = config_data
+        if isinstance(config_data, dict) or (hasattr(config_data, "items") and hasattr(config_data, "get")):
+            sanitized = {k: (dict(v) if isinstance(v, dict) else v) for k, v in config_data.items()}
+            for sec_name, fields in self._LEGACY_NUM_BOUNDS.items():
+                sec = sanitized.get(sec_name)
+                if not isinstance(sec, dict):
+                    continue
+                for fname, (lo, hi, cast_t) in fields.items():
+                    if fname not in sec:
+                        continue
+                    val = sec[fname]
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        continue
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        sec.pop(fname, None)
+                        clamped = True
+                        continue
+                    nv = max(lo, min(hi, fval))
+                    if nv != fval:
+                        sec[fname] = cast_t(nv)
+                        clamped = True
+        parent_norm = getattr(super(), "normalize_plugin_config", None)
+        if callable(parent_norm):
+            norm, changed = parent_norm(sanitized)
+            return norm, bool(changed or clamped)
+        return (sanitized if isinstance(sanitized, dict) else {}), clamped
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
         super().__init__(*args, **kwargs)
         self._op_names = set()
@@ -931,20 +1036,38 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._suppress_reply_until = {}
         self._session_ctx = {}
         self._service_lock = threading.Lock()
+        self._service_cfg_sig: Optional[Tuple[Any, ...]] = None
+        self._retired_services: List[ArkService] = []
+        self._sync_state_lock = threading.Lock()
+        self._sync_active_lock = threading.Lock()
+        self._webui_state_lock = threading.Lock()
+        self._fuzzy_item_cache: Dict[Tuple[str, int], str] = {}
         self._broadcast_backoff: Dict[str, Tuple[int, float]] = {}
         self._known_sessions = {}
         self._announced = {}
         self._keyword_last_at = {}
         self._keyword_last_msg = {}
         self._self_ids = set()
+        self._names_task = None
         self._webui_refresh_task = None
         self._webui_sync_task = None
+        self._webui_refresh_gen: int = 0
         self._webui_sync_gen: int = 0
+        self._webui_refresh_last_ok: float = 0.0
+        self._webui_sync_last_ok: float = 0.0
+        self._cache_degraded: bool = False
+        self._last_cache_dir: str = ""
+        self._recruit_rate: Dict[str, List[float]] = {}
         self._inflight_futures: set[Future[Any]] = set()
         self._inflight_lock = threading.Lock()
         self._unloading: bool = False
         self._broadcast_img_sent: Dict[str, float] = {}
-        self._webui_refresh_state = {
+        self._webui_refresh_state = self._idle_webui_refresh_state()
+        self._webui_sync_state = self._idle_webui_sync_state()
+
+    @staticmethod
+    def _idle_webui_refresh_state() -> Dict[str, Any]:
+        return {
             "running": False,
             "state": "idle",
             "started_at": 0.0,
@@ -952,7 +1075,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             "elapsed": 0.0,
             "error": "",
         }
-        self._webui_sync_state = {
+
+    @staticmethod
+    def _idle_webui_sync_state() -> Dict[str, Any]:
+        return {
             "running": False,
             "state": "idle",
             "step": 0,
@@ -965,6 +1091,46 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             "results": [],
             "summary": "",
         }
+
+    def _reset_webui_states(self) -> None:
+        with self._webui_state_lock:
+            self._webui_refresh_gen += 1
+            self._webui_sync_gen += 1
+            self._webui_refresh_state = self._idle_webui_refresh_state()
+            self._webui_sync_state = self._idle_webui_sync_state()
+
+    def _retire_service(self, old_svc: ArkService) -> None:
+        """延迟关闭被配置更新替换的旧 ArkService，等待当时在途的线程池任务结束后再释放，避免在途请求撞上已关闭句柄。"""
+        with self._inflight_lock:
+            snap_futs = [cf for cf in self._inflight_futures if not cf.done()]
+        if not snap_futs:
+            try:
+                old_svc.close()
+            except Exception as exc:
+                self.ctx.logger.debug("关闭旧 ArkService 失败：%s", exc)
+            return
+        with self._service_lock:
+            self._retired_services.append(old_svc)
+        remaining = [len(snap_futs)]
+        rem_lock = threading.Lock()
+
+        def _on_done(_fut: Future[Any]) -> None:
+            should_close = False
+            with rem_lock:
+                remaining[0] -= 1
+                if remaining[0] == 0:
+                    should_close = True
+            if should_close:
+                with self._service_lock:
+                    if old_svc in self._retired_services:
+                        self._retired_services.remove(old_svc)
+                try:
+                    old_svc.close()
+                except Exception as exc:
+                    self.ctx.logger.debug("延迟关闭旧 ArkService 失败：%s", exc)
+
+        for cf in snap_futs:
+            cf.add_done_callback(_on_done)
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_background_tasks(self) -> None:
@@ -983,81 +1149,136 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     async def on_load(self) -> None:
         cfg = cast(ArknightsConfig, self.config)
         _reopen_http_pool()
+        stale_pools: List[ThreadPoolExecutor] = []
         with self._inflight_lock:
             self._unloading = False
+            for old_p in (self._executor, self._bg_executor, self._webui_executor):
+                if old_p is not None:
+                    stale_pools.append(old_p)
             self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="arkmaster")
-        await self._refresh_self_ids()
-        self._load_broadcast_state()
-        self.ctx.logger.info(
-            "憧憬成为明日方舟糕手 已加载：缓存 %s，关键词回复=%s，发送延迟=%.1fs",
-            self._cache_dir(), "开" if cfg.keyword.enabled else "关",
-            float(cfg.delay.send_delay_seconds),
-        )
-        if cfg.plugin.enabled:
-            self._ensure_background_tasks()
+            self._bg_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ark-bg")
+            self._webui_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ark-webui-io")
+        for old_pool in stale_pools:
+            try:
+                old_pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                old_pool.shutdown(wait=False)
+        try:
+            cache_dir = self._cache_dir()
+            self._last_cache_dir = cache_dir
+            await self._refresh_self_ids()
+            self._load_broadcast_state()
+            try:
+                from arkmaster.theme import has_cjk_font as _has_cjk_font
+
+                if not _has_cjk_font():
+                    self.ctx.logger.warning(
+                        "未检测到可用中文字体，图片卡片渲染将自动降级为纯文本（建议安装 Noto Sans CJK 或思源黑体）"
+                    )
+            except Exception as font_exc:
+                self.ctx.logger.debug("启动中文字体自检跳过：%s", font_exc)
             self.ctx.logger.info(
-                "自动更新：%s，间隔 %d 小时",
-                "开启" if cfg.sync.enabled else "关闭",
-                int(cfg.sync.interval_hours),
+                "憧憬成为明日方舟糕手 已加载：缓存 %s%s，关键词回复=%s，发送延迟=%.1fs",
+                cache_dir,
+                "（降级临时目录）" if self._cache_degraded else "",
+                "开" if cfg.keyword.enabled else "关",
+                float(cfg.delay.send_delay_seconds),
             )
-            self.ctx.logger.info(
-                "活动提醒：%s，播报群 %s，结束前一天 %d:00 后推送",
-                "开启" if cfg.broadcast.enabled else "关闭",
-                "、".join(self._broadcast_targets()) or "（未配置）",
-                int(cfg.broadcast.at_hour),
-            )
+            if cfg.plugin.enabled:
+                self._ensure_background_tasks()
+                self.ctx.logger.info(
+                    "自动更新：%s，间隔 %d 小时",
+                    "开启" if cfg.sync.enabled else "关闭",
+                    int(cfg.sync.interval_hours),
+                )
+                self.ctx.logger.info(
+                    "活动提醒：%s，播报群 %d 个，结束前一天 %d:00 后推送",
+                    "开启" if cfg.broadcast.enabled else "关闭",
+                    len(self._broadcast_targets()),
+                    int(cfg.broadcast.at_hour),
+                )
+        except Exception as exc:
+            self.ctx.logger.error("插件初始化失败，正在回滚释放资源：%s", exc)
+            with self._inflight_lock:
+                self._unloading = True
+                pools = [p for p in (self._executor, self._bg_executor, self._webui_executor) if p is not None]
+                self._executor = None
+                self._bg_executor = None
+                self._webui_executor = None
+            for pool in pools:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
+            self._close_shared_resources()
+            raise
 
     async def _stop_background_tasks(self, *, include_webui: bool = False) -> None:
         """停止后台定时/预热协程（禁用或卸载时彻底释放，避免空转）。"""
-        attrs = ["_warmup_task", "_broadcast_task", "_sync_task"]
+        attrs = ["_warmup_task", "_names_task", "_broadcast_task", "_sync_task"]
         if include_webui:
             attrs.extend(["_webui_refresh_task", "_webui_sync_task"])
+        cur_task = asyncio.current_task()
         for task_attr in attrs:
             t = getattr(self, task_attr, None)
             if t is not None:
                 t.cancel()
                 try:
                     await t
-                except (asyncio.CancelledError, Exception):  # noqa: B014 - 停止时尽量不抛
-                    pass
+                except asyncio.CancelledError:
+                    # 子任务自身被我们 cancel 时必然抛出 CancelledError，不能中断后续任务清理；
+                    # 仅当外层协程本身正被宿主外部取消时透传取消信号。
+                    if cur_task is not None and getattr(cur_task, "cancelling", lambda: 0)() > 0:
+                        setattr(self, task_attr, None)
+                        raise
+                except Exception as exc:
+                    self.ctx.logger.debug("停止后台任务 %s 时捕获异常：%s", task_attr, exc)
                 setattr(self, task_attr, None)
+        if include_webui:
+            self._reset_webui_states()
 
     _UNLOAD_WAIT_TIMEOUT: float = 15.0
     _UNLOAD_GRACE_TIMEOUT: float = 2.0
 
     def _close_shared_resources(self) -> None:
-        """统一释放服务实例、共享 AssetStore 与 HTTP 连接池。"""
+        """统一释放服务实例、延迟退役服务、共享 AssetStore 与 HTTP 连接池。"""
         with self._service_lock:
             old_svc = self._service
             self._service = None
-        if old_svc is not None:
+            self._service_cfg_sig = None
+            retired = list(self._retired_services)
+            self._retired_services.clear()
+        for svc_obj in ([old_svc] if old_svc is not None else []) + retired:
             try:
-                old_svc.close()
-            except Exception:
-                pass
+                svc_obj.close()
+            except Exception as exc:
+                self.ctx.logger.debug("关闭 ArkService 异常：%s", exc)
         _close_all_stores()
         _close_http_pool()
 
     async def on_unload(self) -> None:
         await self._stop_background_tasks(include_webui=True)
-        # 在锁内原子置位 _unloading、摘除 _executor 并快照在途 futures，彻底杜绝卸载窗口内新建泄漏线程池
+        # 在锁内原子置位 _unloading、摘除交互池/后台池/WebUI 读池并快照在途 futures，彻底杜绝卸载窗口内新建泄漏线程池
         with self._inflight_lock:
             self._unloading = True
-            ex = self._executor
+            pools = [p for p in (self._executor, self._bg_executor, self._webui_executor) if p is not None]
             self._executor = None
+            self._bg_executor = None
+            self._webui_executor = None
             pending = [cf for cf in self._inflight_futures if not cf.done()]
         for cf in pending:
             cf.cancel()
         shutdown_fut = None
         timed_out = False
-        if ex is not None:
+        if pools:
             loop = asyncio.get_running_loop()
 
             def _shutdown_wait() -> None:
-                try:
-                    ex.shutdown(wait=True, cancel_futures=True)
-                except TypeError:
-                    ex.shutdown(wait=True)
+                for pool in pools:
+                    try:
+                        pool.shutdown(wait=True, cancel_futures=True)
+                    except TypeError:
+                        pool.shutdown(wait=True)
 
             shutdown_fut = loop.run_in_executor(None, _shutdown_wait)
             try:
@@ -1083,25 +1304,51 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 )
         self.ctx.logger.info("憧憬成为明日方舟糕手 已卸载")
 
+    def _service_config_signature(self, cfg: ArknightsConfig) -> Tuple[Any, ...]:
+        return (
+            self._cache_dir(),
+            max(1.0, float(cfg.data.prts_ttl_hours)),
+            max(0.5, float(cfg.data.drops_ttl_hours)),
+            max(0.5, float(cfg.data.yituliu_ttl_hours)),
+            max(50, int(cfg.data.sample_size)),
+            max(1, int(cfg.data.min_samples)),
+            bool(cfg.data.include_event_stages),
+            max(0, int(cfg.calendar.phase_opened_days)),
+            max(1, int(cfg.calendar.phase_upcoming_days)),
+            max(0, int(cfg.calendar.permanent_recent_days)),
+            max(0, int(cfg.calendar.recent_ended_days)),
+            max(7, int(cfg.calendar.poster_cache_days)),
+            max(14, int(cfg.calendar.asset_cache_days)),
+            bool(cfg.basic.log_queries),
+        )
+
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         self.ctx.logger.info("配置已更新: scope=%s version=%s", scope, version)
-        with self._service_lock:
-            old_svc = self._service
-            if old_svc is not None:
-                try:
-                    # 仅清理旧 service 自有内存缓存，不关闭全局共享 AssetStore，避免影响在途或后续渲染
-                    old_svc.close()
-                except Exception:
-                    pass
-            self._service = None  # 参数变了，重建 service
-        self._load_broadcast_state()  # 若修改了 cache_dir，同步切到新路径下的播报/群会话状态
         if scope == "bot":
             await self._refresh_self_ids()  # 换号后更新防自触发名单
+            return
+        if scope == "model":
+            return
         cfg = cast(ArknightsConfig, self.config)
+        new_cache_dir = self._cache_dir()
+        new_sig = self._service_config_signature(cfg)
+        detached_old: Optional[ArkService] = None
+        with self._service_lock:
+            if self._service is not None and self._service_cfg_sig != new_sig:
+                # 先在锁内原子摘除旧引用再延迟关闭，确保新请求拿新实例且在途请求不撞已关闭句柄
+                detached_old = self._service
+                self._service = None
+                self._service_cfg_sig = None
+        if detached_old is not None:
+            self._retire_service(detached_old)
+        if new_cache_dir != self._last_cache_dir:
+            self._last_cache_dir = new_cache_dir
+            self._load_broadcast_state()  # 仅在 cache_dir 真正切换时才重载播报/群会话状态
         if cfg.plugin.enabled:
             self._ensure_background_tasks()  # 若从禁用切为启用，立即拉起后台同步与播报协程
         else:
-            await self._stop_background_tasks()  # 若从启用切为禁用，彻底取消空转协程并置空
+            # 停用插件时同时取消并复位 WebUI 刷新/同步任务，防止前端永久转圈
+            await self._stop_background_tasks(include_webui=True)
 
     async def _refresh_self_ids(self) -> None:
         """读宿主 bot 配置里的自身账号，用于关键词回复防自问自答。"""
@@ -1125,29 +1372,47 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     # ------------------------------------------------------------ 基础设施
     def _cache_dir(self) -> str:
         cfg = cast(ArknightsConfig, self.config)
-        if cfg.basic.cache_dir.strip():
-            path = Path(cfg.basic.cache_dir.strip())
+        raw = (cfg.basic.cache_dir or "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            path = p.resolve() if p.is_absolute() else (_HERE / p).resolve()
         else:
-            path = _HERE / "data" / "cache"
-        path.mkdir(parents=True, exist_ok=True)
-        return str(path)
+            path = (_HERE / "data" / "cache").resolve()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            self._cache_degraded = False
+            return str(path)
+        except OSError as exc:
+            fallback = (Path(tempfile.gettempdir()) / "arkmaster_cache").resolve()
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            if not self._cache_degraded:
+                self._cache_degraded = True
+                try:
+                    self.ctx.logger.warning(
+                        "缓存目录不可写（%s：%s），已自动降级到临时目录 %s",
+                        path, exc, fallback,
+                    )
+                except Exception:
+                    pass
+            return str(fallback)
 
     @property
     def svc(self) -> ArkService:
-        cur = self._service
-        if cur is not None:
-            return cur
         with self._service_lock:
             if self._service is None:
                 cfg = cast(ArknightsConfig, self.config)
+                cache_dir = self._cache_dir()
                 self._service = ArkService(
                     ServiceConfig(
-                        cache_dir=self._cache_dir(),
-                        prts_ttl=cfg.data.prts_ttl_hours * 3600,
-                        drops_ttl=cfg.data.drops_ttl_hours * 3600,
-                        yituliu_ttl=cfg.data.yituliu_ttl_hours * 3600,
-                        sample_size=max(50, cfg.data.sample_size),
-                        min_samples=max(1, cfg.data.min_samples),
+                        cache_dir=cache_dir,
+                        prts_ttl=max(1.0, float(cfg.data.prts_ttl_hours)) * 3600,
+                        drops_ttl=max(0.5, float(cfg.data.drops_ttl_hours)) * 3600,
+                        yituliu_ttl=max(0.5, float(cfg.data.yituliu_ttl_hours)) * 3600,
+                        sample_size=max(50, int(cfg.data.sample_size)),
+                        min_samples=max(1, int(cfg.data.min_samples)),
                         include_event_stages=cfg.data.include_event_stages,
                         phase_opened_days=max(0, int(cfg.calendar.phase_opened_days)),
                         phase_upcoming_days=max(1, int(cfg.calendar.phase_upcoming_days)),
@@ -1155,20 +1420,35 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         recent_ended_days=max(0, int(cfg.calendar.recent_ended_days)),
                         poster_cache_days=max(7, int(cfg.calendar.poster_cache_days)),
                         asset_cache_days=max(14, int(cfg.calendar.asset_cache_days)),
+                        log_queries=bool(cfg.basic.log_queries),
                     )
                 )
+                self._service_cfg_sig = self._service_config_signature(cfg)
             return self._service
 
     async def _run(self, fn, *args, **kwargs):
-        """把阻塞的抓取/渲染丢进线程池，避免卡住事件循环，并追踪在途任务以供卸载安全收敛。"""
+        """把交互式抓取/渲染丢进交互线程池（8 线程），并追踪在途任务以供卸载安全收敛。"""
+        return await self._submit_pool("_executor", 8, "arkmaster", fn, *args, **kwargs)
+
+    async def _run_bg(self, fn, *args, **kwargs):
+        """把后台长耗时任务（预热/全量同步/清理/WebUI 刷新）丢进独立后台池（3 线程），避免饿死聊天查询。"""
+        return await self._submit_pool("_bg_executor", 3, "ark-bg", fn, *args, **kwargs)
+
+    async def _run_webui(self, fn, *args, **kwargs):
+        """把 WebUI 交互式读请求（快照/缩略图/高清原图批拉）隔离到独立小池（3 线程），杜绝页面刷屏饿死聊天指令。"""
+        return await self._submit_pool("_webui_executor", 3, "ark-webui-io", fn, *args, **kwargs)
+
+    async def _submit_pool(
+        self, attr: str, max_workers: int, prefix: str, fn, *args, **kwargs
+    ):
         loop = asyncio.get_running_loop()
         with self._inflight_lock:
             if self._unloading:
                 raise RuntimeError("插件正在卸载，已拒绝提交新的后台任务")
-            ex = self._executor
+            ex = getattr(self, attr, None)
             if ex is None:
-                ex = ThreadPoolExecutor(max_workers=8, thread_name_prefix="arkmaster")
-                self._executor = ex
+                ex = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+                setattr(self, attr, ex)
             cf: Future[Any] = ex.submit(fn, *args, **kwargs)
             self._inflight_futures.add(cf)
 
@@ -1202,16 +1482,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     async def _warmup(self) -> None:
         try:
             results = await asyncio.gather(
-                asyncio.wait_for(self._run(self.svc.prts.all_chars), timeout=90),
-                asyncio.wait_for(self._run(self.svc.prts.all_enemies), timeout=90),
-                asyncio.wait_for(self._run(self._warmup_runtime), timeout=30),
+                asyncio.wait_for(self._run_bg(self.svc.prts.all_chars), timeout=90),
+                asyncio.wait_for(self._run_bg(self.svc.prts.all_enemies), timeout=90),
+                asyncio.wait_for(self._run_bg(self._warmup_runtime), timeout=30),
                 return_exceptions=True,
             )
             if isinstance(results[0], Exception):
                 self.ctx.logger.warning("PRTS 干员索引预热失败：%s", results[0])
             if isinstance(results[1], Exception):
                 self.ctx.logger.warning("PRTS 敌人索引预热失败：%s", results[1])
-            await self._run(self._cache_names)
+            await self._run_bg(self._cache_names)
             self.ctx.logger.info(
                 "PRTS 索引预热完成（干员 %d 个名字，敌人 %d 个名字）",
                 len(self._op_names) + len({c for c in self._op_names_1char if not (c.isascii() and c.islower())}),
@@ -1236,38 +1516,45 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         except Exception:
             return {}
 
+    def _update_sync_state(self, **updates: Any) -> None:
+        with self._sync_state_lock:
+            blob = self._read_sync_state_blob()
+            blob.update(updates)
+            _atomic_write_text(
+                self._sync_state_path(),
+                json.dumps(blob, ensure_ascii=False),
+            )
+
     def _read_last_sync(self) -> float:
         try:
-            return float(self._read_sync_state_blob().get("last_sync") or 0.0)
+            val = float(self._read_sync_state_blob().get("last_sync") or 0.0)
+            return val if math.isfinite(val) else 0.0
         except Exception:
             return 0.0
 
     def _write_last_sync(self, stamp: float) -> None:
         try:
-            blob = self._read_sync_state_blob()
-            blob["last_sync"] = stamp
-            self._atomic_write_text(
-                self._sync_state_path(),
-                json.dumps(blob, ensure_ascii=False),
-            )
+            self._update_sync_state(last_sync=stamp)
         except Exception as exc:
             self.ctx.logger.warning("写入同步时间失败：%s", exc)
 
     async def _maybe_prune_cache(self, min_interval: float = 86400.0) -> None:
         blob = self._read_sync_state_blob()
-        last_prune = float(blob.get("last_prune") or 0.0)
+        try:
+            last_prune = float(blob.get("last_prune") or 0.0)
+            if not math.isfinite(last_prune):
+                last_prune = 0.0
+        except (TypeError, ValueError):
+            last_prune = 0.0
         now = time.time()
         if now - last_prune < min_interval:
             return
-        res = await self._run(self.svc.cleanup_cache)
-        blob["last_prune"] = now
+        res = await self._run_bg(self.svc.cleanup_cache)
         try:
-            self._atomic_write_text(
-                self._sync_state_path(),
-                json.dumps(blob, ensure_ascii=False),
-            )
-        except Exception:
-            pass
+            # 清理完成后重新加锁合并写盘，避免覆盖期间并发写入的 last_sync
+            self._update_sync_state(last_prune=time.time())
+        except Exception as exc:
+            self.ctx.logger.debug("写入缓存清理时间戳失败：%s", exc)
         if isinstance(res, dict) and int(res.get("removed_files") or 0) > 0:
             self.ctx.logger.info(
                 "过期缓存自动清理完成：释放 %d 个文件（%.2f MB）",
@@ -1288,13 +1575,33 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return f"{delta / 3600:.1f} 小时前"
         return f"{delta / 86400:.1f} 天前"
 
+    def _run_sync_exclusive(self, verbose: bool = False, on_progress: Any = None) -> Tuple[bool, str]:
+        """进程内同步跨线程互斥（直到同步线程真实结束才释放，防止 wait_for 超时后重入叠加）。"""
+        if not self._sync_active_lock.acquire(blocking=False):
+            return False, "已有同步任务正在运行中，已跳过重复执行。"
+        try:
+            if on_progress is None:
+                return True, self.svc.sync(verbose)
+            return True, self.svc.sync(verbose, on_progress=on_progress)
+        finally:
+            self._sync_active_lock.release()
+
     async def _auto_sync_once(self) -> None:
+        if self._sync_active_lock.locked():
+            self.ctx.logger.info("已有数据同步正在运行，本轮定时同步跳过")
+            return
         started = time.time()
         self.ctx.logger.info("后台更新明日方舟数据…")
         try:
-            text = await asyncio.wait_for(self._run(self.svc.sync, False), timeout=1800)
+            ran, text = await asyncio.wait_for(
+                self._run_bg(self._run_sync_exclusive, False, None),
+                timeout=1800,
+            )
+            if not ran:
+                self.ctx.logger.info("后台定时同步跳过：%s", text)
+                return
             try:
-                await self._run(self._cache_names)
+                await self._run_bg(self._cache_names)
             except Exception as name_exc:
                 self.ctx.logger.debug("同步后刷新内存名称索引失败：%s", name_exc)
             self._write_last_sync(time.time())
@@ -1344,11 +1651,6 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _state_file(self, name: str) -> Path:
         return Path(self._cache_dir()).parent / name
 
-    @staticmethod
-    def _atomic_write_text(path: Path, text: str) -> None:
-        """写临时文件后 os.replace，避免进程崩溃时留下半截 JSON。"""
-        _atomic_write_text(path, text)
-
     def _read_json_state(self, name: str) -> Dict[str, Any]:
         try:
             data = json.loads(self._state_file(name).read_text(encoding="utf-8"))
@@ -1358,7 +1660,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     def _write_json_state(self, name: str, data: Dict[str, Any]) -> None:
         try:
-            self._atomic_write_text(
+            _atomic_write_text(
                 self._state_file(name), json.dumps(data, ensure_ascii=False)
             )
         except Exception as exc:
@@ -1371,14 +1673,18 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             str(k): str(v) for k, v in sessions.items() if k and isinstance(v, str) and v
         }
         state = self._read_json_state("broadcast_state.json").get("announced")
+        announced: Dict[str, float] = {}
         if isinstance(state, dict):
-            self._announced = {
-                str(k): float(v)
-                for k, v in state.items()
-                if isinstance(v, (int, float)) or (isinstance(v, str) and v.replace(".", "", 1).isdigit())
-            }
-        else:
-            self._announced = {}
+            for k, v in state.items():
+                if not k or isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    announced[str(k)] = fv
+        self._announced = announced
 
     def _remember_session(self, chat_id: str, stream_id: str) -> None:
         """记住「群号 → 会话号」，主动播报时才有地方发。"""
@@ -1394,7 +1700,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _guess_stream(platform: str, group_id: str) -> str:
         """宿主 SessionUtils.calculate_session_id 在无 account/scope 时的算法。"""
         raw = f"{platform or 'qq'}_{group_id}"
-        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+        return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def _group_stream(self, group_id: str, platform: str) -> str:
         return self._known_sessions.get(group_id) or self._guess_stream(platform, group_id)
@@ -1714,9 +2020,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     img_ok = await self._send_image(image, stream)
                     if not img_ok:
                         self.ctx.logger.warning(
-                            "活动提醒图片发送未成功（目标群 %s / stream=%s 尚未就绪或适配器未连接）%s",
-                            gid,
-                            stream,
+                            "活动提醒图片发送未成功（目标群 %s 尚未就绪或适配器未连接）%s",
+                            self._mask_id(gid),
                             "，尝试纯文字兜底" if cfg.render.text_fallback else "，将在后续轮询自动重试",
                         )
                         if not cfg.render.text_fallback:
@@ -1732,9 +2037,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     txt_ok = self._send_ok(res)
                     if not txt_ok:
                         self.ctx.logger.warning(
-                            "活动提醒文字发送未成功（目标群 %s / stream=%s）",
-                            gid,
-                            stream,
+                            "活动提醒文字发送未成功（目标群 %s）",
+                            self._mask_id(gid),
                         )
                 if img_ok:
                     # 图片发送成功时，若存在提醒文案则文字也须送达才落去重键；
@@ -1749,7 +2053,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 _record_bcast_fail(stream)
                 self.ctx.logger.warning(
                     "活动提醒播报失败（%s）：%s —— 若目标群没发过指令，先在那个群发一次「/ark 状态」让插件记住会话号",
-                    gid,
+                    self._mask_id(gid),
                     exc,
                 )
                 continue
@@ -1763,7 +2067,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if not force:
                 for row in pending + pending_start:
                     self._announced[f"{row['key']}@{stream}"] = stamp
-            self.ctx.logger.info("活动提醒已播报到 %s（%s）", gid, names)
+            self.ctx.logger.info("活动提醒已播报到 %s（%s）", self._mask_id(gid), names)
         if delivered and not force:
             # 顺手清理超过 30 天的旧去重记录，防止 broadcast_state.json 无限增长
             cutoff = stamp - _ANNOUNCED_TTL
@@ -1958,8 +2262,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         self._skill_names = dict(sk_map)
                     if mod_map:
                         self._module_names = dict(mod_map)
-                except Exception:
-                    pass
+                except Exception as idx_exc:
+                    self.ctx.logger.debug("加载本地技能/模组名称缓存失败：%s", idx_exc)
             finally:
                 self._names_tried_at = time.time()
 
@@ -1990,18 +2294,25 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not block:
             if self._names_lock.locked() or time.time() - self._names_tried_at < 180.0:
                 return
-            if self._warmup_task is None or self._warmup_task.done():
+            if self._names_task is None or self._names_task.done():
                 self._names_tried_at = time.time()
-                self._warmup_task = asyncio.create_task(self._run(self._cache_names))
+
+                async def _bg_names() -> None:
+                    try:
+                        await self._run_bg(self._cache_names)
+                    except Exception as exc:
+                        self.ctx.logger.debug("后台加载名称索引失败：%s", exc)
+
+                self._names_task = asyncio.create_task(_bg_names())
             return
         if self._names_lock.locked():
-            await self._run(self._wait_names_lock)
+            await self._run_bg(self._wait_names_lock)
             if self._op_names and self._enemy_names and self._item_names:
                 return
         if time.time() - self._names_tried_at < 60.0:
             return
         try:
-            await self._run(self._cache_names)
+            await self._run_bg(self._cache_names)
         except Exception as exc:
             self.ctx.logger.debug("后台加载名称索引失败：%s", exc)
 
@@ -2011,7 +2322,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
         **注意**：MaiBot 的真实 ``session_id`` 是 MD5
         （``SessionUtils.calculate_session_id`` 把 ``platform[_account][_scope]_group_id``
-        做 md5），形如 ``9f2c…``，既看不出平台也看不出群号，所以这里只能做兜底解析；
+        做 md5），形如 ``9f2c…``，既看不出平台也看不出群号，直接返回空三元组避免误截数字；
         真正可靠的来源是消息体里的 ``platform`` 与 ``message_info.group_info``，
         见 :meth:`_chat_context`。
         """
@@ -2022,36 +2333,51 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if match:
             chat = match.group("chat").lower()
             return match.group("platform").lower(), chat in _GROUP_CHATS, match.group("id")
+        if re.fullmatch(r"[0-9a-f]{32}", raw, re.I):
+            return "", False, ""
         lowered = raw.lower()
         is_group = any(token in lowered for token in ("group", "guild", "channel", "discuss"))
         digits = re.findall(r"\d{4,}", raw)
         return "", is_group, digits[-1] if digits else ""
 
     @classmethod
-    def _chat_context(cls, message: Any) -> Tuple[str, bool, str]:
+    def _chat_context(
+        cls, message: Any, *, known_sessions: Optional[Dict[str, str]] = None
+    ) -> Tuple[str, bool, str]:
         """从消息体里取 (平台, 是否群聊, 群号/私聊对象号)。
 
         优先用宿主直接给的字段：``platform`` 与 ``message_info.group_info.group_id``
-        （群聊才有），这样不依赖会话号的形态；取不到再退回解析 ``session_id``。
+        （群聊才有；若 ``group_info`` 为非空 dict 但缺少 ``group_id`` 则按未知群聊 fail-closed）；
+        私聊在 MaiBot 中天然 ``group_info is None``，先校验 ``session_id`` 是否明确属于已知群聊，再取 ``user_info``。
         """
         info: Dict[str, Any] = {}
         platform = ""
+        session_id = ""
         if isinstance(message, dict):
             platform = str(message.get("platform") or "").strip().lower()
+            session_id = str(message.get("session_id") or "").strip()
             raw_info = message.get("message_info")
             if isinstance(raw_info, dict):
                 info = raw_info
         group = info.get("group_info") if isinstance(info, dict) else None
         if isinstance(group, dict):
             group_id = str(group.get("group_id") or "").strip()
-            if group_id:
-                return platform, True, group_id
+            # 显式携带 group_info 字典（哪怕缺 group_id）绝不退化为私聊，避免绕过群名单
+            return platform, True, group_id
+        if session_id:
+            if known_sessions:
+                rev_gid = next((gid for gid, sid in known_sessions.items() if sid == session_id), "")
+                if rev_gid:
+                    return platform, True, rev_gid
+            s_plat, s_is_group, s_cid = cls._session_info(session_id)
+            if s_is_group:
+                return platform or s_plat, True, s_cid
         user = info.get("user_info") if isinstance(info, dict) else None
         if isinstance(user, dict):
             user_id = str(user.get("user_id") or "").strip()
             if user_id:
                 return platform, False, user_id
-        return cls._session_info(str(message.get("session_id") or "") if isinstance(message, dict) else "")
+        return cls._session_info(session_id)
 
     def _access_block(
         self,
@@ -2060,6 +2386,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         *,
         is_group: Optional[bool] = None,
         chat_id: Optional[str] = None,
+        unknown_scope: bool = False,
     ) -> Optional[str]:
         """返回拦截提示；``None`` 表示放行。
 
@@ -2083,19 +2410,41 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if acc.admin_bypass and self._is_admin(user_id):
             return None
 
+        users = {str(s).strip() for s in acc.user_blacklist if str(s).strip()}
+        g_denied = {str(s).strip() for s in acc.group_blacklist if str(s).strip()}
+        p_denied = {str(s).strip() for s in acc.private_blacklist if str(s).strip()}
+
+        # 无法确定会话归属（如未登记的不透明 MD5 或全空上下文）：
+        # 只要配置了任意访问限制（禁群聊/禁私聊/非自由模式/任一黑名单非空），一律 fail-closed 拦截。
+        if unknown_scope:
+            if (
+                not acc.allow_group
+                or not acc.allow_private
+                or acc.mode != "off"
+                or users
+                or g_denied
+                or p_denied
+            ):
+                return "当前会话上下文不完整，已按访问控制策略拦截"
+            return None
+
         if is_group and not acc.allow_group:
             return "本插件已在群聊中关闭"
         if not is_group and not acc.allow_private:
             return "本插件已在私聊中关闭"
 
-        users = {str(s).strip() for s in acc.user_blacklist if str(s).strip()}
-        if user_id and user_id in users:
-            return "你在全局黑名单里"
+        if users:
+            if not user_id:
+                return "缺少用户身份标识，无法校验全局黑名单"
+            if user_id in users:
+                return "你在全局黑名单里"
 
         if is_group:
-            denied = {str(s).strip() for s in acc.group_blacklist if str(s).strip()}
-            if chat_id and chat_id in denied:
-                return "本群在群聊黑名单里"
+            if g_denied:
+                if not chat_id:
+                    return "缺少群号标识，无法校验群聊黑名单"
+                if chat_id in g_denied:
+                    return "本群在群聊黑名单里"
             if acc.mode != "whitelist":
                 return None
             allowed = {str(s).strip() for s in acc.group_whitelist if str(s).strip()}
@@ -2103,9 +2452,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 return None
             return "本群不在群聊白名单里"
 
-        denied = {str(s).strip() for s in acc.private_blacklist if str(s).strip()}
-        if user_id and user_id in denied:
-            return "你在私聊黑名单里"
+        if p_denied:
+            if not user_id:
+                return "缺少用户身份标识，无法校验私聊黑名单"
+            if user_id in p_denied:
+                return "你在私聊黑名单里"
         if acc.mode != "whitelist":
             return None
         allowed = {str(s).strip() for s in acc.private_whitelist if str(s).strip()}
@@ -2128,11 +2479,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         cfg = cast(ArknightsConfig, self.config)
         hint = (cfg.access.refused_hint or "").strip()
         self.ctx.logger.info(
-            "名单拦截：session=%s user=%s 群聊=%s 会话对象=%s 原因=%s",
-            session_id,
-            user_id,
+            "名单拦截：user=%s 群聊=%s 会话对象=%s 原因=%s",
+            self._mask_id(user_id),
             is_group,
-            chat_id,
+            self._mask_id(chat_id),
             block,
         )
         return hint
@@ -2235,7 +2585,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         prts = getattr(svc, "prts", None)
         if prts is not None:
             try:
-                hints = await self._run(prts.suggest, name, 3)
+                hints = await asyncio.wait_for(self._run(prts.suggest, name, 3), timeout=10.0)
             except Exception:
                 hints = []
         msg = f"没找到干员「{name}」。"
@@ -2254,16 +2604,26 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if not name:
                 return "要查哪位干员？把名字或绰号告诉我就行，比如「逻各斯」「小羊」。", None
             op_obj = None
+            query_timeout = max(20.0, float(cfg.render.timeout_sec))
             try:
                 if hasattr(svc, "operator_with_summary"):
-                    op_obj, text = await self._run(svc.operator_with_summary, name)
+                    op_obj, text = await asyncio.wait_for(
+                        self._run(svc.operator_with_summary, name),
+                        timeout=query_timeout,
+                    )
                 else:
-                    text = await self._run(svc.operator_summary, name)
+                    text = await asyncio.wait_for(
+                        self._run(svc.operator_summary, name),
+                        timeout=query_timeout,
+                    )
             except Exception as exc:
                 self.ctx.logger.info("干员查询未命中 name=%s: %s", name, exc)
                 if params.get("allow_enemy_fallback"):
                     try:
-                        fuzzy_enemy = await self._run(svc.prts.find_enemy, name, 0.72)
+                        fuzzy_enemy = await asyncio.wait_for(
+                            self._run(svc.prts.find_enemy, name, 0.72),
+                            timeout=15.0,
+                        )
                     except Exception:
                         fuzzy_enemy = None
                     if fuzzy_enemy:
@@ -2271,6 +2631,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 if params.get("quiet"):
                     # 自然语言问的、又查不到：静默，绝不回「没找到干员…」
                     return "", None
+                if isinstance(exc, asyncio.TimeoutError):
+                    return f"查询干员「{name}」超时了，请稍后再试。", None
                 return await self._not_found_text(name), None
             image: Optional[bytes] = None
             if cfg.render.send_image:
@@ -2302,22 +2664,40 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         self._run(svc.enemy_card, name, cfg.render.max_width),
                         timeout=cfg.render.timeout_sec,
                     )
-                except Exception as exc:
-                    self.ctx.logger.info("敌人查询/渲染未命中 name=%s: %s", name, exc)
+                except asyncio.TimeoutError:
+                    self.ctx.logger.warning("敌人卡片渲染超时 name=%s", name)
                     if params.get("quiet"):
                         return "", None
-                    return f"没找到敌人「{name}」的数据。", None
-                if image:
-                    return summary, image
-                if not cfg.render.text_fallback:
-                    return f"{name} 的敌人卡片渲染失败，请稍后再试。", None
-                return summary, None
+                    return f"查询敌人「{name}」超时了，请稍后再试。", None
+                except Exception as exc:
+                    if type(exc).__name__ == "PrtsError":
+                        self.ctx.logger.info("敌人查询未命中 name=%s: %s", name, exc)
+                        if params.get("quiet"):
+                            return "", None
+                        return f"没找到敌人「{name}」的数据。", None
+                    self.ctx.logger.warning("敌人卡片渲染失败 name=%s: %s", name, exc)
+                    if not cfg.render.text_fallback:
+                        if params.get("quiet"):
+                            return "", None
+                        return f"{name} 的敌人卡片渲染失败，请稍后再试。", None
+                    # 渲染失败（如缺字体）：走下方纯文本 enemy_summary 降级
+                else:
+                    if image:
+                        return summary, image
+                    if not cfg.render.text_fallback:
+                        return f"{name} 的敌人卡片渲染失败，请稍后再试。", None
+                    return summary, None
             try:
-                summary = await self._run(svc.enemy_summary, name)
+                summary = await asyncio.wait_for(
+                    self._run(svc.enemy_summary, name),
+                    timeout=max(20.0, float(cfg.render.timeout_sec)),
+                )
             except Exception as exc:
                 self.ctx.logger.info("敌人摘要未命中 name=%s: %s", name, exc)
                 if params.get("quiet"):
                     return "", None
+                if isinstance(exc, asyncio.TimeoutError):
+                    return f"查询敌人「{name}」超时了，请稍后再试。", None
                 return f"没找到敌人「{name}」的数据。", None
             return summary, None
         if kind == "skill":
@@ -2325,13 +2705,44 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             selector = (params.get("selector") or "").strip()
             if not op_name and not selector:
                 return "要查哪个技能？比如「/ark 技能 逻各斯 2」或「/ark 技能 爆裂黎明」。", None
+            if not cfg.render.send_image and hasattr(svc, "skill_summary"):
+                try:
+                    summary = await asyncio.wait_for(
+                        self._run(svc.skill_summary, op_name, selector),
+                        timeout=max(20.0, float(cfg.render.timeout_sec)),
+                    )
+                except Exception as exc:
+                    self.ctx.logger.warning("技能摘要查询失败 op=%s selector=%s: %s", op_name, selector, exc)
+                    if params.get("quiet"):
+                        return "", None
+                    return f"没能查到「{op_name or selector}」的技能信息。", None
+                if params.get("quiet") and not op_name and "没找到" in summary:
+                    return "", None
+                return summary, None
             try:
                 image, summary = await asyncio.wait_for(
                     self._run(svc.skill_card, op_name, selector, cfg.render.max_width),
                     timeout=cfg.render.timeout_sec,
                 )
+            except asyncio.TimeoutError:
+                self.ctx.logger.warning("技能卡片渲染超时 op=%s selector=%s", op_name, selector)
+                if params.get("quiet"):
+                    return "", None
+                return f"查询「{op_name or selector}」的技能超时了，请稍后再试。", None
             except Exception as exc:
                 self.ctx.logger.warning("技能卡片渲染失败 op=%s selector=%s: %s", op_name, selector, exc)
+                if cfg.render.text_fallback and hasattr(svc, "skill_summary") and type(exc).__name__ != "PrtsError":
+                    try:
+                        summary = await asyncio.wait_for(
+                            self._run(svc.skill_summary, op_name, selector),
+                            timeout=max(20.0, float(cfg.render.timeout_sec)),
+                        )
+                        if summary:
+                            if params.get("quiet") and not op_name and "没找到" in summary:
+                                return "", None
+                            return summary, None
+                    except Exception as fb_exc:
+                        self.ctx.logger.debug("技能纯文本降级失败 op=%s selector=%s: %s", op_name, selector, fb_exc)
                 if params.get("quiet"):
                     return "", None
                 return f"没能查到「{op_name or selector}」的技能信息。", None
@@ -2351,13 +2762,44 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             selector = (params.get("selector") or "").strip()
             if not op_name and not selector:
                 return "要查哪个模组？比如「/ark 模组 逻各斯」或「/ark 模组 逻各斯 y」。", None
+            if not cfg.render.send_image and hasattr(svc, "module_summary"):
+                try:
+                    summary = await asyncio.wait_for(
+                        self._run(svc.module_summary, op_name, selector),
+                        timeout=max(20.0, float(cfg.render.timeout_sec)),
+                    )
+                except Exception as exc:
+                    self.ctx.logger.warning("模组摘要查询失败 op=%s selector=%s: %s", op_name, selector, exc)
+                    if params.get("quiet"):
+                        return "", None
+                    return f"没能查到「{op_name or selector}」的模组信息。", None
+                if params.get("quiet") and not op_name and "没找到" in summary:
+                    return "", None
+                return summary, None
             try:
                 image, summary = await asyncio.wait_for(
                     self._run(svc.module_card, op_name, selector, cfg.render.max_width),
                     timeout=cfg.render.timeout_sec,
                 )
+            except asyncio.TimeoutError:
+                self.ctx.logger.warning("模组卡片渲染超时 op=%s selector=%s", op_name, selector)
+                if params.get("quiet"):
+                    return "", None
+                return f"查询「{op_name or selector}」的模组超时了，请稍后再试。", None
             except Exception as exc:
                 self.ctx.logger.warning("模组卡片渲染失败 op=%s selector=%s: %s", op_name, selector, exc)
+                if cfg.render.text_fallback and hasattr(svc, "module_summary") and type(exc).__name__ != "PrtsError":
+                    try:
+                        summary = await asyncio.wait_for(
+                            self._run(svc.module_summary, op_name, selector),
+                            timeout=max(20.0, float(cfg.render.timeout_sec)),
+                        )
+                        if summary:
+                            if params.get("quiet") and not op_name and "没找到" in summary:
+                                return "", None
+                            return summary, None
+                    except Exception as fb_exc:
+                        self.ctx.logger.debug("模组纯文本降级失败 op=%s selector=%s: %s", op_name, selector, fb_exc)
                 if params.get("quiet"):
                     return "", None
                 return f"没能查到「{op_name or selector}」的模组信息。", None
@@ -2376,22 +2818,43 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             except (TypeError, ValueError):
                 limit = 8
             include_event = bool(params.get("include_event", cfg.data.include_event_stages))
+            card_timed_out = False
+            card_summary: Optional[str] = None
             if cfg.render.send_image:
-                image = summary = None
+                image = None
                 try:
-                    image, summary = await asyncio.wait_for(
+                    image, card_summary = await asyncio.wait_for(
                         self._run(svc.drop_card, item, cfg.render.max_width, limit, include_event),
                         timeout=cfg.render.timeout_sec,
                     )
                 except asyncio.TimeoutError:
+                    card_timed_out = True
                     self.ctx.logger.warning("材料刷取图渲染超时：%s", item)
                 except Exception as exc:
                     self.ctx.logger.warning("材料刷取图渲染失败：%s", exc)
                 if image:
-                    return summary or "", image
+                    return card_summary or "", image
                 if not cfg.render.text_fallback:
                     return ("" if params.get("quiet") else "材料刷取图渲染失败，请稍后再试。"), None
-            text = await self._run(svc.drop, item, limit, include_event)
+                # 画卡已因超时失败或已拿到明确的友好降级/无数据摘要：绝不再起第二次全量联网拉取
+                if card_timed_out:
+                    return ("" if params.get("quiet") else "企鹅物流/一图流数据源响应超时，请稍后再试。"), None
+                if card_summary:
+                    if params.get("quiet") and ("没有「" in card_summary or "没找到材料" in card_summary or "未找到" in card_summary):
+                        return "", None
+                    return card_summary, None
+            text_timeout = min(25.0, max(15.0, float(cfg.render.timeout_sec)))
+            try:
+                text = await asyncio.wait_for(
+                    self._run(svc.drop, item, limit, include_event),
+                    timeout=text_timeout,
+                )
+            except asyncio.TimeoutError:
+                self.ctx.logger.warning("材料掉率文本查询超时：%s", item)
+                return ("" if params.get("quiet") else "企鹅物流/一图流数据源响应超时，请稍后再试。"), None
+            except Exception as exc:
+                self.ctx.logger.warning("材料掉率文本查询失败 item=%s: %s", item, exc)
+                return ("" if params.get("quiet") else "暂时拿不到掉率数据，请稍后再试。"), None
             if params.get("quiet") and (not text or "没找到材料" in text or "未找到" in text):
                 return "", None
             return text, None
@@ -2414,7 +2877,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if summary:
                 return summary, None
             try:
-                summary = await self._run(svc.calendar_summary)
+                summary = await asyncio.wait_for(
+                    self._run(svc.calendar_summary),
+                    timeout=25.0,
+                )
             except Exception as exc:
                 self.ctx.logger.warning("版本日历摘要失败：%s", exc)
                 return "版本日历暂时读不出来，稍后再试。", None
@@ -2429,9 +2895,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 if not rows:
                     return "当前没有能预告的内容，或播报已关闭；发「/ark 播报」看状态。", None
                 return "", None
-            # 状态自查里有网络读取（最近会结束什么），放线程池里跑
+            # 状态自查里有网络读取（最近会结束什么），放线程池里跑并加超时保护
             chat_id = str(req_ctx.get("chat_id") or "")
-            return await self._run(self._broadcast_status_text, chat_id), None
+            try:
+                return await asyncio.wait_for(
+                    self._run(self._broadcast_status_text, chat_id),
+                    timeout=20.0,
+                ), None
+            except asyncio.TimeoutError:
+                return "读取播报状态超时，请稍后再试。", None
         if kind == "help":
             req_ctx = params.get("_ctx") or {}
             prefixes = cast(ArknightsConfig, self.config).basic.command_prefixes
@@ -2623,7 +3095,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self._keyword_last_msg = {
                 k: v for k, v in self._keyword_last_msg.items() if k in self._keyword_last_at
             }
-        self.ctx.logger.info("关键词「%s」命中（stream=%s user=%s），已固定回复", hit, stream_id, user_id)
+        self.ctx.logger.info("关键词「%s」命中（user=%s），已固定回复", hit, self._mask_id(user_id))
         return True
 
     # ------------------------------------------------------------ 消息钩子
@@ -2650,11 +3122,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         stream_id = str(message.get("session_id") or "")
         if stream_id:
             self._last_stream_id = stream_id
-        user_info = message.get("message_info", {}).get("user_info", {}) or {}
+        raw_msg_info = message.get("message_info")
+        msg_info = raw_msg_info if isinstance(raw_msg_info, dict) else {}
+        raw_user_info = msg_info.get("user_info")
+        user_info = raw_user_info if isinstance(raw_user_info, dict) else {}
         user_id = str(user_info.get("user_id") or "")
         self._last_user_id = user_id
         # 会话号是 MD5，看不出群号；平台与群号要直接从消息体取
-        platform, is_group, chat_id = self._chat_context(message)
+        platform, is_group, chat_id = self._chat_context(message, known_sessions=self._known_sessions)
         self._last_is_group = is_group
         self._last_platform = platform
         self._last_chat_id = chat_id
@@ -2689,18 +3164,24 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         # -1) 关键词固定回复：优先级最高，命中即延迟回复并中止
         if text:
             message_id = str(
-                (message.get("message_id") or message.get("msg_id")
-                 or (message.get("message_info") or {}).get("message_id") or "")
+                message.get("message_id") or message.get("msg_id")
+                or msg_info.get("message_id") or ""
             )
             if await self._try_keyword_reply(
                 message, text, stream_id, user_id, is_group, message_id, chat_id=chat_id
             ):
                 return _ABORT
 
-        # 0) 图片：公开招募界面截图 → 先识别是否公招图，确认后再判名单，
-        #    避免非白名单群里的普通图片被错误拦截并 abort 吞掉消息。
-        if cfg.basic.scan_recruit_image:
-            images = self._extract_images(message)
+        # 0) 图片：公开招募界面截图 → 先静默预检 ACL，被拉黑/非白名单会话直接跳过解码与 CV（不刷屏也不吞消息），
+        #    杜绝刷图打满线程池；放行会话再把 base64 解码移出事件循环并执行有上限的公招识别。
+        if cfg.basic.scan_recruit_image and self._access_block(
+            stream_id, user_id, is_group=is_group, chat_id=chat_id
+        ) is None:
+            raw_segs = message.get("raw_message")
+            has_img_seg = isinstance(raw_segs, (list, tuple)) and any(
+                isinstance(seg, dict) and seg.get("type") == "image" for seg in raw_segs
+            )
+            images = await self._run(self._extract_images, message) if has_img_seg else []
             if images and await self._try_recruit_scan(
                 kwargs, images, stream_id,
                 user_id=user_id, is_group=is_group, chat_id=chat_id,
@@ -2764,12 +3245,31 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     # ------------------------------------------------------------ 公招识图
     @staticmethod
-    def _extract_images(message: Dict[str, Any]) -> List[bytes]:
-        """从钩子消息里取出图片字节（宿主已把图片塞进 raw_message）。"""
+    def _is_supported_image_magic(raw: bytes) -> bool:
+        """只接受静态截图形态（PNG / JPEG / WebP / BMP），快速剔除 GIF 表情包与非法数据。"""
+        if len(raw) < 12:
+            return False
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if raw.startswith(b"\xff\xd8\xff"):
+            return True
+        if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+            return True
+        if raw.startswith(b"BM"):
+            return True
+        return False
+
+    @classmethod
+    def _extract_images(cls, message: Dict[str, Any]) -> List[bytes]:
+        """从钩子消息里取出图片字节（最多扫描 12 段、接收 3 张、单张 ≤ 8MB 且在 b64decode 前做魔数预筛）。"""
         out: List[bytes] = []
+        inspected = 0
         for seg in message.get("raw_message") or []:
+            if len(out) >= cls._MAX_SCAN_IMAGES_PER_MSG or inspected >= cls._MAX_SCAN_SEGMENTS_PER_MSG:
+                break
             if not isinstance(seg, dict) or seg.get("type") != "image":
                 continue
+            inspected += 1
             blob = seg.get("binary_data_base64")
             if not blob:
                 data = seg.get("data")
@@ -2777,13 +3277,40 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     blob = data.get("base64") or data.get("binary_data_base64")
                 elif isinstance(data, str) and len(data) > 512:
                     blob = data
-            if not isinstance(blob, str) or len(blob) < 64:
+            if not isinstance(blob, str) or len(blob) < 64 or len(blob) > cls._MAX_SCAN_IMAGE_B64:
+                continue
+            # 在 base64.b64decode 之前按静态图魔数前缀（PNG/JPEG/WebP/BMP）预筛，跳过大型 GIF/无关数据
+            head_b64 = blob.lstrip()[:16]
+            if not head_b64.startswith(("iVBORw0KGgo", "/9j/", "UklGR", "Qk")):
                 continue
             try:
-                out.append(base64.b64decode(blob))
+                raw = base64.b64decode(blob)
             except Exception:
                 continue
+            if len(raw) > cls._MAX_SCAN_IMAGE_BYTES or not cls._is_supported_image_magic(raw):
+                continue
+            out.append(raw)
         return out
+
+    def _consume_recruit_quota(self, user_key: str) -> bool:
+        """单用户公招识图滑动窗限流（每分钟最多 6 张），超限静默跳过防止刷图占用线程池。"""
+        if not user_key:
+            return True
+        now = time.monotonic()
+        cutoff = now - self._RECRUIT_RATE_WINDOW
+        stamps = [t for t in self._recruit_rate.get(user_key, ()) if t >= cutoff]
+        if len(stamps) >= self._RECRUIT_RATE_MAX:
+            self._recruit_rate[user_key] = stamps
+            return False
+        stamps.append(now)
+        self._recruit_rate[user_key] = stamps
+        if len(self._recruit_rate) > 512:
+            self._recruit_rate = {
+                k: [t for t in v if t >= cutoff]
+                for k, v in self._recruit_rate.items()
+                if any(t >= cutoff for t in v)
+            }
+        return True
 
     async def _try_recruit_scan(
         self,
@@ -2799,18 +3326,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         from arkmaster import recruit_scan
 
         cfg = cast(ArknightsConfig, self.config)
+        rate_key = str(user_id or stream_id or "").strip()
         hit: Optional[bytes] = None
-        for raw in images:
+        for raw in images[: self._MAX_SCAN_IMAGES_PER_MSG]:
+            if not self._consume_recruit_quota(rate_key):
+                self.ctx.logger.debug("公招识图触发单用户频控，静默跳过（key=%s）", self._mask_id(rate_key))
+                break
             try:
-                if await self._run(recruit_scan.has_recruit_ui, raw):
+                is_ui = await asyncio.wait_for(
+                    self._run(recruit_scan.has_recruit_ui, raw),
+                    timeout=6.0,
+                )
+                if is_ui:
                     hit = raw
                     break
+            except asyncio.TimeoutError:
+                self.ctx.logger.warning("公招截图初筛超时（>6s），跳过该图")
             except Exception as exc:  # 图片解不开就当作没识别到
                 self.ctx.logger.info("公招截图解析失败：%s", exc)
         if hit is None:
             return False
 
-        # 确认是公招截图后再校验黑白名单，避免误拦普通图片（绝不借用全局 _last_*）。
+        # 二次兜底校验黑白名单（直接调用 _try_recruit_scan 的路径亦受保护，绝不借用全局 _last_*）。
         blocked = self._blocked_reply(
             stream_id,
             str(user_id or ""),
@@ -2822,12 +3359,42 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 await self._send_text_delayed(blocked, stream_id)
             return True
 
+        if not cfg.render.send_image and hasattr(self.svc, "recruit_scan_summary"):
+            try:
+                text_out = await asyncio.wait_for(
+                    self._run(self.svc.recruit_scan_summary, hit),
+                    timeout=max(15.0, float(cfg.render.timeout_sec)),
+                )
+            except Exception as exc:
+                self.ctx.logger.warning("公招纯文本识别失败：%s", exc)
+                await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
+                return True
+            if text_out:
+                await self._send_text_delayed(text_out, stream_id)
+            return True
+
         try:
-            data, head = await self._run(
-                self.svc.recruit_scan_card, hit, cfg.render.max_width
+            data, head = await asyncio.wait_for(
+                self._run(self.svc.recruit_scan_card, hit, cfg.render.max_width),
+                timeout=cfg.render.timeout_sec,
             )
+        except asyncio.TimeoutError:
+            self.ctx.logger.warning("公招识图渲染超时")
+            await self._send_text_delayed("公招截图识别超时了，稍后再试一次。", stream_id)
+            return True
         except Exception as exc:
             self.ctx.logger.error("公招识图失败：%s", exc)
+            if cfg.render.text_fallback and hasattr(self.svc, "recruit_scan_summary"):
+                try:
+                    fb_text = await asyncio.wait_for(
+                        self._run(self.svc.recruit_scan_summary, hit),
+                        timeout=max(15.0, float(cfg.render.timeout_sec)),
+                    )
+                    if fb_text:
+                        await self._send_text_delayed(fb_text, stream_id)
+                        return True
+                except Exception as fb_exc:
+                    self.ctx.logger.debug("公招识图纯文本降级失败：%s", fb_exc)
             await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
             return True
 
@@ -2835,8 +3402,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if data:
             sent = await self._send_image(data, stream_id)
         if head:
-            await self.ctx.send.text(head if sent else f"{head}\n（图片发送失败，以下是摘要）", stream_id)
-        self._mark_served("recruit_scan", {"n": len(hit)}, stream_id)
+            try:
+                await self.ctx.send.text(head if sent else f"{head}\n（图片发送失败，以下是摘要）", stream_id)
+            except Exception as exc:
+                self.ctx.logger.warning("发送公招摘要失败：%s", exc)
         return True
 
     def _help_text(
@@ -2897,6 +3466,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     stream_id,
                     started_at=started_at,
                 )
+                # 已发出错误提示文案，返回 True 阻止自然语言路径继续进 LLM 产生双重回复
+                return True
             return False
         if not answer and not image:
             return False
@@ -2928,7 +3499,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             cutoff = time.time() - _DEDUPE_TTL * 4
             self._served = {k: v for k, v in self._served.items() if v >= cutoff}
 
-    def _suppress_followup_reply(self, stream_id: str, ttl: float = 20.0) -> None:
+    def _suppress_followup_reply(self, stream_id: str, ttl: float = 8.0) -> None:
         """标记该会话本轮已由插件直接发出结果，拦截 MaiSaka 紧随其后的多余文字回复。"""
         if not stream_id:
             return
@@ -2966,7 +3537,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if time.time() >= until:
             self._suppress_reply_until.pop(session_id, None)
             return None
-        self.ctx.logger.info("已拦截插件发图后的多余文字回复（session=%s）", session_id)
+        self.ctx.logger.info("已拦截插件发图后的多余文字回复（session=%s）", self._mask_id(session_id))
         return {
             "action": "abort",
             "custom_result": {
@@ -3116,14 +3687,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if best_sk:
             if allow_bare or raw == best_sk or len(raw) <= len(best_sk) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
                 return {"op": skill_map[best_sk], "selector": best_sk, "quiet": True}
-        # 3) 未在本地索引但明确在问某个技能名（如「爆裂黎明是什么」「查一下爆裂黎明数值」）
+        # 3) 未在本地索引但明确在问某个技能名（如「爆裂黎明技能是什么」「查一下爆裂黎明专三数值」）
         if (
             not known
             and not any(w in raw for w in _INTENT_ENEMY_MECHANIC_WORDS)
-            and (
-                any(w in raw for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果"))
-                or (raw.endswith(("是什么", "是什么？", "是什么?")) and 4 <= len(raw) <= 13)
-            )
+            and any(w in raw for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果"))
         ):
             cleaned = raw
             for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果", "是什么", "技能", "数值", "效果", "专三", "查一下", "看看", "的"):
@@ -3228,7 +3796,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         - 光提干员名/敌人名或泛泛闲聊（「爱国者好帅」「逻各斯怎么样」）一律静默。
         """
         raw = str(text or "").strip()
-        if len(raw) < 2:
+        if len(raw) < 2 or len(raw) > 300:
             return None
         # 1) 刷材料意图
         if self._has_drop_intent(raw):
@@ -3284,12 +3852,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         """材料名打错字时兜底：滑动窗口比对已知材料名。
 
         例：「半自动溶剂怎么刷」——企鹅物流里其实叫「半自然溶剂」，
-        精确匹配失败，这里用等长窗口算相似度（0.8）能纠回来，
+        精确匹配失败，这里用等长窗口算相似度（阈值 0.72）能纠回来，
         否则整句会漏进大模型，工具发完图后大模型还会补一句点评。
         """
         raw = re.sub(r"\s+", "", str(text or ""))
-        if len(raw) < 3 or not self._item_names:
+        if len(raw) < 3 or len(raw) > 64 or not self._item_names:
             return ""
+        cache_key = (raw, id(self._item_names))
+        cached = self._fuzzy_item_cache.get(cache_key)
+        if cached is not None:
+            return cached
         raw_chars = set(raw)
         best_name, best_score = "", 0.0
         for name in self._item_names:
@@ -3297,7 +3869,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             if length < 3 or length > len(raw):
                 continue
             if name in raw:
-                return name
+                best_name, best_score = name, 1.0
+                break
             # 廉价预筛：至少共享 2 个字符才跑滑窗 SequenceMatcher
             if len(raw_chars & set(name)) < 2:
                 continue
@@ -3308,7 +3881,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 score = difflib.SequenceMatcher(None, window, name).ratio()
                 if score > best_score:
                     best_score, best_name = score, name
-        return best_name if best_score >= 0.72 else ""
+        result = best_name if best_score >= 0.72 else ""
+        if len(self._fuzzy_item_cache) >= 256:
+            self._fuzzy_item_cache.clear()
+        self._fuzzy_item_cache[cache_key] = result
+        return result
 
     @staticmethod
     def _has_drop_intent(text: str) -> bool:
@@ -3336,11 +3913,13 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         explicit_stream = str(kw.get("stream_id") or kw.get("session_id") or "")
         explicit_group = str(kw.get("group_id") or "")
         explicit_user = str(kw.get("user_id") or "")
+        unknown_scope = False
         if message:
             stream_id = str(explicit_stream or message.get("session_id") or "")
-            uinfo = (message.get("message_info") or {}).get("user_info") or {}
+            minfo = message.get("message_info") if isinstance(message.get("message_info"), dict) else {}
+            uinfo = minfo.get("user_info") if isinstance(minfo.get("user_info"), dict) else {}
             user_id = str(uinfo.get("user_id") or explicit_user or "")
-            _plat, is_group, chat_id = self._chat_context(message)
+            _plat, is_group, chat_id = self._chat_context(message, known_sessions=self._known_sessions)
         elif explicit_stream and explicit_stream in self._session_ctx:
             # 按会话号精确取回该会话自身的上下文，防止多群并发说话时被其他群覆盖串台
             sctx = self._session_ctx[explicit_stream]
@@ -3356,20 +3935,34 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 is_group = True
                 chat_id = explicit_group
             else:
-                _plat, is_group, parsed_chat = self._session_info(stream_id)
-                chat_id = parsed_chat or user_id
+                # 尝试按已知持久化群会话映射反查 group_id，避免插件重载或淘汰后把群聊误当私聊绕过群名单
+                rev_gid = next(
+                    (gid for gid, sid in self._known_sessions.items() if sid == stream_id),
+                    "",
+                ) if stream_id else ""
+                if rev_gid:
+                    is_group = True
+                    chat_id = rev_gid
+                else:
+                    _plat, is_group, parsed_chat = self._session_info(stream_id)
+                    chat_id = parsed_chat or user_id
+                    if stream_id and not parsed_chat:
+                        # 不透明 MD5 且无 explicit_group/无记录：若配有限制策略按未知归属 fail-closed
+                        unknown_scope = True
         else:
             # 完全没有会话上下文：绝不回退 _last_*（防止错用其他群权限）；
-            # 白名单模式仍会被 _access_block 拦截，自由模式允许仅回纯文本（因 _resolve_stream 返回 "" 禁发图）
+            # 若存在任意限制规则由 _access_block(unknown_scope=True) fail-closed，全开放模式仍可纯文本兜底
             stream_id = ""
             user_id = ""
             is_group = False
             chat_id = ""
+            unknown_scope = True
         block = self._access_block(
             stream_id,
             user_id,
             is_group=is_group,
             chat_id=chat_id,
+            unknown_scope=unknown_scope,
         )
         if block is None:
             return None
@@ -3413,6 +4006,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self.ctx.logger.info("跳过重复发图：干员 %s 刚刚已由前缀指令发出", name)
             return {
                 "name": "arknights_operator_values",
+                "stop_after_execution": True,
                 "content": f"「{name}」的数据卡刚刚已经发在聊天里了；本轮已完成，严禁调用 reply，请直接调用 wait 结束本轮。",
             }
         try:
@@ -3432,6 +4026,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     self._suppress_followup_reply(stream_id)
                     return {
                         "name": "arknights_operator_values",
+                        "stop_after_execution": True,
                         "content": f"「{name}」的数据卡图片已直接发送到当前会话。本轮查询已完成，严禁再调用 reply 输出任何文字，请直接调用 wait 结束本轮。",
                     }
                 note = "\n（图片发送失败，请用上面的数值摘要用文字回答，不要声称发了图片）"
@@ -3477,6 +4072,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self._suppress_followup_reply(stream_id)
             return {
                 "name": "arknights_material_drop",
+                "stop_after_execution": True,
                 "content": f"「{item}」的刷取推荐图刚刚已经发在聊天里了；本轮已完成，严禁调用 reply，请直接调用 wait 结束本轮。",
             }
         try:
@@ -3494,6 +4090,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 self._suppress_followup_reply(stream_id)
                 return {
                     "name": "arknights_material_drop",
+                    "stop_after_execution": True,
                     "content": f"「{item}」的刷取推荐图已直接发送到当前会话。本轮查询已完成，严禁再调用 reply 输出任何文字，请直接调用 wait 结束本轮。",
                 }
             return {
@@ -3504,14 +4101,21 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return {"name": "arknights_material_drop", "content": text}
 
     # ------------------------------------------------------ WebUI 控制台页面
+    def _is_webui_refresh_running(self) -> bool:
+        with self._webui_state_lock:
+            return bool(self._webui_refresh_state.get("running"))
+
     def _webui_status_payload(self) -> Dict[str, Any]:
         """返回强制刷新与全量同步的实时状态（零网络耗时，供前端轮询）。"""
+        cfg = cast(ArknightsConfig, self.config)
         last_ts = self._read_last_sync()
-        ref = dict(self._webui_refresh_state)
-        syn = dict(self._webui_sync_state)
-        if isinstance(syn.get("results"), list):
-            syn["results"] = [dict(r) for r in syn["results"]]
+        with self._webui_state_lock:
+            ref = dict(self._webui_refresh_state)
+            syn = dict(self._webui_sync_state)
+            if isinstance(syn.get("results"), list):
+                syn["results"] = [dict(r) for r in syn["results"]]
         return {
+            "enabled": bool(cfg.plugin.enabled),
             "refresh": ref,
             "sync": syn,
             "last_sync_ts": last_ts,
@@ -3519,163 +4123,240 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         }
 
     def _ensure_webui_refresh_task(self) -> "asyncio.Task[None]":
-        """启动或复用后台强制刷新版本日历任务（规避宿主 10s RPC 硬超时）。"""
+        """启动或复用后台强制刷新版本日历任务（带世代号与整体超时看门狗，规避永久卡死）。"""
         if self._webui_refresh_task is not None and not self._webui_refresh_task.done():
             return self._webui_refresh_task
 
         t0 = time.time()
-        # 同步置位 running=True，避免 create_task 尚未调度时接口返回旧快照
-        self._webui_refresh_state = {
-            "running": True,
-            "state": "running",
-            "started_at": t0,
-            "finished_at": 0.0,
-            "elapsed": 0.0,
-            "error": "",
-        }
+        with self._webui_state_lock:
+            self._webui_refresh_gen += 1
+            my_gen = self._webui_refresh_gen
+            # 同步置位 running=True，避免 create_task 尚未调度时接口返回旧快照
+            self._webui_refresh_state = {
+                "running": True,
+                "state": "running",
+                "started_at": t0,
+                "finished_at": 0.0,
+                "elapsed": 0.0,
+                "error": "",
+            }
 
         async def _worker() -> None:
             try:
-                snap = await self._run(self.svc.calendar_snapshot, True)
+                snap = await asyncio.wait_for(
+                    self._run_bg(self.svc.calendar_snapshot, True),
+                    timeout=60.0,
+                )
                 if isinstance(snap, dict):
                     try:
-                        await self._run(
-                            lambda: self.svc._calendar_assets(snap, webui=True, timeout=10.0)
+                        await asyncio.wait_for(
+                            self._run_bg(
+                                lambda: self.svc._calendar_assets(snap, webui=True, timeout=10.0)
+                            ),
+                            timeout=20.0,
                         )
-                    except Exception:
-                        pass
+                    except Exception as asset_exc:
+                        self.ctx.logger.debug("WebUI 刷新后预取海报失败：%s", asset_exc)
                 fin = time.time()
-                self._webui_refresh_state = {
-                    "running": False,
-                    "state": "done",
-                    "started_at": t0,
-                    "finished_at": fin,
-                    "elapsed": round(fin - t0, 1),
-                    "error": "",
-                }
+                with self._webui_state_lock:
+                    if my_gen != self._webui_refresh_gen:
+                        return
+                    self._webui_refresh_last_ok = fin
+                    self._webui_refresh_gen += 1
+                    self._webui_refresh_state = {
+                        "running": False,
+                        "state": "done",
+                        "started_at": t0,
+                        "finished_at": fin,
+                        "elapsed": round(fin - t0, 1),
+                        "error": "",
+                    }
             except asyncio.CancelledError:
-                self._webui_refresh_state["running"] = False
-                self._webui_refresh_state["state"] = "idle"
+                with self._webui_state_lock:
+                    if my_gen == self._webui_refresh_gen:
+                        self._webui_refresh_gen += 1
+                        self._webui_refresh_state = {
+                            **self._webui_refresh_state,
+                            "running": False,
+                            "state": "idle",
+                        }
                 raise
+            except asyncio.TimeoutError:
+                fin = time.time()
+                with self._webui_state_lock:
+                    if my_gen != self._webui_refresh_gen:
+                        return
+                    self._webui_refresh_gen += 1
+                    self._webui_refresh_state = {
+                        "running": False,
+                        "state": "error",
+                        "started_at": t0,
+                        "finished_at": fin,
+                        "elapsed": round(fin - t0, 1),
+                        "error": "拉取 PRTS 版本日历超时，请稍后重试",
+                    }
+                self.ctx.logger.warning("WebUI 后台强制刷新日历超时（>60s）")
             except Exception as exc:
                 fin = time.time()
+                with self._webui_state_lock:
+                    if my_gen != self._webui_refresh_gen:
+                        return
+                    self._webui_refresh_gen += 1
+                    self._webui_refresh_state = {
+                        "running": False,
+                        "state": "error",
+                        "started_at": t0,
+                        "finished_at": fin,
+                        "elapsed": round(fin - t0, 1),
+                        "error": str(exc)[:200],
+                    }
                 self.ctx.logger.warning("WebUI 后台强制刷新日历失败：%s", exc)
-                self._webui_refresh_state = {
-                    "running": False,
-                    "state": "error",
-                    "started_at": t0,
-                    "finished_at": fin,
-                    "elapsed": round(fin - t0, 1),
-                    "error": str(exc)[:200],
-                }
 
         self._webui_refresh_task = asyncio.create_task(_worker())
         return self._webui_refresh_task
 
     def _ensure_webui_sync_task(self) -> "asyncio.Task[None]":
-        """启动或复用后台全量同步任务（PRTS/一图流/企鹅物流/公招/版本日历）。"""
+        """启动或复用后台全量同步任务（与定时同步进程内全局互斥，失败不触发冷却）。"""
         if self._webui_sync_task is not None and not self._webui_sync_task.done():
             return self._webui_sync_task
 
         t0 = time.time()
-        self._webui_sync_gen += 1
-        my_gen = self._webui_sync_gen
-        # 同步置位 running=True，避免 api_sync 立即返回旧态触发前端误判「0s 已完成」
-        self._webui_sync_state = {
-            "running": True,
-            "state": "running",
-            "step": 0,
-            "total": 11,
-            "label": "准备同步全量数据…",
-            "started_at": t0,
-            "finished_at": 0.0,
-            "elapsed": 0.0,
-            "error": "",
-            "results": [],
-            "summary": "",
-        }
+        with self._webui_state_lock:
+            self._webui_sync_gen += 1
+            my_gen = self._webui_sync_gen
+            # 同步置位 running=True，避免 api_sync 立即返回旧态触发前端误判「0s 已完成」
+            self._webui_sync_state = {
+                "running": True,
+                "state": "running",
+                "step": 0,
+                "total": 11,
+                "label": "准备同步全量数据…",
+                "started_at": t0,
+                "finished_at": 0.0,
+                "elapsed": 0.0,
+                "error": "",
+                "results": [],
+                "summary": "",
+            }
 
         async def _worker() -> None:
             def _on_progress(info: Dict[str, Any]) -> None:
-                # 世代校验：超时/取消/新一轮同步启动后，旧工作线程的迟到回调绝不把状态改回 running
-                if my_gen != self._webui_sync_gen or not self._webui_sync_state.get("running"):
-                    return
-                self._webui_sync_state = {
-                    "running": True,
-                    "state": "running",
-                    "step": int(info.get("step") or 0),
-                    "total": int(info.get("total") or 11),
-                    "label": str(info.get("label") or ""),
-                    "started_at": t0,
-                    "finished_at": 0.0,
-                    "elapsed": round(time.time() - t0, 1),
-                    "error": "",
-                    "results": list(info.get("results") or []),
-                    "summary": "",
-                }
+                # 世代校验 + 锁保护：跨线程池回调与事件循环状态读取严格原子互斥
+                with self._webui_state_lock:
+                    if my_gen != self._webui_sync_gen or not self._webui_sync_state.get("running"):
+                        return
+                    self._webui_sync_state = {
+                        "running": True,
+                        "state": "running",
+                        "step": int(info.get("step") or 0),
+                        "total": int(info.get("total") or 11),
+                        "label": str(info.get("label") or ""),
+                        "started_at": t0,
+                        "finished_at": 0.0,
+                        "elapsed": round(time.time() - t0, 1),
+                        "error": "",
+                        "results": list(info.get("results") or []),
+                        "summary": "",
+                    }
 
             try:
-                summary = await asyncio.wait_for(
-                    self._run(lambda: self.svc.sync(False, on_progress=_on_progress)),
+                ran, summary = await asyncio.wait_for(
+                    self._run_bg(self._run_sync_exclusive, False, _on_progress),
                     timeout=1800,
                 )
+                if not ran:
+                    fin = time.time()
+                    with self._webui_state_lock:
+                        if my_gen == self._webui_sync_gen:
+                            self._webui_sync_gen += 1
+                            self._webui_sync_state = {
+                                "running": False,
+                                "state": "warn",
+                                "step": 0,
+                                "total": 11,
+                                "label": "后台已有同步任务正在运行",
+                                "started_at": t0,
+                                "finished_at": fin,
+                                "elapsed": round(fin - t0, 1),
+                                "error": "",
+                                "results": [],
+                                "summary": str(summary or ""),
+                            }
+                    return
                 try:
-                    await self._run(self._cache_names)
+                    await self._run_bg(self._cache_names)
                 except Exception as name_exc:
                     self.ctx.logger.debug("WebUI 同步后刷新内存名称索引失败：%s", name_exc)
                 fin = time.time()
-                if my_gen != self._webui_sync_gen:
+                stale_gen: Optional[int] = None
+                with self._webui_state_lock:
+                    if my_gen != self._webui_sync_gen:
+                        stale_gen = self._webui_sync_gen
+                    else:
+                        results = list(self._webui_sync_state.get("results") or [])
+                        has_err = any(r.get("status") == "error" for r in results)
+                        if not has_err:
+                            self._webui_sync_last_ok = fin
+                        total_steps = int(self._webui_sync_state.get("total") or 11)
+                        self._webui_sync_gen += 1
+                        self._webui_sync_state = {
+                            "running": False,
+                            "state": "warn" if has_err else "done",
+                            "step": total_steps,
+                            "total": total_steps,
+                            "label": "同步完成（部分源有警告）" if has_err else "全部数据源已同步至最新",
+                            "started_at": t0,
+                            "finished_at": fin,
+                            "elapsed": round(fin - t0, 1),
+                            "error": "",
+                            "results": results,
+                            "summary": str(summary or "")[:1500],
+                        }
+                if stale_gen is not None:
                     # 本轮已被超时/取消/新一轮同步取代：迟到的结果绝不覆盖现有状态
-                    self.ctx.logger.info("WebUI 同步结果已过期（世代 %s≠%s），丢弃", my_gen, self._webui_sync_gen)
+                    self.ctx.logger.info("WebUI 同步结果已过期（世代 %s≠%s），丢弃", my_gen, stale_gen)
                     return
                 self._write_last_sync(fin)
-                results = list(self._webui_sync_state.get("results") or [])
-                has_err = any(r.get("status") == "error" for r in results)
-                self._webui_sync_gen += 1
-                self._webui_sync_state = {
-                    "running": False,
-                    "state": "warn" if has_err else "done",
-                    "step": int(self._webui_sync_state.get("total") or 11),
-                    "total": int(self._webui_sync_state.get("total") or 11),
-                    "label": "同步完成（部分源有警告）" if has_err else "全部数据源已同步至最新",
-                    "started_at": t0,
-                    "finished_at": fin,
-                    "elapsed": round(fin - t0, 1),
-                    "error": "",
-                    "results": results,
-                    "summary": str(summary or "")[:1500],
-                }
                 self.ctx.logger.info(
                     "WebUI 手动全量同步完成（%.1fs）：%s",
                     fin - t0,
                     str(summary or "").replace("\n", " | ")[:400],
                 )
             except asyncio.CancelledError:
-                if my_gen == self._webui_sync_gen:
-                    self._webui_sync_gen += 1
-                    self._webui_sync_state["running"] = False
-                    self._webui_sync_state["state"] = "idle"
+                with self._webui_state_lock:
+                    if my_gen == self._webui_sync_gen:
+                        self._webui_sync_gen += 1
+                        self._webui_sync_state = {
+                            **self._webui_sync_state,
+                            "running": False,
+                            "state": "idle",
+                        }
                 raise
             except Exception as exc:
                 fin = time.time()
-                if my_gen != self._webui_sync_gen:
+                superseded = False
+                with self._webui_state_lock:
+                    if my_gen != self._webui_sync_gen:
+                        superseded = True
+                    else:
+                        self._webui_sync_gen += 1
+                        self._webui_sync_state = {
+                            "running": False,
+                            "state": "error",
+                            "step": int(self._webui_sync_state.get("step") or 0),
+                            "total": int(self._webui_sync_state.get("total") or 11),
+                            "label": "同步失败",
+                            "started_at": t0,
+                            "finished_at": fin,
+                            "elapsed": round(fin - t0, 1),
+                            "error": str(exc)[:200],
+                            "results": list(self._webui_sync_state.get("results") or []),
+                            "summary": "",
+                        }
+                if superseded:
                     self.ctx.logger.warning("WebUI 同步失败但本轮已被取代，状态保持不动：%s", exc)
                     return
-                self._webui_sync_gen += 1
                 self.ctx.logger.warning("WebUI 手动全量同步失败：%s", exc)
-                self._webui_sync_state = {
-                    "running": False,
-                    "state": "error",
-                    "step": int(self._webui_sync_state.get("step") or 0),
-                    "total": int(self._webui_sync_state.get("total") or 11),
-                    "label": "同步失败",
-                    "started_at": t0,
-                    "finished_at": fin,
-                    "elapsed": round(fin - t0, 1),
-                    "error": str(exc)[:200],
-                    "results": list(self._webui_sync_state.get("results") or []),
-                    "summary": "",
-                }
 
         self._webui_sync_task = asyncio.create_task(_worker())
         return self._webui_sync_task
@@ -3694,11 +4375,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     def _empty_calendar_payload(self, *, loading: bool = False, degraded: bool = False) -> Dict[str, Any]:
         from arkmaster.calendar import daily_resources as _daily_resources
 
+        cfg = cast(ArknightsConfig, self.config)
         status = self._webui_status_payload()
         return {
             "updated": "",
             "loading": loading,
             "degraded": bool(degraded),
+            "stale": False,
+            "partial": False,
+            "stale_reasons": [],
+            "enabled": bool(cfg.plugin.enabled),
             "activities": {"current": [], "upcoming": [], "ended": []},
             "banners": {"current": [], "upcoming": [], "ended": []},
             "permanent": [],
@@ -3733,6 +4419,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
     ) -> Dict[str, Any]:
         from arkmaster.calendar import daily_resources as _daily_resources
 
+        if not isinstance(snap, dict):
+            return self._empty_calendar_payload(degraded=True)
         enriched: Dict[str, Any] = {}
         eff_asset_timeout = max(0.0, float(asset_timeout))
         wait_cap: Optional[float] = None
@@ -3742,7 +4430,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             wait_cap = max(0.0, rem)
         if wait_cap is None or wait_cap > 0.25:
             try:
-                coro = self._run(
+                coro = self._run_webui(
                     lambda: self.svc.calendar_webui_enrich(snap, asset_timeout=eff_asset_timeout)
                 )
                 enriched = await (
@@ -3770,11 +4458,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
         phases = list(snap.get("phases") or [])
         daily_res = snap.get("daily_resources") if isinstance(snap.get("daily_resources"), dict) else _daily_resources()
+        cfg = cast(ArknightsConfig, self.config)
         status = self._webui_status_payload()
         return {
             "updated": str(snap.get("updated") or ""),
             "loading": False,
             "degraded": False,
+            "stale": bool(snap.get("stale", False)),
+            "partial": bool(snap.get("partial", False)),
+            "stale_reasons": [str(r) for r in (snap.get("stale_reasons") or []) if r],
+            "enabled": bool(cfg.plugin.enabled),
             "activities": {
                 "current": cur_acts,
                 "upcoming": list(acts.get("upcoming") or []),
@@ -3824,10 +4517,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     await asyncio.wait_for(asyncio.shield(task), timeout=wait_t)
                 except asyncio.TimeoutError:
                     pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.ctx.logger.debug("等待 WebUI 日历刷新任务异常：%s", exc)
 
-        # 读缓存快照：把磁盘 JSON 探测移入线程池避免阻塞事件循环；冷启动时在共享预算内等待后台拉取
+        # 读缓存快照：把磁盘 JSON 探测移入独立 WebUI 线程池避免阻塞事件循环或聊天线程池
         cal_obj = self.svc.calendar
 
         def _probe_disk_cache() -> Tuple[bool, bool]:
@@ -3841,7 +4534,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         rem_probe = deadline - time.monotonic()
         if rem_probe <= 0.35:
             return self._empty_calendar_payload(
-                loading=bool(self._webui_refresh_state.get("running")),
+                loading=self._is_webui_refresh_running(),
                 degraded=True,
             )
         has_warm_cache = False
@@ -3849,10 +4542,11 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         probe_failed = False
         try:
             has_warm_cache, has_stale = await asyncio.wait_for(
-                self._run(_probe_disk_cache),
+                self._run_webui(_probe_disk_cache),
                 timeout=min(1.5, max(0.25, rem_probe - 0.3)),
             )
-        except Exception:
+        except Exception as exc:
+            self.ctx.logger.debug("探测版本日历磁盘缓存失败：%s", exc)
             probe_failed = True
         if not has_warm_cache:
             task = self._ensure_webui_refresh_task()
@@ -3863,8 +4557,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     await asyncio.wait_for(asyncio.shield(task), timeout=wait_t)
                 except asyncio.TimeoutError:
                     timed_out = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.ctx.logger.debug("冷启动等待日历刷新任务异常：%s", exc)
             else:
                 timed_out = not task.done()
             if timed_out and not has_stale:
@@ -3873,16 +4567,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         rem = deadline - time.monotonic()
         if rem <= 0.35:
             return self._empty_calendar_payload(
-                loading=bool(self._webui_refresh_state.get("running")),
+                loading=self._is_webui_refresh_running(),
                 degraded=True,
             )
         snap_timeout = min(4.0, max(0.35, rem - 0.45))
         try:
-            snap = await asyncio.wait_for(self._run(self.svc.calendar_snapshot, False), timeout=snap_timeout)
+            snap = await asyncio.wait_for(self._run_webui(self.svc.calendar_snapshot, False), timeout=snap_timeout)
         except Exception as exc:
             self.ctx.logger.warning("WebUI 日历数据获取失败：%s", exc)
             return self._empty_calendar_payload(
-                loading=bool(self._webui_refresh_state.get("running")),
+                loading=self._is_webui_refresh_running(),
                 degraded=True,
             )
         if not isinstance(snap, dict):
@@ -3899,12 +4593,34 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         description="版本日历数据：进行中/即将开启/刚结束的活动、常驻更新与常驻玩法、当日资源本、内容节点与官方卡池海报",
         version="1",
     )
-    async def api_calendar(self, refresh: bool = False, **kwargs: Any) -> Dict[str, Any]:
+    async def api_calendar(self, refresh: Any = False, **kwargs: Any) -> Dict[str, Any]:
         """给插件 WebUI 页面（webui/calendar.html）用的数据接口（单一 8s 总预算，绝不触发宿主 504）。"""
-        return await self._api_calendar_with_deadline(
-            refresh=refresh,
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.plugin.enabled:
+            return {
+                **self._empty_calendar_payload(loading=False, degraded=False),
+                "disabled": True,
+                "error": "明日方舟插件当前已停用",
+            }
+        refresh_flag = self._parse_bool(refresh)
+        cooldown_sec = 0
+        if refresh_flag:
+            in_progress = bool(self._webui_refresh_task is not None and not self._webui_refresh_task.done())
+            with self._webui_state_lock:
+                last_ok = self._webui_refresh_last_ok
+            if not in_progress and last_ok > 0.0:
+                rem_cd = self._WEBUI_REFRESH_COOLDOWN - (time.time() - last_ok)
+                if rem_cd > 0.0:
+                    cooldown_sec = max(1, int(math.ceil(rem_cd)))
+                    refresh_flag = False
+        payload = await self._api_calendar_with_deadline(
+            refresh=refresh_flag,
             deadline=time.monotonic() + 8.0,
         )
+        if cooldown_sec > 0 and isinstance(payload, dict):
+            payload["cooldown"] = True
+            payload["retry_after"] = cooldown_sec
+        return payload
 
     @API(
         "arknights_calendar_refresh",
@@ -3912,6 +4628,32 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         version="1",
     )
     async def api_calendar_refresh(self, **kwargs: Any) -> Dict[str, Any]:
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.plugin.enabled:
+            return {
+                "done": True,
+                "running": False,
+                "ok": False,
+                "disabled": True,
+                "error": "明日方舟插件当前已停用",
+                "status": self._webui_status_payload(),
+            }
+        in_progress = bool(self._webui_refresh_task is not None and not self._webui_refresh_task.done())
+        with self._webui_state_lock:
+            last_ok = self._webui_refresh_last_ok
+        if not in_progress and last_ok > 0.0:
+            rem_cd = self._WEBUI_REFRESH_COOLDOWN - (time.time() - last_ok)
+            if rem_cd > 0.0:
+                sec = max(1, int(math.ceil(rem_cd)))
+                return {
+                    "done": True,
+                    "running": False,
+                    "ok": False,
+                    "cooldown": True,
+                    "retry_after": sec,
+                    "error": f"强制刷新冷却中，请 {sec} 秒后再试",
+                    "status": self._webui_status_payload(),
+                }
         deadline = time.monotonic() + 8.0
         task = self._ensure_webui_refresh_task()
         wait_t = min(4.5, max(0.5, deadline - time.monotonic() - 2.0))
@@ -3923,8 +4665,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "running": True,
                 "status": self._webui_status_payload(),
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            self.ctx.logger.debug("api_calendar_refresh 等待任务结束时捕获异常：%s", exc)
 
         status = self._webui_status_payload()
         if status["refresh"].get("state") == "error":
@@ -3958,12 +4700,50 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         version="1",
     )
     async def api_sync(self, **kwargs: Any) -> Dict[str, Any]:
-        already_running = bool(self._webui_sync_task is not None and not self._webui_sync_task.done())
+        cfg = cast(ArknightsConfig, self.config)
+        if not cfg.plugin.enabled:
+            return {
+                "started": False,
+                "running": False,
+                "ok": False,
+                "disabled": True,
+                "error": "明日方舟插件当前已停用",
+                "status": self._webui_status_payload(),
+            }
+        already_running = bool(
+            (self._webui_sync_task is not None and not self._webui_sync_task.done())
+            or self._sync_active_lock.locked()
+        )
+        if already_running:
+            status = self._webui_status_payload()
+            return {
+                "started": False,
+                "running": True,
+                "ok": True,
+                "status": status,
+            }
+        with self._webui_state_lock:
+            sync_last_ok = self._webui_sync_last_ok
+        if sync_last_ok > 0.0:
+            rem_cd = self._WEBUI_SYNC_COOLDOWN - (time.time() - sync_last_ok)
+            if rem_cd > 0.0:
+                sec = max(1, int(math.ceil(rem_cd)))
+                return {
+                    "started": False,
+                    "running": False,
+                    "ok": False,
+                    "cooldown": True,
+                    "retry_after": sec,
+                    "error": f"全量同步冷却中，请 {sec} 秒后再试",
+                    "status": self._webui_status_payload(),
+                }
         self._ensure_webui_sync_task()
+        status = self._webui_status_payload()
         return {
-            "started": not already_running,
-            "running": True,
-            "status": self._webui_status_payload(),
+            "started": True,
+            "running": bool(status["sync"].get("running")),
+            "ok": True,
+            "status": status,
         }
 
     @API(
@@ -3985,13 +4765,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         mode: str = "card",
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        cfg = cast(ArknightsConfig, self.config)
         mode_norm = "modal" if str(mode or "") == "modal" else "card"
-        raw_list = [line.strip() for line in str(files or "").splitlines() if line.strip()]
+        if not cfg.plugin.enabled:
+            return {"items": {}, "mode": mode_norm, "missing": [], "disabled": True}
+        raw_list = [line.strip() for line in str(files or "").splitlines() if line.strip()][:24]
         if not raw_list:
             return {"items": {}, "mode": mode_norm, "missing": []}
         try:
             return await asyncio.wait_for(
-                self._run(
+                self._run_webui(
                     lambda: self.svc.calendar_media_batch(
                         raw_list,
                         mode=mode_norm,
@@ -4002,7 +4785,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             )
         except Exception as exc:
             self.ctx.logger.warning("WebUI 高清海报拉取失败 mode=%s: %s", mode_norm, exc)
-            return {"items": {}, "mode": mode_norm, "missing": raw_list}
+            safe_missing = [s[:120] for s in raw_list[:12]]
+            return {"items": {}, "mode": mode_norm, "missing": safe_missing}
 
 
 def create_plugin() -> MaiBotPlugin:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -23,6 +24,15 @@ from . import net
 
 BASE = "https://backend.yituliu.cn"
 _LOG = logging.getLogger(__name__)
+_STALE_RETRY_BACKOFF = 300.0
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        num = float(val if val is not None and val != "" else default)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
 
 
 class Yituliu:
@@ -37,15 +47,46 @@ class Yituliu:
         self._values_sample: Optional[int] = None  # _values 对应的 sample_size
         self._inflight: Dict[str, threading.Event] = {}
         self._stale_hits: int = 0
+        self._tls = threading.local()
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
-    def _single_flight_fetch(self, name: str, fetcher, refresh: bool = False) -> Any:
-        """同 key 并发去重：启动同步与首查材料卡撞车时共享单次一图流请求。"""
+    def _mark_stale(self) -> None:
+        with self._lock:
+            self._stale_hits += 1
+        self._tls.stale_hits = int(getattr(self._tls, "stale_hits", 0)) + 1
+
+    def thread_stale_hits(self) -> int:
+        return int(getattr(self._tls, "stale_hits", 0))
+
+    def _stale_mem_ts(self) -> float:
+        return time.time() - max(0.0, float(self.ttl) - _STALE_RETRY_BACKOFF)
+
+    @staticmethod
+    def _valid_rows(data: Any, *, require_key: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
+        if not isinstance(data, list) or not data:
+            return None
+        rows = [row for row in data if isinstance(row, dict)]
+        if not rows:
+            return None
+        if require_key and not any(row.get(require_key) for row in rows):
+            return None
+        return rows
+
+    def _single_flight_fetch(
+        self,
+        name: str,
+        fetcher,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        require_key: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """同 key 并发去重：返回 ``(有效行列表, 是否命中旧缓存降级)``。"""
         if not refresh:
-            hit = self._read(name)
+            hit = self._valid_rows(self._read(name), require_key=require_key)
             if hit is not None:
-                return hit
+                return hit, False
         wait_ev: Optional[threading.Event] = None
         owner_ev: Optional[threading.Event] = None
         with self._lock:
@@ -56,16 +97,25 @@ class Yituliu:
                 owner_ev = threading.Event()
                 self._inflight[name] = owner_ev
         if wait_ev is not None:
-            wait_ev.wait(timeout=30.0)
-            hit = self._read(name, allow_stale=True)
+            wait_s = 30.0
+            if deadline is not None:
+                wait_s = max(0.2, min(wait_s, deadline - time.monotonic()))
+            wait_ev.wait(timeout=wait_s)
+            hit = self._valid_rows(self._read(name), require_key=require_key)
             if hit is not None:
-                return hit
+                return hit, False
+            stale = self._valid_rows(self._read(name, allow_stale=True), require_key=require_key)
+            if stale is not None:
+                self._mark_stale()
+                return stale, True
+            if deadline is not None and time.monotonic() >= deadline - 0.5:
+                raise TimeoutError(f"一图流 {name} 等待单飞超时")
             return fetcher()
         try:
             if not refresh:
-                hit = self._read(name)
+                hit = self._valid_rows(self._read(name), require_key=require_key)
                 if hit is not None:
-                    return hit
+                    return hit, False
             return fetcher()
         finally:
             with self._lock:
@@ -102,43 +152,66 @@ class Yituliu:
             return
         try:
             net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("一图流缓存写入失败（%s）：%s", name, exc)
 
     # ------------------------------------------------------------ 关卡
-    def stages(self, refresh: bool = False) -> List[Dict[str, Any]]:
+    def stages(
+        self,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> List[Dict[str, Any]]:
         now = time.time()
         if not refresh:
             with self._lock:
                 if self._stages is not None and now - self._stages_ts <= self.ttl:
                     return self._stages
-        def _fetch_stages() -> Any:
+
+        def _fetch_stages() -> Tuple[List[Dict[str, Any]], bool]:
+            eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
-                payload = net.fetch_json(f"{BASE}/stage/info", timeout=25)
+                payload = net.fetch_json(
+                    f"{BASE}/stage/info",
+                    timeout=25,
+                    retries=retries,
+                    deadline=eff_deadline,
+                )
                 if isinstance(payload, dict):
-                    res = payload.get("data") or []
+                    code = payload.get("code")
+                    if code is not None and code != 200:
+                        raise RuntimeError(f"一图流关卡接口返回异常 code={code}")
+                    res = payload.get("data")
                 else:
                     res = payload
-                self._write("stages", res)
-                return res
+                rows = self._valid_rows(res)
+                if rows is None:
+                    raise RuntimeError("一图流关卡接口返回空或非列表结构")
+                self._write("stages", rows)
+                return rows, False
             except Exception as exc:
-                stale = self._read("stages", allow_stale=True)
+                stale = self._valid_rows(self._read("stages", allow_stale=True))
                 if stale is None:
                     raise
-                self._stale_hits += 1
+                self._mark_stale()
                 _LOG.warning("一图流关卡表拉取失败，降级使用旧缓存：%s", exc)
-                return stale
+                return stale, True
 
-        data = self._single_flight_fetch("stages", _fetch_stages, refresh=refresh)
+        rows, used_stale = self._single_flight_fetch(
+            "stages", _fetch_stages, refresh=refresh, deadline=deadline
+        )
         with self._lock:
-            self._stages = data if isinstance(data, list) else []
-            self._stages_ts = time.time()
+            self._stages = rows
+            self._stages_ts = self._stale_mem_ts() if used_stale else time.time()
             return self._stages
 
     def zone_names(self) -> Dict[str, str]:
         """``zoneId -> zoneName``（企鹅的关卡表里没有章节名，用一图流补）。"""
         out: Dict[str, str] = {}
         for s in self.stages():
+            if not isinstance(s, dict):
+                continue
             zid = str(s.get("zoneId") or "")
             name = s.get("zoneName") or ""
             if zid and name and zid not in out:
@@ -146,7 +219,14 @@ class Yituliu:
         return out
 
     # ------------------------------------------------------------ 材料价值
-    def item_values(self, sample_size: int = 300, refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    def item_values(
+        self,
+        sample_size: int = 300,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> Dict[str, Dict[str, Any]]:
         """``itemName -> {itemValue, itemValueAp, rarity, itemId}``。
 
         内存缓存会记下对应的 ``sample_size``：拉取过 300 后，无参调用（内部方法
@@ -164,42 +244,98 @@ class Yituliu:
                     return self._values
         name = f"values_{sample_size}"
 
-        def _fetch_values() -> Any:
+        def _fetch_values() -> Tuple[List[Dict[str, Any]], bool]:
+            eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
                 payload = net.fetch_json(
-                    f"{BASE}/item/v7/value", data={"sampleSize": sample_size}, timeout=25
+                    f"{BASE}/item/v7/value",
+                    data={"sampleSize": sample_size},
+                    timeout=25,
+                    retries=retries,
+                    deadline=eff_deadline,
                 )
                 if isinstance(payload, dict) and payload.get("code") == 200:
-                    res = payload.get("data") or []
+                    res = payload.get("data")
                 else:
                     raise RuntimeError(f"一图流材料价值接口返回异常：{str(payload)[:200]}")
-                self._write(name, res)
-                return res
+                rows = self._valid_rows(res, require_key="itemName")
+                if rows is None:
+                    raise RuntimeError("一图流材料价值接口返回空或异常结构")
+                self._write(name, rows)
+                return rows, False
             except Exception as exc:
-                stale = self._read(name, allow_stale=True)
+                stale = self._valid_rows(self._read(name, allow_stale=True), require_key="itemName")
                 if stale is None:
                     raise
-                self._stale_hits += 1
+                self._mark_stale()
                 _LOG.warning("一图流材料估值拉取失败，降级使用旧缓存：%s", exc)
-                return stale
+                return stale, True
 
-        data = self._single_flight_fetch(name, _fetch_values, refresh=refresh)
+        data, used_stale = self._single_flight_fetch(
+            name, _fetch_values, refresh=refresh, deadline=deadline, require_key="itemName"
+        )
         idx: Dict[str, Dict[str, Any]] = {}
         for row in data or []:
-            item_name = row.get("itemName") or ""
+            if not isinstance(row, dict):
+                continue
+            item_name = str(row.get("itemName") or "").strip()
             if not item_name:
                 continue
             idx[item_name] = {
-                "itemValue": float(row.get("itemValue") or 0.0),
-                "itemValueAp": float(row.get("itemValueAp") or 0.0),
+                "itemValue": _safe_float(row.get("itemValue"), 0.0),
+                "itemValueAp": _safe_float(row.get("itemValueAp"), 0.0),
                 "rarity": row.get("rarity"),
                 "itemId": row.get("itemId"),
             }
         with self._lock:
             self._values = idx
-            self._values_ts = time.time()
+            self._values_ts = self._stale_mem_ts() if used_stale else time.time()
             self._values_sample = sample_size
         return idx
+
+    def prune_cache(
+        self,
+        *,
+        keep_sample_size: Optional[int] = None,
+        max_age_days: int = 14,
+    ) -> Dict[str, int]:
+        """清理切换 sample_size 后残留的陈旧 yituliu_values_*.json 与过期临时文件。"""
+        if not self.cache_dir or not os.path.isdir(self.cache_dir):
+            return {"removed_files": 0, "freed_bytes": 0}
+        now = time.time()
+        cutoff = now - max(1, int(max_age_days)) * 86400.0
+        keep_name = f"yituliu_values_{int(keep_sample_size)}.json" if keep_sample_size else ""
+        removed = 0
+        freed = 0
+        try:
+            names = os.listdir(self.cache_dir)
+        except OSError:
+            return {"removed_files": 0, "freed_bytes": 0}
+        for fname in names:
+            if not fname.startswith("yituliu_"):
+                continue
+            fpath = os.path.join(self.cache_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                continue
+            is_tmp = ".tmp." in fname and (now - st.st_mtime) > 3600.0
+            is_stale_sample = (
+                fname.startswith("yituliu_values_")
+                and fname.endswith(".json")
+                and fname != keep_name
+                and st.st_mtime < cutoff
+            )
+            if is_tmp or is_stale_sample:
+                try:
+                    os.unlink(fpath)
+                    removed += 1
+                    freed += st.st_size
+                except OSError:
+                    pass
+        return {"removed_files": removed, "freed_bytes": freed}
 
     def item_value(self, item_name: str, sample_size: Optional[int] = None) -> Optional[Dict[str, Any]]:
         vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
@@ -207,18 +343,23 @@ class Yituliu:
             return vals[item_name]
         if not item_name or len(item_name) < 2:
             return None
-        # 兜底子串匹配（仅对 ≥2 字名称启用）：候选按名称长度升序，取最短的那个（「源岩」命中「固源岩」
-        # 而非「固源岩组」），避免单字查询词或单字材料名引发错配。
-        cands = [(name, v) for name, v in vals.items() if len(name) >= 2 and item_name in name]
-        if cands:
-            cands.sort(key=lambda pair: len(pair[0]))
-            return cands[0][1]
+        # 分级匹配：前缀优先 -> 子串兜底，若同长度存在多个歧义候选则返回 None 避免错配
+        for matcher in (
+            lambda n: len(n) >= 2 and n.startswith(item_name),
+            lambda n: len(n) >= 2 and item_name in n,
+        ):
+            cands = [(name, v) for name, v in vals.items() if matcher(name)]
+            if cands:
+                cands.sort(key=lambda pair: len(pair[0]))
+                if len(cands) >= 2 and len(cands[0][0]) == len(cands[1][0]):
+                    return None
+                return cands[0][1]
         return None
 
     @staticmethod
     def _ap_val(v: Dict[str, Any]) -> float:
-        # 严格使用等效理智价值 itemValueAp，缺项返回 0.0，绝不静默混用另一口径的 itemValue
-        ap = float(v.get("itemValueAp") or 0.0)
+        # 严格使用等效理智价值 itemValueAp，缺项或非有限值（NaN/Inf）返回 0.0，绝不静默混用 itemValue
+        ap = _safe_float(v.get("itemValueAp"), 0.0)
         return ap if ap > 0 else 0.0
 
     # ------------------------------------------------------------ 关卡性价比

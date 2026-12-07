@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -25,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .assets import AssetStore, get_store
+from .assets import AssetStore, get_store, peek_store
 
 _LOG = logging.getLogger(__name__)
 from .calendar import Calendar
@@ -69,15 +70,17 @@ def _webui_data_url(
     prefix = f"data:{mime};base64,"
     for width, quality in attempts:
         try:
-            small = img.copy()
-            if small.width > width:
-                h = max(1, int(round(small.height * width / small.width)))
-                small = small.resize((width, h), resamp)
-            buf = BytesIO()
-            if fmt == "WEBP":
-                small.convert("RGB").save(buf, "WEBP", quality=quality, method=4)
+            if img.width > width:
+                h = max(1, int(round(img.height * width / img.width)))
+                small = img.resize((width, h), resamp)
             else:
-                small.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
+                small = img
+            buf = BytesIO()
+            rgb = small if small.mode == "RGB" else small.convert("RGB")
+            if fmt == "WEBP":
+                rgb.save(buf, "WEBP", quality=quality, method=4)
+            else:
+                rgb.save(buf, "JPEG", quality=quality, optimize=True)
             data = base64.b64encode(buf.getvalue()).decode("ascii")
         except Exception:
             continue
@@ -101,10 +104,14 @@ class ServiceConfig:
     recent_ended_days: int = 14
     poster_cache_days: int = 30
     asset_cache_days: int = 90
+    log_queries: bool = False
 
 
 class ArkService:
     _STAGE_WAIT_TIMEOUT: float = 8.0
+    _STAGE_COLD_WAIT_TIMEOUT: float = 18.0
+    _DROP_PREFETCH_BUDGET: float = 18.0
+    _SYNC_TOTAL_BUDGET: float = 300.0
 
     def __init__(self, config: ServiceConfig) -> None:
         self.config = config
@@ -115,7 +122,7 @@ class ArkService:
         self._calendar: Optional[Calendar] = None
         self._stage_cache: Optional[List[Dict[str, Any]]] = None
         self._stage_cache_ts: float = 0.0
-        self._stage_inflight: Optional[threading.Event] = None
+        self._stage_inflight: Optional[Dict[str, Any]] = None
         self._stage_gen: int = 0
         self._sk_mod_sig: Tuple[int, int] = (-1, -1)
         self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
@@ -124,22 +131,37 @@ class ArkService:
         self._webui_pool: Optional[ThreadPoolExecutor] = None
         self._closed: bool = False
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+
+    def _store_is_closed(self) -> bool:
+        """只读检测共享 AssetStore 是否已关闭（绝不触发新建/复活）。"""
+        st = peek_store(self.config.cache_dir)
+        return bool(st is not None and st._closed)
 
     def _webui_submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any):
         """使用独立有界 WebUI 预取池提交任务（max_workers=4），避免 WebUI 首开打满聊天侧 AssetStore 共享池。"""
         with self._lock:
-            if self._closed or getattr(self.store, "_closed", False):
+            if self._closed or self._store_is_closed():
                 return None
             if self._webui_pool is None:
                 self._webui_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ark-webui-pre")
-            try:
-                return self._webui_pool.submit(fn, *args, **kwargs)
-            except RuntimeError:
+            pool = self._webui_pool
+
+        def _guarded() -> Any:
+            if self._closed or self._store_is_closed():
                 return None
+            return fn(*args, **kwargs)
+
+        try:
+            return pool.submit(_guarded)
+        except RuntimeError:
+            return None
 
     @property
     def store(self) -> AssetStore:
-        """惰性获取当前缓存目录对应的共享 AssetStore（若已被关闭会自动重建活实例）。"""
+        """惰性获取当前缓存目录对应的共享 AssetStore；当前 ArkService 已关闭时严禁复活新实例。"""
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新获取共享 AssetStore")
         return get_store(self.config.cache_dir)
 
     def close(self, *, close_store: bool = False) -> None:
@@ -151,7 +173,9 @@ class ArkService:
         """
         if close_store:
             try:
-                self.store.close()
+                st = peek_store(self.config.cache_dir)
+                if st is not None:
+                    st.close()
             except Exception:
                 pass
         try:
@@ -159,6 +183,7 @@ class ArkService:
         except Exception:
             pass
         webui_pool: Optional[ThreadPoolExecutor] = None
+        inflight_stage: Optional[Dict[str, Any]] = None
         with self._lock:
             self._closed = True
             self._penguin = None
@@ -168,10 +193,14 @@ class ArkService:
             self._stage_gen += 1
             self._stage_cache = None
             self._stage_cache_ts = 0.0
+            inflight_stage = self._stage_inflight
+            self._stage_inflight = None
             self._allowed_img_cache = (0.0, set())
             self._cal_card_cache = ("", 0.0, b"")
             webui_pool = self._webui_pool
             self._webui_pool = None
+        if inflight_stage is not None:
+            inflight_stage["ev"].set()
         if webui_pool is not None:
             try:
                 webui_pool.shutdown(wait=False, cancel_futures=True)
@@ -343,14 +372,7 @@ class ArkService:
     # ------------------------------------------------------------ 技能卡 / 模组卡
     @staticmethod
     def _resize_png(img, max_width: int = 0) -> bytes:
-        if max_width and img.width > int(max_width):
-            from PIL import Image as _Image
-
-            ratio = int(max_width) / float(img.width)
-            img = img.resize(
-                (int(max_width), max(1, int(img.height * ratio))), _Image.LANCZOS
-            )
-        return to_png_bytes(img)
+        return to_png_bytes(img, max_width)
 
     @staticmethod
     def match_skill_index(op, selector: str) -> Optional[int]:
@@ -484,6 +506,40 @@ class ArkService:
             summary = f"{op.name} · 全部技能（{names}）"
         return self._resize_png(img, max_width), summary
 
+    def skill_summary(self, op_query: str = "", selector: str = "") -> str:
+        """技能纯文本摘要（卡片渲染失败/缺字体时降级用）。"""
+        op = None
+        skill_idx: Optional[int] = None
+        if op_query:
+            op = self.prts.operator(op_query)
+            if not op.skills:
+                return f"干员「{op.name}」暂时没有技能数据。"
+            if selector:
+                skill_idx = self.match_skill_index(op, selector)
+                if skill_idx is None:
+                    return f"没找到干员「{op.name}」的「{selector}」技能。"
+        else:
+            for cand in self._find_operator_by_page_search(selector):
+                try:
+                    cand_op = self.prts.operator(cand)
+                except Exception:
+                    continue
+                idx = self.match_skill_index(cand_op, selector)
+                if idx is not None:
+                    op, skill_idx = cand_op, idx
+                    break
+            if op is None or skill_idx is None:
+                return f"没找到名为「{selector}」的干员技能。"
+        targets = [skill_idx] if skill_idx is not None else list(range(len(op.skills)))
+        lines = [f"{op.name} · 技能信息："]
+        for i in targets:
+            sk = op.skills[i]
+            top = sk.levels.get("M3") or sk.levels.get("7") or (list(sk.levels.values())[-1] if sk.levels else None)
+            sp_part = f"（初{top.sp_init or 0}/耗{top.sp_cost or 0}）" if top and (top.sp_init or top.sp_cost) else ""
+            desc = (top.desc if top else "") or ""
+            lines.append(f"技能{i + 1}「{sk.name}」{sp_part}：{desc}")
+        return "\n".join(lines)
+
     def module_card(
         self,
         op_query: str = "",
@@ -536,6 +592,47 @@ class ArkService:
             summary = f"{op.name} · 模组档案（共 {len(valid_mods)} 套）"
         return self._resize_png(img, max_width), summary
 
+    def module_summary(self, op_query: str = "", selector: str = "") -> str:
+        """模组纯文本摘要（卡片渲染失败/缺字体时降级用）。"""
+        op = None
+        mod_idx: Optional[int] = None
+        if op_query:
+            op = self.prts.operator(op_query)
+            valid_mods = [
+                m for m in (op.modules or [])
+                if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
+            ]
+            if not valid_mods:
+                return f"干员「{op.name}」暂时没有可升级模组。"
+            if selector:
+                mod_idx = self.match_module_index(op, selector)
+                if mod_idx is None or mod_idx < 0:
+                    avail = "、".join(f"{m.type_label or m.name}" for m in valid_mods)
+                    return f"干员「{op.name}」没有匹配「{selector}」的模组（现有：{avail}）。"
+        else:
+            for cand in self._find_operator_by_page_search(selector):
+                try:
+                    cand_op = self.prts.operator(cand)
+                except Exception:
+                    continue
+                idx = self.match_module_index(cand_op, selector)
+                if idx is not None and idx >= 0:
+                    op, mod_idx = cand_op, idx
+                    break
+            if op is None:
+                return f"没找到名为「{selector}」的干员模组。"
+        valid_mods = [
+            m for m in (op.modules or [])
+            if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
+        ]
+        targets = [valid_mods[mod_idx]] if (mod_idx is not None and 0 <= mod_idx < len(valid_mods)) else valid_mods
+        lines = [f"{op.name} · 模组信息："]
+        for m in targets:
+            tag = f"（{m.type_label}）" if m.type_label else ""
+            trait = f" 特性：{m.trait}" if m.trait else ""
+            lines.append(f"「{m.name}」{tag}{trait}")
+        return "\n".join(lines)
+
     def cached_skill_module_index(self) -> Tuple[Dict[str, str], Dict[str, str]]:
         """扫描本地已缓存的 PRTS 干员 wikitext，构建 {技能名: 干员名} 与 {模组名: 干员名} 索引（按文件签名缓存，避免反复全盘重扫）。"""
         import json as _json
@@ -584,6 +681,13 @@ class ArkService:
             self._sk_mod_cache = (dict(skills_map), dict(mods_map))
         return skills_map, mods_map
 
+    def _log_drop_warn(self, prefix: str, item: str, exc: Exception) -> None:
+        if self.config.log_queries:
+            _LOG.warning("%s item=%s: %s", prefix, item, exc)
+        else:
+            _LOG.warning("%s: %s", prefix, exc)
+            _LOG.debug("%s item=%s: %s", prefix, item, exc)
+
     # ------------------------------------------------------------ 掉落
     def drop(self, item: str, limit: int = 5,
              include_event: Optional[bool] = None) -> str:
@@ -594,7 +698,7 @@ class ArkService:
                 item, limit=limit, include_event=include_event
             )
         except Exception as exc:
-            _LOG.warning("掉率数据获取失败 item=%s: %s", item, exc)
+            self._log_drop_warn("掉率数据获取失败", item, exc)
             return "暂时拿不到掉率数据，请稍后再试。"
         if not rows:
             return f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
@@ -615,26 +719,36 @@ class ArkService:
             )
         return "\n".join(lines)
 
-    def _prefetch_drop_sources(self, item: str = "", *, with_icon: bool = False) -> None:
-        """材料刷取冷启动并发预取：企鹅物流 3 接口 + 一图流 2 接口 + 材料图标并行拉取（18s 串行 → ~11s）。"""
+    def _prefetch_drop_sources(
+        self,
+        item: str = "",
+        *,
+        with_icon: bool = False,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        """材料刷取冷启动并发预取：企鹅物流 3 接口 + 一图流 2 接口 + 材料图标并行拉取（硬 deadline 限时等待，不阻断退出）。
+
+        返回 ``True`` 表示所有预取任务在预算内完成，``False`` 表示存在超时放弃的 pending 任务。
+        """
         now = time.time()
         p = self.penguin
         y = self.yituliu
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + self._DROP_PREFETCH_BUDGET)
         tasks: List[Callable[[], Any]] = []
         if p._items is None or now - p._items_ts > p.ttl:
-            tasks.append(p.items)
-        if p._stages is None or now - p._stages_ts > p.ttl:
-            tasks.append(p.stages)
-        if p._matrix is None or now - p._matrix_ts > p.ttl:
-            tasks.append(p.matrix)
+            tasks.append(lambda: p.items(deadline=eff_deadline, retries=1))
+        if p._stages.get("CN") is None or now - p._stages_ts.get("CN", 0.0) > p.ttl:
+            tasks.append(lambda: p.stages("CN", deadline=eff_deadline, retries=1))
+        if p._matrix.get("CN") is None or now - p._matrix_ts.get("CN", 0.0) > p.ttl:
+            tasks.append(lambda: p.matrix("CN", deadline=eff_deadline, retries=1))
         if y._stages is None or now - y._stages_ts > y.ttl:
-            tasks.append(y.stages)
+            tasks.append(lambda: y.stages(deadline=eff_deadline, retries=1))
         if (
             y._values is None
             or y._values_sample != max(50, int(self.config.sample_size))
             or now - y._values_ts > y.ttl
         ):
-            tasks.append(lambda: y.item_values(self.config.sample_size))
+            tasks.append(lambda: y.item_values(self.config.sample_size, deadline=eff_deadline, retries=1))
         if with_icon and item:
             from .data import item_alias
 
@@ -643,7 +757,7 @@ class ArkService:
                 tasks.append(lambda n=icon_name: self.store.icon("item", n))
 
         if len(tasks) < 2:
-            return
+            return True
 
         def _safe_run(fn: Callable[[], Any]) -> None:
             try:
@@ -651,18 +765,40 @@ class ArkService:
             except Exception:
                 pass
 
-        with ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="ark-drop-pre") as pool:
+        pool = ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="ark-drop-pre")
+        try:
             futs = [pool.submit(_safe_run, fn) for fn in tasks]
-            _futures_wait(futs, timeout=35.0)
+            wait_s = max(0.5, eff_deadline - time.monotonic())
+            _done, pending = _futures_wait(futs, timeout=wait_s)
+            for fut in pending:
+                fut.cancel()
+            return not pending
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
 
     def _drop_table_with_min_times(
-        self, item: str, limit: int = 8, include_event: Optional[bool] = None,
-        *, with_icon: bool = False,
+        self,
+        item: str,
+        limit: int = 8,
+        include_event: Optional[bool] = None,
+        *,
+        with_icon: bool = False,
+        deadline: Optional[float] = None,
     ) -> Tuple[Optional[Dict[str, Any]], List[DropRow], float, int]:
         """返回 ``(材料信息, 综合效率行, 材料理智价值, 实际使用的最小样本量)``。"""
         if include_event is None:
             include_event = self.config.include_event_stages
-        self._prefetch_drop_sources(item, with_icon=with_icon)
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + self._DROP_PREFETCH_BUDGET)
+        all_done = self._prefetch_drop_sources(item, with_icon=with_icon, deadline=eff_deadline)
+        p = self.penguin
+        # 断网/黑洞导致预取超时且企鹅关键表仍完全为空时立即快速降级，避免下游再起一轮 30s×2 串联阻塞
+        if (not all_done or time.monotonic() >= eff_deadline - 0.3) and (
+            p._items is None or p._stages.get("CN") is None or p._matrix.get("CN") is None
+        ):
+            raise TimeoutError("企鹅物流数据源响应超时")
         min_times = self.config.min_samples
         used_min_times = min_times
         found, raw = self.penguin.best_stages(
@@ -707,23 +843,27 @@ class ArkService:
             return {}
         info = values.get(name)
         if not info and len(name) >= 2:
-            cands = [
-                (key, val)
-                for key, val in values.items()
-                if len(key) >= 2 and (name in key or key in name)
-            ]
-            if cands:
-                cands.sort(key=lambda pair: len(pair[0]))
-                info = cands[0][1]
+            for matcher in (
+                lambda k: len(k) >= 2 and k.startswith(name),
+                lambda k: len(k) >= 2 and (name in k or k in name),
+            ):
+                cands = [(key, val) for key, val in values.items() if matcher(key)]
+                if cands:
+                    cands.sort(key=lambda pair: len(pair[0]))
+                    if len(cands) >= 2 and len(cands[0][0]) == len(cands[1][0]):
+                        return {}
+                    info = cands[0][1]
+                    break
         return dict(info) if isinstance(info, dict) else {}
 
     def item_sanity_value(self, name: str) -> float:
-        """材料按理智折算的价值（一图流 itemValueAp），找不到返回 0。"""
+        """材料按理智折算的价值（一图流 itemValueAp），找不到或非有限数返回 0。"""
         info = self._resolve_item_value_info(name)
         if not info:
             return 0.0
         try:
-            return float(info.get("itemValueAp") or 0.0)
+            val = float(info.get("itemValueAp") or 0.0)
+            return val if math.isfinite(val) and val > 0 else 0.0
         except (TypeError, ValueError):
             return 0.0
 
@@ -732,19 +872,36 @@ class ArkService:
         """材料刷取综合效率推荐图 + 一句话摘要。"""
         if include_event is None:
             include_event = self.config.include_event_stages
-        found, rows, value_ap, used_min_times = self._drop_table_with_min_times(
-            item, limit=limit, include_event=include_event, with_icon=True
-        )
+        try:
+            found, rows, value_ap, used_min_times = self._drop_table_with_min_times(
+                item, limit=limit, include_event=include_event, with_icon=True
+            )
+        except TimeoutError as exc:
+            self._log_drop_warn("掉率卡数据超时", item, exc)
+            return None, "企鹅物流/一图流响应超时，暂时拿不到掉率数据，请稍后再试。"
+        except Exception as exc:
+            self._log_drop_warn("掉率卡数据获取失败", item, exc)
+            return None, "暂时拿不到掉率数据，请稍后再试。"
         name = (found or {}).get("name") or item
         if not rows:
             return None, f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
         info = self._resolve_item_value_info(name) if value_ap else {}
+        try:
+            raw_rarity = int(info.get("rarity") or 0)
+        except (TypeError, ValueError):
+            raw_rarity = 0
+        try:
+            raw_val = float(info.get("itemValue") or 0.0)
+            if not math.isfinite(raw_val):
+                raw_val = 0.0
+        except (TypeError, ValueError):
+            raw_val = 0.0
         img = render_drop(
             name,
             rows,
-            rarity=int(info.get("rarity") or 0),
+            rarity=raw_rarity,
             value_ap=value_ap,
-            item_value=float(info.get("itemValue") or 0.0),
+            item_value=raw_val,
             min_times=used_min_times,
             include_event=include_event,
             assets=self.store,
@@ -764,44 +921,66 @@ class ArkService:
             return {}
 
     def _stages_cached(self) -> List[Dict[str, Any]]:
-        """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，带 single-flight 与代次校验防旧结果后写覆盖）。"""
+        """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，统一每趟独立 single-flight 容器防惊群与误覆盖）。"""
         ttl = min(float(self.config.drops_ttl or 21600), float(self.config.yituliu_ttl or 43200))
         for _attempt in range(2):
             now = time.time()
-            wait_ev: Optional[threading.Event] = None
-            owner_ev: Optional[threading.Event] = None
-            my_gen = 0
+            wait_slot: Optional[Dict[str, Any]] = None
+            owner_slot: Optional[Dict[str, Any]] = None
+            has_stale = False
             with self._lock:
+                if self._closed:
+                    return list(self._stage_cache or [])
                 if self._stage_cache is not None and now - self._stage_cache_ts <= ttl:
                     return self._stage_cache
+                has_stale = self._stage_cache is not None
                 if self._stage_inflight is not None:
-                    wait_ev = self._stage_inflight
+                    wait_slot = self._stage_inflight
                 else:
-                    owner_ev = threading.Event()
-                    self._stage_inflight = owner_ev
                     self._stage_gen += 1
-                    my_gen = self._stage_gen
-            if wait_ev is not None:
-                signaled = wait_ev.wait(timeout=self._STAGE_WAIT_TIMEOUT)
+                    owner_slot = {
+                        "ev": threading.Event(),
+                        "gen": self._stage_gen,
+                        "ok": False,
+                        "val": None,
+                    }
+                    self._stage_inflight = owner_slot
+            if wait_slot is not None:
+                cold_wait = (
+                    self._STAGE_WAIT_TIMEOUT
+                    if ("_STAGE_WAIT_TIMEOUT" in self.__dict__ and "_STAGE_COLD_WAIT_TIMEOUT" not in self.__dict__)
+                    else self._STAGE_COLD_WAIT_TIMEOUT
+                )
+                wait_s = self._STAGE_WAIT_TIMEOUT if has_stale else cold_wait
+                signaled = wait_slot["ev"].wait(timeout=wait_s)
+                if self._closed:
+                    return list(self._stage_cache or [])
+                if signaled and wait_slot["ok"] and wait_slot["val"] is not None:
+                    return wait_slot["val"]
                 with self._lock:
                     if self._stage_cache is not None and time.time() - self._stage_cache_ts <= ttl:
                         return self._stage_cache
-                    # 等待超时且已有旧缓存：宁可立刻返回过期数据，避免在插件执行器里串联卡顿 60s+
-                    if not signaled and self._stage_cache is not None:
+                    # 有旧缓存且等待超时：立刻返回旧缓存不阻塞交互查询
+                    if self._stage_cache is not None:
                         return self._stage_cache
-                    # 前一个计算者已超时仍未返回：仅由第一个醒来的等待者接管 single-flight 令牌并递增代次，
-                    # 防止原 owner 稍后返回时把旧结果覆盖到 _stage_cache
-                    if self._stage_inflight is wait_ev:
-                        owner_ev = threading.Event()
-                        self._stage_inflight = owner_ev
+                    if self._stage_inflight is wait_slot:
                         self._stage_gen += 1
-                        my_gen = self._stage_gen
+                        owner_slot = {
+                            "ev": threading.Event(),
+                            "gen": self._stage_gen,
+                            "ok": False,
+                            "val": None,
+                        }
+                        self._stage_inflight = owner_slot
                     else:
                         continue
             try:
+                assert owner_slot is not None
                 computed = self.stage_values()
+                owner_slot["val"] = computed
+                owner_slot["ok"] = True
                 with self._lock:
-                    if my_gen == self._stage_gen:
+                    if owner_slot["gen"] == self._stage_gen:
                         self._stage_cache = computed
                         self._stage_cache_ts = time.time()
                         return self._stage_cache
@@ -810,44 +989,14 @@ class ArkService:
                     return computed
             finally:
                 with self._lock:
-                    if self._stage_inflight is owner_ev:
+                    if self._stage_inflight is owner_slot:
                         self._stage_inflight = None
-                if owner_ev is not None:
-                    owner_ev.set()
-        fallback_ev: Optional[threading.Event] = None
-        fallback_gen = 0
-        start_gen = 0
+                if owner_slot is not None:
+                    owner_slot["ev"].set()
         with self._lock:
-            if self._stage_cache is not None and time.time() - self._stage_cache_ts <= ttl:
+            if self._stage_cache is not None:
                 return self._stage_cache
-            start_gen = self._stage_gen
-            # 仅在当前无在途 owner 时才接管代次，绝不作废正在计算的合法接管者
-            if self._stage_inflight is None:
-                fallback_ev = threading.Event()
-                self._stage_inflight = fallback_ev
-                self._stage_gen += 1
-                fallback_gen = self._stage_gen
-        try:
-            computed = self.stage_values()
-            with self._lock:
-                if self._stage_cache is not None and time.time() - self._stage_cache_ts <= ttl:
-                    return self._stage_cache
-                if fallback_ev is not None:
-                    if fallback_gen == self._stage_gen:
-                        self._stage_cache = computed
-                        self._stage_cache_ts = time.time()
-                        return self._stage_cache
-                elif self._stage_inflight is None and self._stage_gen == start_gen:
-                    self._stage_cache = computed
-                    self._stage_cache_ts = time.time()
-                    return self._stage_cache
-                return computed
-        finally:
-            if fallback_ev is not None:
-                with self._lock:
-                    if self._stage_inflight is fallback_ev:
-                        self._stage_inflight = None
-                fallback_ev.set()
+        return self.stage_values()
 
     # ------------------------------------------------------------ 性价比
     def stage_values(self) -> List[Dict[str, Any]]:
@@ -952,6 +1101,31 @@ class ArkService:
             head += f"（另检测到疑似标签：{'/'.join(uncertain)}，请核对）"
         return detail, head
 
+    def recruit_scan_summary(self, image: Any, limit: int = 12) -> str:
+        """公招截图纯文本分析摘要（渲染失败/缺字体时降级用）。"""
+        from . import recruit_render, recruit_scan
+
+        try:
+            tags, uncertain, _ui_ok = recruit_scan.read_tags_detail(image)
+        except (recruit_scan.ScanError, recruit_scan.ScanUnavailable) as exc:
+            return f"图片解析失败：{exc}"
+        if len(tags) < 2:
+            return "没能从这张图里认出公招标签，请发一张「公开招募」界面的完整截图。"
+        combos = recruit_render.build_combos(self.recruit, tags, limit=limit)
+        if not combos:
+            return f"识别到标签：{'、'.join(tags)}，但它们匹配不到任何干员。"
+        lines = [f"公招识别标签：{'、'.join(tags)}"]
+        for c in combos[:6]:
+            tag_s = "+".join(c.tags)
+            ops_s = "、".join(op.name for op in c.matches[:5])
+            if len(c.matches) > 5:
+                ops_s += f" 等{len(c.matches)}人"
+            flag = "（小车 3:50）" if c.is_robot else (f"（必出 {c.guarantee}★）" if c.guarantee >= 4 else f"（保底 {c.guarantee}★）")
+            lines.append(f"· {tag_s}{flag}：{ops_s}")
+        if uncertain:
+            lines.append(f"注：疑似低置信度标签（{'/'.join(uncertain)}），请核对原图。")
+        return "\n".join(lines)
+
     # ------------------------------------------------------ 版本日历
     def calendar_snapshot(self, refresh: bool = False) -> Dict[str, Any]:
         """活动 + 卡池的当前快照（控制台页面与播报共用）。"""
@@ -1038,20 +1212,42 @@ class ArkService:
         asset_timeout: float = 5.5,
     ) -> Dict[str, Any]:
         """给 WebUI 自定义页面补齐首屏快速预览图与去重干员头像（控在 512 KiB 内，高清原图由 media 接口渐进替换）。"""
-        if isinstance(snapshot, dict):
-            self._record_allowed_images(snapshot)
+        if not isinstance(snapshot, dict):
+            return {
+                "activities": {"current": [], "upcoming": [], "ended": []},
+                "permanent": [],
+                "permanent_recent": [],
+                "permanent_regular": [],
+                "banners": {"current": [], "upcoming": [], "ended": []},
+                "avatars": {},
+            }
+        self._record_allowed_images(snapshot)
         self._calendar_assets(snapshot, webui=True, timeout=asset_timeout)
 
         # 宿主 validate_json 上限 512 KiB（524288 B）；首屏快显包保留充足余量，
         # 首屏秒开后再由前端通过 arknights_calendar_media 分批拉取 1080px~原画高清海报无闪烁替换。
-        budget = [390_000]
-        loaded_imgs: Dict[str, Any] = {}
+        budget = [380_000]
+        encoded_urls: Dict[Tuple[str, int], str] = {}
 
-        def _load_poster(image_name: str, fallback_width: int = 560) -> Any:
-            if not image_name:
-                return None
-            if image_name in loaded_imgs:
-                return loaded_imgs[image_name]
+        def _spend_poster(
+            image_name: str,
+            fallback_width: int,
+            attempts: Sequence[Tuple[int, int]],
+            per_limit: int,
+            *,
+            copies: int = 1,
+        ) -> str:
+            mult = max(1, int(copies))
+            if not image_name or budget[0] <= 2400 * mult:
+                return ""
+            ckey = (image_name, per_limit)
+            if ckey in encoded_urls:
+                cached_url = encoded_urls[ckey]
+                cost = len(cached_url) * mult
+                if cached_url and cost <= budget[0]:
+                    budget[0] = max(0, budget[0] - cost)
+                    return cached_url
+                return ""
             img = None
             try:
                 img = self.store.poster(image_name, allow_network=False)
@@ -1065,8 +1261,15 @@ class ArkService:
                         img = None
                     if img is not None:
                         break
-            loaded_imgs[image_name] = img
-            return img
+            if img is None:
+                encoded_urls[ckey] = ""
+                return ""
+            cap = min(per_limit, budget[0] // mult)
+            url = _webui_data_url(img, attempts=attempts, max_chars=cap)
+            encoded_urls[ckey] = url
+            if url:
+                budget[0] = max(0, budget[0] - len(url) * mult)
+            return url
 
         def _spend_webp(
             img: Any,
@@ -1127,26 +1330,34 @@ class ArkService:
 
         enriched_perm: List[Dict[str, Any]] = [{**row, "thumb": ""} for row in perm_src]
 
-        # 优先级 1：进行中 & 即将开启的官方卡池首屏预览
+        # 优先级 1：进行中 & 即将开启的官方卡池首屏预览（先判预算再解码，零 PIL 强引用滞留）
         banner_attempts = ((640, 80), (540, 76), (440, 70), (340, 62))
         for bucket in ("current", "upcoming"):
             for row in enriched_bans[bucket]:
-                img = _load_poster(str(row.get("image") or ""), 640)
-                row["banner_img"] = _spend_webp(img, banner_attempts, 34_000)
+                if budget[0] <= 2400:
+                    break
+                row["banner_img"] = _spend_poster(str(row.get("image") or ""), 640, banner_attempts, 34_000)
 
         # 优先级 2：进行中 & 即将开启的活动首屏预览
         act_attempts = ((600, 80), (480, 74), (380, 68), (280, 60))
         for bucket in ("current", "upcoming"):
             for row in enriched_acts[bucket]:
-                img = _load_poster(str(row.get("image") or ""), 560)
-                row["thumb"] = _spend_webp(img, act_attempts, 26_000)
+                if budget[0] <= 2400:
+                    break
+                row["thumb"] = _spend_poster(str(row.get("image") or ""), 560, act_attempts, 26_000)
 
         # 优先级 3：所有卡池 6★ + 5★ UP 干员头像（顶层去重表，每个干员只编码一次）
         avatars: Dict[str, str] = {}
         avatar_attempts = ((72, 82), (60, 76), (48, 68))
         for bucket in ("current", "upcoming", "ended"):
+            if budget[0] <= 2400:
+                break
             for row in enriched_bans[bucket]:
+                if budget[0] <= 2400:
+                    break
                 for op_name in list(row.get("six_list") or [])[:8] + list(row.get("five_list") or [])[:8]:
+                    if budget[0] <= 2400:
+                        break
                     if not op_name or op_name in avatars:
                         continue
                     try:
@@ -1157,22 +1368,25 @@ class ArkService:
                     if url:
                         avatars[op_name] = url
 
-        # 优先级 4：常驻玩法 & 近期结束活动预览
+        # 优先级 4：常驻玩法（会在 permanent + permanent_recent/regular 双份序列化，按 2 份计费）& 近期结束活动预览
         sub_attempts = ((500, 74), (400, 68), (300, 60))
         for row in enriched_perm:
-            img = _load_poster(str(row.get("image") or ""), 440)
-            row["thumb"] = _spend_webp(img, sub_attempts, 18_000)
+            if budget[0] <= 4800:
+                break
+            row["thumb"] = _spend_poster(str(row.get("image") or ""), 440, sub_attempts, 18_000, copies=2)
         for row in enriched_acts["ended"]:
-            img = _load_poster(str(row.get("image") or ""), 440)
-            row["thumb"] = _spend_webp(img, sub_attempts, 16_000)
+            if budget[0] <= 2400:
+                break
+            row["thumb"] = _spend_poster(str(row.get("image") or ""), 440, sub_attempts, 16_000)
 
         # 优先级 5：近期结束卡池海报预览
         ended_banner_attempts = ((520, 74), (420, 68), (320, 60))
         for row in enriched_bans["ended"]:
-            img = _load_poster(str(row.get("image") or ""), 640)
-            row["banner_img"] = _spend_webp(img, ended_banner_attempts, 20_000)
+            if budget[0] <= 2400:
+                break
+            row["banner_img"] = _spend_poster(str(row.get("image") or ""), 640, ended_banner_attempts, 20_000)
 
-        return {
+        result = {
             "activities": enriched_acts,
             "permanent": enriched_perm,
             "permanent_recent": [r for r in enriched_perm if r.get("is_recent_update")],
@@ -1180,6 +1394,24 @@ class ArkService:
             "banners": enriched_bans,
             "avatars": avatars,
         }
+        # 最终实际 UTF-8 字节兜底校验（≤485 KiB，为外层元字段与宿主 512 KiB validate_json 留足安全余量）
+        max_json_bytes = 485_000
+        if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > max_json_bytes:
+            trim_targets: List[Tuple[Dict[str, Any], str]] = []
+            for row in reversed(enriched_bans["ended"]):
+                trim_targets.append((row, "banner_img"))
+            for row in reversed(enriched_acts["ended"]):
+                trim_targets.append((row, "thumb"))
+            for row in reversed(enriched_perm):
+                trim_targets.append((row, "thumb"))
+            for row in reversed(enriched_acts["upcoming"]):
+                trim_targets.append((row, "thumb"))
+            for row, key in trim_targets:
+                if row.get(key):
+                    row[key] = ""
+                    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= max_json_bytes:
+                        break
+        return result
 
     def calendar_media_batch(
         self,
@@ -1204,16 +1436,19 @@ class ArkService:
                 "missing": [str(x or "").strip() for x in files if str(x or "").strip()][:max_count],
             }
 
-        req: List[str] = []
+        req: List[Tuple[str, str]] = []
+        seen_norm: set[str] = set()
         for raw in files:
             name = str(raw or "").strip()
+            if not name or len(name) > 260:
+                continue
             norm = self.store._normalize_filename(name)
             if not norm or len(norm) > 200 or "/" in norm or "\\" in norm or ".." in norm:
                 continue
-            if norm not in allowed_norm:
+            if norm not in allowed_norm or norm in seen_norm:
                 continue
-            if name not in req:
-                req.append(name)
+            seen_norm.add(norm)
+            req.append((name, norm))
             if len(req) >= max_count:
                 break
 
@@ -1222,8 +1457,8 @@ class ArkService:
 
         # 使用独立 WebUI 预取池确保请求的原图已在本地 posters/ 缓存就绪（严格限时 6.5s，超时取消未开始任务）
         futs = []
-        for fn in req:
-            fut = self._webui_submit(self.store.poster, fn)
+        for _raw_fn, norm_fn in req:
+            fut = self._webui_submit(self.store.poster, norm_fn)
             if fut is not None:
                 futs.append(fut)
         if futs:
@@ -1256,11 +1491,11 @@ class ArkService:
                 (640, 72),
             )
 
-        for idx, fn in enumerate(req):
+        for idx, (fn, norm_fn) in enumerate(req):
             left_n = max(1, len(req) - idx)
             img = None
             try:
-                img = self.store.poster(fn, allow_network=False)
+                img = self.store.poster(norm_fn, allow_network=False)
             except Exception:
                 img = None
             if img is None:
@@ -1321,16 +1556,19 @@ class ArkService:
         )
         res_cal = self.calendar.prune_cache(max_age_days=cal_age_days)
         res_prts = self.prts.prune_cache(max_age_days=30)
+        res_ytl = self.yituliu.prune_cache(keep_sample_size=self.config.sample_size, max_age_days=14)
 
         removed = (
             int(res_assets.get("removed_files", 0))
             + int(res_cal.get("removed_files", 0))
             + int(res_prts.get("removed_files", 0))
+            + int(res_ytl.get("removed_files", 0))
         )
         freed = (
             int(res_assets.get("freed_bytes", 0))
             + int(res_cal.get("freed_bytes", 0))
             + int(res_prts.get("freed_bytes", 0))
+            + int(res_ytl.get("freed_bytes", 0))
         )
         return {
             "removed_files": removed,
@@ -1339,6 +1577,7 @@ class ArkService:
             "assets": res_assets,
             "calendar": res_cal,
             "prts": res_prts,
+            "yituliu": res_ytl,
         }
 
     def calendar_summary(self, snapshot: Optional[Dict[str, Any]] = None) -> str:
@@ -1384,7 +1623,7 @@ class ArkService:
         timeout: float = 12.0,
     ) -> None:
         """并发预热活动横幅、官方卡池原图海报与干员头像，让渲染时都能命中缓存。"""
-        if getattr(self.store, "_closed", False) or timeout <= 0:
+        if self._closed or self._store_is_closed() or timeout <= 0:
             return
         submit_fn = self._webui_submit if webui else self.store.submit
         futs = []
@@ -1435,7 +1674,8 @@ class ArkService:
         try:
             fp_src = {k: v for k, v in snap.items() if k != "now"}
             fp = hashlib.sha1(
-                f"{int(max_width)}:{json.dumps(fp_src, sort_keys=True, ensure_ascii=False)}".encode("utf-8")
+                f"{int(max_width)}:{json.dumps(fp_src, sort_keys=True, ensure_ascii=False)}".encode("utf-8"),
+                usedforsecurity=False,
             ).hexdigest()
         except Exception:
             fp = ""
@@ -1458,18 +1698,60 @@ class ArkService:
         verbose: bool = True,
         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> str:
-        """按数据源并发刷新/预热全部缓存并在末尾自动清理过期资源（可选 ``on_progress`` 回调实时汇报步骤进度）。"""
+        """按数据源并发刷新/预热全部缓存并在末尾自动清理过期资源（带全局互斥与线程级旧缓存归因）。"""
+        if not self._sync_lock.acquire(blocking=False):
+            return "已有数据同步任务正在进行中，已跳过重复执行。"
+        try:
+            return self._sync_unlocked(verbose=verbose, on_progress=on_progress)
+        finally:
+            self._sync_lock.release()
+
+    @staticmethod
+    def _safe_error_summary(exc: Exception) -> str:
+        """面向 WebUI 展示的脱敏报错文案（不透出本地磁盘路径或完整上游 URL）。"""
+        from .net import HttpError as _HttpError
+
+        if isinstance(exc, _HttpError):
+            if exc.status == 408:
+                return "上游请求超时"
+            if exc.status == 413:
+                return "上游响应体积超限"
+            if exc.status == 403:
+                return "请求被拒绝或地址非法"
+            return f"上游服务返回 HTTP {exc.status}"
+        if isinstance(exc, TimeoutError):
+            return "数据源响应超时"
+        if isinstance(exc, OSError):
+            return "本地缓存读写异常"
+        if isinstance(exc, PrtsError):
+            msg = str(exc).split("http", 1)[0].strip()
+            return (msg or "PRTS 接口异常")[:80]
+        return "数据源暂时不可用"
+
+    def _sync_unlocked(
+        self,
+        verbose: bool = True,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> str:
         latest_snap: List[Optional[Dict[str, Any]]] = [None]
         cleanup_note: List[str] = [""]
+        sync_deadline = time.monotonic() + max(0.05, float(self._SYNC_TOTAL_BUDGET))
 
         def _source_stale(src_name: str) -> int:
+            obj: Any = None
             if src_name == "prts":
-                return int(getattr(self.prts, "_stale_hits", 0))
-            if src_name == "penguin":
-                return int(getattr(self._penguin, "_stale_hits", 0)) if self._penguin is not None else 0
-            if src_name == "yituliu":
-                return int(getattr(self._yituliu, "_stale_hits", 0)) if self._yituliu is not None else 0
-            return 0
+                obj = self.prts
+            elif src_name == "penguin":
+                obj = self._penguin
+            elif src_name == "yituliu":
+                obj = self._yituliu
+            if obj is None:
+                return 0
+            # 优先使用线程级计数，避免并发步骤之间与群聊查询互相污染
+            fn = getattr(obj, "thread_stale_hits", None)
+            if callable(fn):
+                return int(fn())
+            return int(getattr(obj, "_stale_hits", 0))
 
         def _calendar_sync() -> None:
             snap = self.calendar.snapshot(refresh=True)
@@ -1490,11 +1772,11 @@ class ArkService:
             (0, "PRTS 干员索引", "prts", lambda: self.prts.all_chars(refresh=True)),
             (1, "PRTS 敌人索引", "prts", lambda: self.prts.all_enemies(refresh=True)),
             (2, "PRTS 材料索引", "prts", lambda: self.prts.item_index(refresh=True)),
-            (3, "一图流 关卡表", "yituliu", lambda: self.yituliu.stages(refresh=True)),
-            (4, "一图流 材料估值", "yituliu", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True)),
-            (5, "企鹅物流 关卡表", "penguin", lambda: self.penguin.stages(refresh=True)),
-            (6, "企鹅物流 掉落矩阵", "penguin", lambda: self.penguin.matrix(refresh=True)),
-            (7, "企鹅物流 物品表", "penguin", lambda: self.penguin.items(refresh=True)),
+            (3, "一图流 关卡表", "yituliu", lambda: self.yituliu.stages(refresh=True, deadline=sync_deadline)),
+            (4, "一图流 材料估值", "yituliu", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True, deadline=sync_deadline)),
+            (5, "企鹅物流 关卡表", "penguin", lambda: self.penguin.stages(refresh=True, deadline=sync_deadline)),
+            (6, "企鹅物流 掉落矩阵", "penguin", lambda: self.penguin.matrix(refresh=True, deadline=sync_deadline)),
+            (7, "企鹅物流 物品表", "penguin", lambda: self.penguin.items(refresh=True, deadline=sync_deadline)),
             (8, "公开招募 数据表", "prts", lambda: self.recruit.pool(refresh=True)),
             (9, "版本日历与原图海报", "prts", _calendar_sync),
         ]
@@ -1522,6 +1804,8 @@ class ArkService:
 
         def _exec_one(order_idx: int, label: str, src_name: str, fn: Callable[[], Any]) -> None:
             with prog_lock:
+                if order_idx in step_records:
+                    return
                 cur_step = min(total_steps, done_count[0] + 1)
             emit(cur_step, label, "running")
             t0 = time.time()
@@ -1530,7 +1814,12 @@ class ArkService:
                 fn()
                 elapsed = time.time() - t0
                 extra = f" · {cleanup_note[0]}" if label == "清理过期缓存资源" and cleanup_note[0] else ""
-                if src_name and _source_stale(src_name) > stale_before:
+                cal_stale = (
+                    order_idx == 9
+                    and isinstance(latest_snap[0], dict)
+                    and bool(latest_snap[0].get("stale") or latest_snap[0].get("partial"))
+                )
+                if (src_name and _source_stale(src_name) > stale_before) or cal_stale:
                     line = f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）"
                     rec: Dict[str, Any] = {"label": label, "status": "warn", "elapsed": round(elapsed, 1)}
                 else:
@@ -1540,9 +1829,13 @@ class ArkService:
                         rec["detail"] = cleanup_note[0]
             except Exception as exc:  # 单步失败不影响其它源
                 elapsed = time.time() - t0
-                line = f"✗ {label}：{exc}"
-                rec = {"label": label, "status": "error", "elapsed": round(elapsed, 1), "error": str(exc)[:120]}
+                _LOG.warning("数据同步步骤失败（%s）：%s", label, exc)
+                safe_err = self._safe_error_summary(exc)
+                line = f"✗ {label}：{safe_err}"
+                rec = {"label": label, "status": "error", "elapsed": round(elapsed, 1), "error": safe_err}
             with prog_lock:
+                if order_idx in step_records:
+                    return
                 step_lines[order_idx] = line
                 step_records[order_idx] = rec
                 done_count[0] += 1
@@ -1551,12 +1844,15 @@ class ArkService:
 
         def _run_lane(items: Sequence[Tuple[int, str, str, Callable[[], Any]]]) -> None:
             for it in items:
+                if time.monotonic() >= sync_deadline:
+                    break
                 _exec_one(*it)
 
         prts_lane = [parallel_steps[0], parallel_steps[1], parallel_steps[2], parallel_steps[8]]
         yituliu_lane = [parallel_steps[3], parallel_steps[4]]
-        # 企鹅 3 个接口彼此独立且最慢，各自并发以最大化缩短冷启动总耗时
-        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="ark-sync") as pool:
+        # 企鹅 3 个接口彼此独立且最慢，各自并发并受全局预算约束，超时不阻塞释放 _sync_lock
+        pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ark-sync")
+        try:
             futs = [
                 pool.submit(_run_lane, prts_lane),
                 pool.submit(_run_lane, yituliu_lane),
@@ -1565,7 +1861,23 @@ class ArkService:
                 pool.submit(_exec_one, *parallel_steps[7]),
                 pool.submit(_exec_one, *parallel_steps[9]),
             ]
-            _futures_wait(futs)
+            wait_s = max(0.05, sync_deadline - time.monotonic())
+            _done, pending = _futures_wait(futs, timeout=wait_s)
+            for fut in pending:
+                fut.cancel()
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+
+        # 未在总预算内结束的步骤统一标记超时降级，避免报告缺项或死锁
+        for order_idx, label, _src, _fn in parallel_steps:
+            with prog_lock:
+                if order_idx not in step_records:
+                    step_lines[order_idx] = f"⚠ {label}（同步预算超时，已降级保留旧缓存）"
+                    step_records[order_idx] = {"label": label, "status": "warn", "elapsed": round(float(self._SYNC_TOTAL_BUDGET), 1)}
+                    done_count[0] += 1
 
         _exec_one(len(parallel_steps), "清理过期缓存资源", "", _cleanup_step)
 

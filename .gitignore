@@ -18,7 +18,8 @@ __pycache__/
 /config_back/
 *.local.toml
 
-# ---- 调试产物（截图/对照图，跑脚本可重新生成） ----
+# ---- 调试与审计产物（截图/对照图/本地审计报告） ----
+/AUDIT*.md
 /tools/_*.png
 /tools/_*.jpg
 /tools/demo_*.png

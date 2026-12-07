@@ -29,7 +29,7 @@
   --title: #131926;
   --text: #273041;
   --text-dim: #5e6a7e;
-  --text-faint: #8a95a8;
+  --text-faint: #5c687c;
 
   --accent: #0ea5e9;
   --accent-strong: #0284c7;
@@ -84,7 +84,7 @@
   --title: #f1f5f9;
   --text: #dce4f0;
   --text-dim: #9aa7bd;
-  --text-faint: #6f7e98;
+  --text-faint: #8fa0bc;
 
   --accent: #38bdf8;
   --accent-strong: #0ea5e9;
@@ -1886,10 +1886,25 @@ body {
     min-height: 0;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .live-dot.busy,
+  .spin,
+  .pd-bar-fill.indeterminate,
+  .modal {
+    animation: none !important;
+  }
+}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="wrap" id="mainWrap">
   <header class="hero">
     <div class="hero-wm">PRTS // OPERATION CALENDAR</div>
     <div class="hero-left">
@@ -1907,19 +1922,19 @@ body {
       </div>
     </div>
     <div class="hero-stats">
-      <div class="stat-box" data-jump="acts" title="查看进行中活动">
+      <div class="stat-box" data-jump="acts" role="button" tabindex="0" title="查看进行中活动">
         <div class="stat-num c-good" id="stCur">-</div>
         <div class="stat-lab">进行中活动</div>
       </div>
-      <div class="stat-box" data-jump="banners" title="查看当前寻访卡池">
+      <div class="stat-box" data-jump="banners" role="button" tabindex="0" title="查看当前寻访卡池">
         <div class="stat-num c-gold" id="stBan">-</div>
         <div class="stat-lab">当前寻访池</div>
       </div>
-      <div class="stat-box" data-jump="acts" title="查看即将开启">
+      <div class="stat-box" data-jump="acts" role="button" tabindex="0" title="查看即将开启">
         <div class="stat-num c-blue" id="stUp">-</div>
         <div class="stat-lab">即将开启</div>
       </div>
-      <div class="stat-box" data-jump="perm" title="查看常驻玩法与近期更新">
+      <div class="stat-box" data-jump="perm" role="button" tabindex="0" title="查看常驻玩法与近期更新">
         <div class="stat-num c-purple" id="stPerm">-</div>
         <div class="stat-lab" id="stPermLab">常驻玩法</div>
       </div>
@@ -1927,13 +1942,13 @@ body {
   </header>
 
   <div class="toolbar">
-    <div class="tabs" id="tabBar">
-      <button class="tab active" data-tab="all">全部总览</button>
-      <button class="tab" data-tab="banners">寻访卡池 <span class="tab-cnt" id="cntBanners">0</span></button>
-      <button class="tab" data-tab="acts">版本活动 <span class="tab-cnt" id="cntActs">0</span></button>
-      <button class="tab" data-tab="perm">常驻玩法 <span class="tab-cnt" id="cntPerm">0</span></button>
-      <button class="tab" data-tab="phases">内容节点 <span class="tab-cnt" id="cntPhases">0</span></button>
-      <button class="tab" data-tab="archive">往期归档 <span class="tab-cnt" id="cntArchive">0</span></button>
+    <div class="tabs" id="tabBar" role="tablist" aria-label="版本日历分页">
+      <button type="button" id="tab-all" role="tab" aria-selected="true" aria-controls="content" tabindex="0" class="tab active" data-tab="all">全部总览</button>
+      <button type="button" id="tab-banners" role="tab" aria-selected="false" aria-controls="content" tabindex="-1" class="tab" data-tab="banners">寻访卡池 <span class="tab-cnt" id="cntBanners">0</span></button>
+      <button type="button" id="tab-acts" role="tab" aria-selected="false" aria-controls="content" tabindex="-1" class="tab" data-tab="acts">版本活动 <span class="tab-cnt" id="cntActs">0</span></button>
+      <button type="button" id="tab-perm" role="tab" aria-selected="false" aria-controls="content" tabindex="-1" class="tab" data-tab="perm">常驻玩法 <span class="tab-cnt" id="cntPerm">0</span></button>
+      <button type="button" id="tab-phases" role="tab" aria-selected="false" aria-controls="content" tabindex="-1" class="tab" data-tab="phases">内容节点 <span class="tab-cnt" id="cntPhases">0</span></button>
+      <button type="button" id="tab-archive" role="tab" aria-selected="false" aria-controls="content" tabindex="-1" class="tab" data-tab="archive">往期归档 <span class="tab-cnt" id="cntArchive">0</span></button>
     </div>
     <div class="actions-bar">
       <button class="btn" id="btnRefresh" type="button" title="从 PRTS 重新抓取最新活动、卡池海报与更新节点">
@@ -1964,9 +1979,9 @@ body {
     <div class="pd-chips" id="pdChips"></div>
   </div>
 
-  <div class="banner-err" id="errBox"></div>
+  <div class="banner-err" id="errBox" role="alert" aria-live="polite"></div>
 
-  <main id="content">
+  <main id="content" role="tabpanel" aria-labelledby="tab-all">
     <div class="empty-box">正在读取 PRTS 版本日历与官方卡池海报…</div>
   </main>
 
@@ -1978,7 +1993,7 @@ body {
 
 <div class="modal-mask" id="modalMask" aria-hidden="true">
   <div class="modal-stage" id="modalStage">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal" id="modalDialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head">
         <div class="modal-head-left">
           <div class="modal-title" id="modalTitle">详情</div>
@@ -1991,7 +2006,7 @@ body {
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 (function () {
@@ -2028,8 +2043,58 @@ body {
   var silentFailCount = 0;
   var hostViewport = null;
   var hostThemePinned = false;
+  var pluginDisabled = false;
+  var pollStep = 0;
+  var POLL_DELAYS = [1500, 2500, 4000, 5000];
   var CALL_HOST_TIMEOUT_MS = 12000;
   var MODAL_HD_MAX_RETRY = 40;
+  var lastRenderKey = "";
+  var lastRenderTab = "";
+  var lastRenderDaily = false;
+  var SAFE_IMG_RE = /^(?:data:image\/(?:webp|png|jpeg|gif);base64,[A-Za-z0-9+/=\s]+|blob:[^\s"'<>]+)$/i;
+
+  function hasOwn(obj, key) {
+    return !!(obj && Object.prototype.hasOwnProperty.call(obj, key));
+  }
+
+  function getOwn(obj, key) {
+    return hasOwn(obj, key) ? obj[key] : undefined;
+  }
+
+  function safeImgUrl(url) {
+    var s = typeof url === "string" ? url.trim() : "";
+    return s && SAFE_IMG_RE.test(s) ? s : "";
+  }
+
+  function computeRenderKey(data) {
+    if (!data || typeof data !== "object") return "";
+    try {
+      return JSON.stringify({
+        updated: data.updated || "",
+        loading: !!data.loading,
+        degraded: !!data.degraded,
+        stale: !!data.stale,
+        partial: !!data.partial,
+        stale_reasons: data.stale_reasons || [],
+        activities: data.activities || null,
+        banners: data.banners || null,
+        permanent: data.permanent || null,
+        permanent_recent: data.permanent_recent || null,
+        permanent_regular: data.permanent_regular || null,
+        phases: data.phases || null,
+        daily_resources: data.daily_resources || null,
+        avatars: data.avatars || null,
+        retention: data.retention || null,
+        stats: data.stats || null
+      });
+    } catch (_e) {
+      return String(data.updated || "") + ":" + String(Date.now());
+    }
+  }
+
+  function normStatus(st) {
+    return (st === "upcoming" || st === "ended") ? st : "current";
+  }
 
   function applyTheme(mode) {
     var root = document.documentElement;
@@ -2099,6 +2164,7 @@ body {
   }
 
   function putHdCache(kind, key, url) {
+    url = safeImgUrl(url);
     if (!key || !url) return;
     var cache = kind === "modal" ? hdModalCache : hdCardCache;
     var order = kind === "modal" ? hdModalOrder : hdCardOrder;
@@ -2163,7 +2229,7 @@ body {
   }
 
   function kindShort(k) {
-    return KIND_SHORT[k] || k || "活动";
+    return (hasOwn(KIND_SHORT, k) ? KIND_SHORT[k] : "") || k || "活动";
   }
 
   function seriesClass(series, section) {
@@ -2210,13 +2276,13 @@ body {
     var dot = document.getElementById("liveDot");
 
     var refBusy = refreshRunning || loadingCal;
-    btnRef.disabled = refBusy;
+    btnRef.disabled = refBusy || pluginDisabled;
     refIcon.className = "btn-icon" + (refBusy ? " spin" : "");
-    refLab.textContent = refreshRunning ? "后台刷新中…" : (loadingCal ? "加载中…" : "强制刷新");
+    refLab.textContent = pluginDisabled ? "已停用" : (refreshRunning ? "后台刷新中…" : (loadingCal ? "加载中…" : "强制刷新"));
 
-    btnSyn.disabled = syncRunning;
+    btnSyn.disabled = syncRunning || pluginDisabled;
     synIcon.className = "btn-icon" + (syncRunning ? " spin" : "");
-    synLab.textContent = syncRunning ? "同步进行中…" : "同步数据";
+    synLab.textContent = pluginDisabled ? "已停用" : (syncRunning ? "同步进行中…" : "同步数据");
 
     dot.className = "live-dot" + (refBusy || syncRunning ? " busy" : "");
   }
@@ -2307,7 +2373,7 @@ body {
   /* ── 卡片渲染：官方卡池海报（PRTS 风格） ──────────────────── */
   function getAvatar(name) {
     var map = (state && state.avatars) || {};
-    return map[name] || "";
+    return safeImgUrl(getOwn(map, name));
   }
 
   function renderOpChip(op, tier, kernel) {
@@ -2401,7 +2467,7 @@ body {
     var idx = modalItems.length;
     modalItems.push({ type: "banner", item: item });
 
-    var status = item.status || "current";
+    var status = normStatus(item.status);
     var left = item.left || "";
     var urgent = status === "current" && isUrgent(left);
     var cdCls = urgent ? "cd-urgent" : ("cd-" + status);
@@ -2411,8 +2477,10 @@ body {
     var title = item.display_name || item.calendar_name || item.name || "—";
 
     var fn = String(item.image || "").trim();
-    var posterTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
-    var posterSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.banner_img || "";
+    var modalHit = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
+    var cardHit = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
+    var posterTier = modalHit ? 2 : (cardHit ? 1 : 0);
+    var posterSrc = modalHit || cardHit || safeImgUrl(item.banner_img);
     var posterHtml = posterSrc
       ? '<img class="banner-poster-img" data-poster-file="' + esc(fn) + '" data-poster-tier="' + posterTier + '" src="' + esc(posterSrc) + '" alt="' + esc(title) + '" />'
       : '<div class="banner-poster-fallback" data-poster-box="' + esc(fn) + '" data-poster-cls="banner-poster-img"><div class="fb-series">' + esc(series) + '</div><div class="fb-name">' + esc(item.calendar_name || item.name || "寻访卡池") + "</div></div>";
@@ -2543,7 +2611,7 @@ body {
     var idx = modalItems.length;
     modalItems.push({ type: "activity", item: item, perm: !!opts.perm });
 
-    var status = item.status || "current";
+    var status = normStatus(item.status);
     var left = item.left || "";
     if (opts.perm) {
       left = permBadgeText(item, opts.permMode || "regular");
@@ -2555,8 +2623,10 @@ body {
     var pct = (!opts.perm && typeof item.progress === "number") ? Math.max(0, Math.min(100, item.progress)) : null;
 
     var fn = String(item.image || "").trim();
-    var mediaTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
-    var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+    var modalHit = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
+    var cardHit = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
+    var mediaTier = modalHit ? 2 : (cardHit ? 1 : 0);
+    var mediaSrc = modalHit || cardHit || safeImgUrl(item.thumb);
     var media = mediaSrc
       ? '<img data-poster-file="' + esc(fn) + '" data-poster-tier="' + mediaTier + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
       : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
@@ -2564,7 +2634,8 @@ body {
     var spanLine = "";
     var extraHtml = "";
     if (opts.perm) {
-      var updDate = item.updated ? item.updated.slice(0, 10) : "";
+      var updRaw = item.updated != null ? String(item.updated) : "";
+      var updDate = updRaw ? updRaw.slice(0, 10) : "";
       var permSpanText = opts.permMode === "recent"
         ? ("更新于 " + updDate)
         : ("周期：" + (item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""));
@@ -2608,7 +2679,7 @@ body {
     var idx = modalItems.length;
     modalItems.push({ type: "activity", item: item, perm: !!opts.perm });
 
-    var status = item.status || "current";
+    var status = normStatus(item.status);
     var left = item.left || "";
     if (opts.perm) {
       left = permBadgeText(item, opts.permMode || "regular");
@@ -2619,17 +2690,21 @@ body {
       : (urgent ? "cd-urgent" : ("cd-" + status));
 
     var fn = String(item.image || "").trim();
-    var mediaTier = fn ? (hdModalCache[fn] ? 2 : (hdCardCache[fn] ? 1 : 0)) : 0;
-    var mediaSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+    var modalHit = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
+    var cardHit = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
+    var mediaTier = modalHit ? 2 : (cardHit ? 1 : 0);
+    var mediaSrc = modalHit || cardHit || safeImgUrl(item.thumb);
     var media = mediaSrc
       ? '<img data-poster-file="' + esc(fn) + '" data-poster-tier="' + mediaTier + '" src="' + esc(mediaSrc) + '" alt="' + esc(item.name || "") + '" />'
       : '<div class="act-media-empty" data-poster-box="' + esc(fn) + '" data-poster-cls="">' + esc(kindShort(item.kind)) + "</div>";
 
     var metaHtml = "";
     if (opts.perm) {
-      var updDate = item.updated ? item.updated.slice(0, 10) : "";
+      var updRaw2 = item.updated != null ? String(item.updated) : "";
+      var updDate = updRaw2 ? updRaw2.slice(0, 10) : "";
+      var updShort = updRaw2.length > 5 ? updRaw2.slice(5) : (updRaw2 || "近期");
       var line = opts.permMode === "recent"
-        ? ("更新于 " + (item.updated ? item.updated.slice(5) : "近期"))
+        ? ("更新于 " + updShort)
         : ((item.span || "长期常驻") + (updDate ? (" · 上次更新 " + updDate) : ""));
       metaHtml = '<div class="act-span">' + esc(line) +
         (item.new_season ? ' <span class="pill pill-good" style="margin-left:6px">新主题</span>' : "") + "</div>";
@@ -2713,9 +2788,9 @@ body {
     "</section>";
   }
 
-  function render() {
+  function render(opts) {
     if (!state) return;
-    modalItems = [];
+    opts = opts || {};
 
     var acts = state.activities || {};
     var bans = state.banners || {};
@@ -2750,11 +2825,33 @@ body {
     document.getElementById("cntArchive").textContent = endActs.length + endBans.length;
 
     var upd = state.updated || (state.loading ? "后台首次拉取中…" : "未知");
-    document.getElementById("updatedText").textContent = state.updated ? ("日历快照 " + upd) : upd;
-    document.getElementById("footerStamp").textContent = state.updated ? ("快照时间 " + upd) : "等待数据…";
+    var isStaleOrPartial = !!(state && (state.stale || state.partial) && !state.degraded);
+    var staleTag = state && state.stale ? "（沿用缓存，可能过期）" : (state && state.partial ? "（部分模块沿用缓存）" : "");
+    document.getElementById("updatedText").textContent = state.updated ? ("日历快照 " + upd + staleTag) : upd;
+    var reasonsTxt = (isStaleOrPartial && Array.isArray(state.stale_reasons) && state.stale_reasons.length)
+      ? (" · " + state.stale_reasons.slice(0, 2).join("，"))
+      : "";
+    document.getElementById("footerStamp").textContent = state.updated
+      ? ("快照时间 " + upd + staleTag + reasonsTxt)
+      : "等待数据…";
     if (state.last_sync_ago) {
       document.getElementById("lastSyncText").textContent = "全量同步：" + state.last_sync_ago;
     }
+
+    var nextKey = computeRenderKey(state);
+    if (
+      opts.skipIfUnchanged &&
+      nextKey &&
+      nextKey === lastRenderKey &&
+      currentTab === lastRenderTab &&
+      showAllDaily === lastRenderDaily
+    ) {
+      return;
+    }
+    lastRenderKey = nextKey;
+    lastRenderTab = currentTab;
+    lastRenderDaily = showAllDaily;
+    modalItems = [];
 
     if (state.loading && !curActs.length && !curBans.length) {
       document.getElementById("content").innerHTML =
@@ -2980,9 +3077,11 @@ body {
       document.getElementById("modalTitle").textContent = item.display_name || item.calendar_name || item.name || "卡池详情";
       document.getElementById("modalSubtitle").textContent = series + (item.span ? (" · " + item.span) : "");
 
-      var bSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.banner_img || "";
+      var bModal = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
+      var bCard = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
+      var bSrc = bModal || bCard || safeImgUrl(item.banner_img);
       if (bSrc) {
-        var bNeedHd = !!(fn && !hdModalCache[fn] && window.maibot);
+        var bNeedHd = !!(fn && !bModal && window.maibot);
         parts.push(
           '<div class="modal-poster-wrap">' +
             '<img class="modal-img" id="modalPosterImg" src="' + esc(bSrc) + '" alt="" />' +
@@ -2991,7 +3090,7 @@ body {
         );
       }
 
-      var status = item.status || "current";
+      var status = normStatus(item.status);
       var urgent = status === "current" && isUrgent(item.left);
       parts.push(
         '<div class="modal-meta-row">' +
@@ -3024,9 +3123,11 @@ body {
       document.getElementById("modalSubtitle").textContent =
         kindShort(item.kind) + (item.span ? (" · " + item.span) : "");
 
-      var aSrc = (fn && (hdModalCache[fn] || hdCardCache[fn])) || item.thumb || "";
+      var aModal = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
+      var aCard = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
+      var aSrc = aModal || aCard || safeImgUrl(item.thumb);
       if (aSrc) {
-        var aNeedHd = !!(fn && !hdModalCache[fn] && window.maibot);
+        var aNeedHd = !!(fn && !aModal && window.maibot);
         parts.push(
           '<div class="modal-poster-wrap">' +
             '<img class="modal-img" id="modalPosterImg" src="' + esc(aSrc) + '" alt="" />' +
@@ -3035,7 +3136,7 @@ body {
         );
       }
 
-      var actStatus = item.status || "current";
+      var actStatus = normStatus(item.status);
       var actUrgent = !entry.perm && actStatus === "current" && isUrgent(item.left);
       parts.push(
         '<div class="modal-meta-row">' +
@@ -3058,21 +3159,44 @@ body {
 
     document.getElementById("modalBody").innerHTML = parts.join("");
     syncModalViewport(activeTriggerEl);
+    var wrap = document.getElementById("mainWrap");
+    if (wrap) {
+      wrap.inert = true;
+      wrap.setAttribute("aria-hidden", "true");
+    }
     var mask = document.getElementById("modalMask");
     mask.classList.add("open");
     mask.setAttribute("aria-hidden", "false");
+    var closeBtn = document.getElementById("modalClose");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      try { closeBtn.focus(); } catch (_fe) {}
+    }
 
-    if (fn && !hdModalCache[fn] && window.maibot && !window.__ARK_PREVIEW_DATA__) {
+    if (fn && !hasOwn(hdModalCache, fn) && window.maibot && !window.__ARK_PREVIEW_DATA__) {
       upgradeModalPoster(fn);
     }
   }
 
   function closeModal() {
     var mask = document.getElementById("modalMask");
+    if (!mask || !mask.classList.contains("open")) return;
     mask.classList.remove("open");
     mask.setAttribute("aria-hidden", "true");
+    var wrap = document.getElementById("mainWrap");
+    if (wrap) {
+      wrap.inert = false;
+      if (typeof wrap.removeAttribute === "function") {
+        wrap.removeAttribute("aria-hidden");
+      } else {
+        wrap.setAttribute("aria-hidden", "false");
+      }
+    }
+    var restoreEl = activeTriggerEl;
     activeTriggerEl = null;
     activeModalFile = "";
+    if (restoreEl && restoreEl.isConnected && typeof restoreEl.focus === "function") {
+      try { restoreEl.focus(); } catch (_fe) {}
+    }
   }
 
   /* ── 两段式渐进高清原图替换（每批 2 张，严格串行绝不撞 429） ─── */
@@ -3084,7 +3208,7 @@ body {
       if (!list) return;
       for (var i = 0; i < list.length; i++) {
         var fn = String((list[i] && list[i].image) || "").trim();
-        if (fn && !seen[fn]) {
+        if (fn && !hasOwn(seen, fn)) {
           seen[fn] = true;
           ordered.push(fn);
         }
@@ -3126,15 +3250,21 @@ body {
   var HD_MAX_RETRY = 3;
   var HD_RETRY_BACKOFF = [5000, 15000, 45000];
 
+  function isTransientHdError(err) {
+    var msg = String((err && err.message) || err || "");
+    return /繁忙|超时|429|timeout|busy|rate.?limit/i.test(msg);
+  }
+
   function markHdFailed(fn) {
     if (!fn) return;
-    var prev = hdFailed[fn];
+    var prev = getOwn(hdFailed, fn);
     var count = (prev && prev.count ? prev.count : 0) + 1;
     var waitMs = HD_RETRY_BACKOFF[Math.min(count - 1, HD_RETRY_BACKOFF.length - 1)];
     hdFailed[fn] = { count: count, nextAt: Date.now() + waitMs };
   }
 
   function applyPosterToDom(fn, url, tier) {
+    url = safeImgUrl(url);
     if (!fn || !url) return;
     var nextTier = typeof tier === "number" ? tier : 1;
     document.querySelectorAll("img[data-poster-file]").forEach(function (img) {
@@ -3155,13 +3285,16 @@ body {
         img.setAttribute("data-poster-tier", String(nextTier));
         img.src = url;
         img.alt = "";
-        box.parentNode.replaceChild(img, box);
+        if (box.parentNode) {
+          box.parentNode.replaceChild(img, box);
+        }
       }
     });
   }
 
   function scheduleHdUpgrade(delayMs) {
     if (window.__ARK_PREVIEW_DATA__ || !window.maibot) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (hdQueueTimer) {
       clearTimeout(hdQueueTimer);
       hdQueueTimer = null;
@@ -3172,6 +3305,7 @@ body {
   function runHdUpgradeStep() {
     hdQueueTimer = null;
     if (hdQueueBusy || !state || !window.maibot) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     // 正在刷新/全量同步或已有请求在途时礼让，确保绝不超过宿主 2 并发限额
     if (inflight >= 1 || loadingCal || refreshRunning || syncRunning) {
       scheduleHdUpgrade(450);
@@ -3183,8 +3317,8 @@ body {
     var minRetryWait = Infinity;
     for (var i = 0; i < all.length; i++) {
       var fn = all[i];
-      if (hdCardCache[fn] || hdModalCache[fn]) continue;
-      var failInfo = hdFailed[fn];
+      if (hasOwn(hdCardCache, fn) || hasOwn(hdModalCache, fn)) continue;
+      var failInfo = getOwn(hdFailed, fn);
       if (failInfo) {
         if (failInfo.count >= HD_MAX_RETRY) continue;
         if (nowMs < failInfo.nextAt) {
@@ -3203,17 +3337,21 @@ body {
     }
 
     hdQueueBusy = true;
+    var nextDelay = 80;
     callHost("query", "media", { files: todo.join("\n"), mode: "card" }).then(function (res) {
       var items = (res && res.items) || {};
       var got = 0;
       for (var k in items) {
-        if (Object.prototype.hasOwnProperty.call(items, k) && items[k]) {
-          delete hdFailed[k];
-          got += 1;
-          // 弹窗已拿到 1560px 原图时只升不降，绝不用 1040px card 图覆盖
-          if (hdModalCache[k]) continue;
-          putHdCache("card", k, items[k]);
-          applyPosterToDom(k, items[k], 1);
+        if (hasOwn(items, k)) {
+          var cleanUrl = safeImgUrl(items[k]);
+          if (cleanUrl) {
+            delete hdFailed[k];
+            got += 1;
+            // 弹窗已拿到 1560px 原图时只升不降，绝不用 1040px card 图覆盖
+            if (hasOwn(hdModalCache, k)) continue;
+            putHdCache("card", k, cleanUrl);
+            applyPosterToDom(k, cleanUrl, 1);
+          }
         }
       }
       var miss = (res && res.missing) || [];
@@ -3224,24 +3362,29 @@ body {
       }
       if (!got) {
         for (var m = 0; m < todo.length; m++) {
-          if (!marked[todo[m]]) {
+          if (!hasOwn(marked, todo[m])) {
             markHdFailed(todo[m]);
           }
         }
       }
-    }).catch(function () {
-      for (var m = 0; m < todo.length; m++) {
-        markHdFailed(todo[m]);
+    }).catch(function (err) {
+      if (isTransientHdError(err)) {
+        // 宿主限流/繁忙/超时为瞬时抖动，延迟退避重试，不消耗单图 HD_MAX_RETRY 配额
+        nextDelay = 1200;
+      } else {
+        for (var m = 0; m < todo.length; m++) {
+          markHdFailed(todo[m]);
+        }
       }
     }).then(function () {
       hdQueueBusy = false;
-      scheduleHdUpgrade(80);
+      scheduleHdUpgrade(nextDelay);
     });
   }
 
   function upgradeModalPoster(fn, attempt) {
     attempt = attempt || 0;
-    if (!fn || hdModalCache[fn] || !window.maibot) return;
+    if (!fn || hasOwn(hdModalCache, fn) || !window.maibot) return;
     if (inflight >= 2) {
       if (attempt >= MODAL_HD_MAX_RETRY) {
         if (activeModalFile === fn) {
@@ -3256,7 +3399,8 @@ body {
       return;
     }
     callHost("query", "media", { files: fn, mode: "modal" }).then(function (res) {
-      var url = res && res.items && res.items[fn];
+      var rawUrl = (res && res.items && hasOwn(res.items, fn)) ? res.items[fn] : "";
+      var url = safeImgUrl(rawUrl);
       if (url) {
         delete hdFailed[fn];
         putHdCache("modal", fn, url);
@@ -3340,6 +3484,17 @@ body {
   function applyStatus(status, opts) {
     opts = opts || {};
     if (!status) return;
+    if (status.enabled === false) {
+      pluginDisabled = true;
+      refreshRunning = false;
+      syncRunning = false;
+      updateActionButtons();
+      setError("明日方舟插件当前已停用，可在插件管理面板重新启用。");
+      return;
+    } else if (status.enabled === true && pluginDisabled) {
+      pluginDisabled = false;
+      setError("");
+    }
     if (status.last_sync_ago) {
       document.getElementById("lastSyncText").textContent = "全量同步：" + status.last_sync_ago;
     }
@@ -3358,6 +3513,7 @@ body {
 
     // 后台刷新或同步刚刚完成 → 清空海报失败退避并拉取最新日历（若本次正由 loadCalendar 拿到新快照则不再二次重拉）
     if (wasRef && !refreshRunning) {
+      pollStep = 0;
       if (ref.state === "error") {
         showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
       } else {
@@ -3367,6 +3523,7 @@ body {
       }
     }
     if (wasSyn && !syncRunning) {
+      pollStep = 0;
       if (syn.state === "error") {
         showToast("全量同步失败：" + (syn.error || "请稍后再试"), "error");
       } else if (syn.state === "warn") {
@@ -3386,20 +3543,24 @@ body {
   }
 
   function schedulePoll() {
-    if (pollTimer) return;
+    if (pollTimer || pluginDisabled) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    var delay = POLL_DELAYS[Math.min(pollStep, POLL_DELAYS.length - 1)] || 1500;
     pollTimer = setTimeout(function () {
       pollTimer = null;
-      if (!refreshRunning && !syncRunning) return;
+      if ((!refreshRunning && !syncRunning) || pluginDisabled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (inflight >= 1) {
         schedulePoll();
         return;
       }
+      pollStep = Math.min(pollStep + 1, POLL_DELAYS.length - 1);
       callHost("query", "sync_status", {}).then(function (status) {
         applyStatus(status);
       }).catch(function () {
         if (refreshRunning || syncRunning) schedulePoll();
       });
-    }, 1500);
+    }, delay);
   }
 
   function loadCalendar(silent) {
@@ -3425,6 +3586,18 @@ body {
     var prevUpdated = (state && state.updated) ? String(state.updated) : "";
     callHost("query", "cal", {}).then(function (data) {
       if (reqSeq !== calReqSeq) return;
+      if (data && (data.disabled || data.enabled === false)) {
+        pluginDisabled = true;
+        refreshRunning = false;
+        syncRunning = false;
+        updateActionButtons();
+        setError((data.error || "明日方舟插件当前已停用") + "，可在插件管理面板重新启用。");
+        return;
+      }
+      if (pluginDisabled) {
+        pluginDisabled = false;
+        setError("");
+      }
       var nextUpdated = (data && data.updated) ? String(data.updated) : "";
       var isEmptyLoading = !!(data && data.loading && !nextUpdated);
       if (isEmptyLoading && state && state.updated) {
@@ -3463,7 +3636,7 @@ body {
       if (data && !data.loading && !isDegraded && (!silent || (nextUpdated && nextUpdated !== prevUpdated))) {
         hdFailed = {};
       }
-      render();
+      render({ skipIfUnchanged: !!silent });
       if (isDegraded && !silent) {
         setError("拉取版本日历超时或数据源暂不可用，请稍后点击「强制刷新」重试。");
       }
@@ -3497,17 +3670,33 @@ body {
   }
 
   function triggerForceRefresh() {
-    if (refreshRunning || loadingCal) return;
+    if (refreshRunning || loadingCal || pluginDisabled) return;
     if (inflight >= 2) {
       showToast("当前请求繁忙，请稍候再点强制刷新", "warn");
       return;
     }
     setError("");
+    pollStep = 0;
     refreshRunning = true;
     updateActionButtons();
     renderProgressDrawer({ refresh: { running: true }, sync: {} });
 
     callHost("action", "refresh", {}).then(function (res) {
+      if (res && res.disabled) {
+        pluginDisabled = true;
+        refreshRunning = false;
+        updateActionButtons();
+        document.getElementById("progressDrawer").classList.remove("open");
+        setError((res.error || "明日方舟插件当前已停用") + "，可在插件管理面板重新启用。");
+        return;
+      }
+      if (res && res.cooldown) {
+        refreshRunning = false;
+        updateActionButtons();
+        document.getElementById("progressDrawer").classList.remove("open");
+        showToast(res.error || ("刷新冷却中，请 " + (res.retry_after || 20) + " 秒后再试"), "warn");
+        return;
+      }
       if (res && res.done && res.ok && res.data) {
         var resUpdated = res.data.updated ? String(res.data.updated) : "";
         var resDegraded = !!(res.data.degraded || (!resUpdated && !res.data.loading));
@@ -3547,12 +3736,13 @@ body {
   }
 
   function triggerFullSync() {
-    if (syncRunning) return;
+    if (syncRunning || pluginDisabled) return;
     if (inflight >= 2) {
       showToast("当前请求繁忙，请稍候再点全量同步", "warn");
       return;
     }
     setError("");
+    pollStep = 0;
     syncRunning = true;
     updateActionButtons();
     renderProgressDrawer({
@@ -3561,11 +3751,33 @@ body {
     });
 
     callHost("action", "sync", {}).then(function (res) {
+      if (res && res.disabled) {
+        pluginDisabled = true;
+        syncRunning = false;
+        updateActionButtons();
+        document.getElementById("progressDrawer").classList.remove("open");
+        setError((res.error || "明日方舟插件当前已停用") + "，可在插件管理面板重新启用。");
+        return;
+      }
+      if (res && (res.cooldown || res.ok === false)) {
+        syncRunning = false;
+        updateActionButtons();
+        document.getElementById("progressDrawer").classList.remove("open");
+        showToast(
+          res.error || (res.cooldown ? ("同步冷却中，请 " + (res.retry_after || 60) + " 秒后再试") : "无法启动全量同步"),
+          res.cooldown ? "warn" : "error"
+        );
+        return;
+      }
       applyStatus((res && res.status) || {
         refresh: {},
         sync: { running: true, step: 0, total: 11, label: "后台同步中…", results: [] }
       });
-      showToast("已启动后台全量数据同步，完成后自动刷新页面", "");
+      if (res && res.started === false) {
+        showToast("后台已有数据同步正在进行，已自动接入进度", "warn");
+      } else {
+        showToast("已启动后台全量数据同步，完成后自动刷新页面", "");
+      }
       schedulePoll();
     }).catch(function (err) {
       syncRunning = false;
@@ -3576,23 +3788,62 @@ body {
   }
 
   /* ── 交互事件绑定 ──────────────────────────────────────────── */
-  function switchTab(tab) {
+  function switchTab(tab, focusTab) {
     currentTab = tab;
     document.querySelectorAll("#tabBar .tab").forEach(function (t) {
-      t.classList.toggle("active", t.getAttribute("data-tab") === tab);
+      var active = t.getAttribute("data-tab") === tab;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", active ? "true" : "false");
+      t.setAttribute("tabindex", active ? "0" : "-1");
+      if (focusTab && active && typeof t.focus === "function") {
+        try { t.focus(); } catch (_fe) {}
+      }
     });
+    var panel = document.getElementById("content");
+    if (panel) {
+      panel.setAttribute("aria-labelledby", "tab-" + tab);
+    }
     render();
     scheduleHdUpgrade(80);
   }
 
   document.getElementById("tabBar").addEventListener("click", function (e) {
-    var btn = e.target.closest("[data-tab]");
-    if (btn) switchTab(btn.getAttribute("data-tab"));
+    var btn = e.target && e.target.closest ? e.target.closest("[data-tab]") : null;
+    if (btn) switchTab(btn.getAttribute("data-tab"), false);
+  });
+
+  document.getElementById("tabBar").addEventListener("keydown", function (e) {
+    var key = e && e.key;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    var tabs = Array.prototype.slice.call(document.querySelectorAll("#tabBar .tab"));
+    if (!tabs.length) return;
+    var curIdx = -1;
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute("data-tab") === currentTab) {
+        curIdx = i;
+        break;
+      }
+    }
+    if (curIdx < 0) curIdx = 0;
+    var nextIdx = curIdx;
+    if (key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+    else if (key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (key === "Home") nextIdx = 0;
+    else if (key === "End") nextIdx = tabs.length - 1;
+    if (e.preventDefault) e.preventDefault();
+    var targetTab = tabs[nextIdx] && tabs[nextIdx].getAttribute("data-tab");
+    if (targetTab) switchTab(targetTab, true);
   });
 
   document.querySelectorAll(".stat-box[data-jump]").forEach(function (box) {
     box.addEventListener("click", function () {
       switchTab(box.getAttribute("data-jump"));
+    });
+    box.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        switchTab(box.getAttribute("data-jump"));
+      }
     });
   });
 
@@ -3610,11 +3861,45 @@ body {
     }
   });
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape") closeModal();
+    if (e.key === "Escape") {
+      closeModal();
+      return;
+    }
+    if (e.key === "Tab") {
+      var mask = document.getElementById("modalMask");
+      if (!mask || !mask.classList.contains("open")) return;
+      var dialog = document.getElementById("modalDialog");
+      var focusables = [];
+      if (dialog && typeof dialog.querySelectorAll === "function") {
+        focusables = Array.prototype.slice.call(
+          dialog.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+        );
+      }
+      if (!focusables.length) {
+        var fallbackBtn = document.getElementById("modalClose");
+        if (fallbackBtn) focusables = [fallbackBtn];
+      }
+      if (!focusables.length) return;
+      var firstEl = focusables[0];
+      var lastEl = focusables[focusables.length - 1];
+      var activeEl = document.activeElement;
+      if (e.shiftKey) {
+        if (activeEl === firstEl || focusables.indexOf(activeEl) < 0) {
+          if (e.preventDefault) e.preventDefault();
+          if (typeof lastEl.focus === "function") lastEl.focus();
+        }
+      } else if (activeEl === lastEl || focusables.indexOf(activeEl) < 0) {
+        if (e.preventDefault) e.preventDefault();
+        if (typeof firstEl.focus === "function") firstEl.focus();
+      }
+    }
   });
 
   // 宿主发送主题切换 / 滚动 viewport 消息或窗口尺寸变化时实时同步
+  // 注意：MaiBot 以 sandbox="allow-scripts allow-forms" srcDoc 嵌入（iframe origin 为 "null"），
+  // 因此以 ev.source === window.parent 做来源校验并对视口尺寸做安全钳制。
   window.addEventListener("message", function (ev) {
+    if (window.parent && window.parent !== window && ev && ev.source !== window.parent) return;
     var msg = ev && ev.data;
     if (!msg || typeof msg !== "object") return;
     if (
@@ -3638,8 +3923,9 @@ body {
       var rawH = msg.height != null ? msg.height : msg.viewportHeight;
       var parsedTop = parseFloat(rawTop);
       var parsedH = parseFloat(rawH);
-      if (!isNaN(parsedH) && parsedH > 80) {
-        hostViewport = { top: isNaN(parsedTop) ? 0 : parsedTop, height: parsedH };
+      if (isFinite(parsedH) && parsedH > 80 && parsedH <= 10000) {
+        var clampedTop = isFinite(parsedTop) ? Math.max(-20000, Math.min(100000, parsedTop)) : 0;
+        hostViewport = { top: clampedTop, height: parsedH };
       } else {
         hostViewport = null;
       }
@@ -3648,6 +3934,19 @@ body {
       }
     }
   });
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "hidden" && !pluginDisabled) {
+        if (refreshRunning || syncRunning) {
+          pollStep = 0;
+          schedulePoll();
+        }
+        if (state && !loadingCal) {
+          scheduleHdUpgrade(200);
+        }
+      }
+    });
+  }
   window.addEventListener("resize", function () {
     if (document.getElementById("modalMask").classList.contains("open")) {
       syncModalViewport(activeTriggerEl);
@@ -3673,12 +3972,17 @@ body {
 
   initTheme();
   loadCalendar(false);
-  setInterval(function () {
+  var autoRefreshTimer = setInterval(function () {
     var modalOpen = document.getElementById("modalMask").classList.contains("open");
-    if (!loadingCal && !refreshRunning && !syncRunning && !modalOpen && document.visibilityState !== "hidden") {
+    if (!pluginDisabled && !loadingCal && !refreshRunning && !syncRunning && !modalOpen && document.visibilityState !== "hidden") {
       loadCalendar(true);
     }
   }, 60000);
+  window.addEventListener("beforeunload", function () {
+    clearInterval(autoRefreshTimer);
+    if (pollTimer) clearTimeout(pollTimer);
+    if (hdQueueTimer) clearTimeout(hdQueueTimer);
+  });
 })();
 </script>
 </body>

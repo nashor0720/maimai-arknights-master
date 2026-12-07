@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    print("错误：tools/validate_config.py 需要 Python 3.11+（内置 tomllib 模块）；当前解释器版本为", sys.version.split()[0])
+    raise SystemExit(2)
 
 if len(sys.argv) < 2:
     print("用法: python tools/validate_config.py <插件目录>")
@@ -15,7 +20,11 @@ sys.path.insert(0, str(PLUGIN_DIR))
 
 import plugin  # noqa: E402
 
-from maibot_sdk import config as cfg_mod  # noqa: E402
+try:
+    from maibot_sdk import config as cfg_mod  # noqa: E402
+except ImportError as exc:
+    print(f"错误：未能导入 maibot_sdk（{exc}）。请使用 MaiBot 虚拟环境的 python 并设置 MAIBOT_INSTANCE_DIR 后重试。")
+    raise SystemExit(2)
 
 Model = plugin.ArknightsConfig
 
@@ -27,8 +36,16 @@ print("[plugin]:", defaults["plugin"])
 print("\n== 2. extract_plugin_config_version ==")
 print("version:", cfg_mod.extract_plugin_config_version(defaults))
 
-print("\n== 3. 磁盘上的 config.toml ==")
+print("\n== 3. 磁盘上的配置文件 ==")
 toml_path = PLUGIN_DIR / "config.toml"
+if not toml_path.exists():
+    fallback_toml = PLUGIN_DIR / "config.example.toml"
+    if fallback_toml.exists():
+        print(f"提示：未找到 {toml_path.name}，自动回退校验 {fallback_toml.name}")
+        toml_path = fallback_toml
+    else:
+        print(f"FAIL: 目录下既无 config.toml 也无 config.example.toml：{PLUGIN_DIR}")
+        raise SystemExit(1)
 with toml_path.open("rb") as fh:
     on_disk = tomllib.load(fh)
 print("sections:", list(on_disk))
@@ -52,13 +69,26 @@ except Exception as exc:  # noqa: BLE001
     raise
 
 print("\n== 5. generate_plugin_config_schema ==")
+manifest_path = PLUGIN_DIR / "_manifest.json"
+manifest_data = {}
+if manifest_path.exists():
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+plugin_version = str(manifest_data.get("version") or getattr(plugin, "CONFIG_VERSION", "1.0.0"))
+plugin_name = str(manifest_data.get("name") or "憧憬成为明日方舟糕手")
+plugin_desc = str(manifest_data.get("description") or "")
+author_raw = manifest_data.get("author")
+plugin_author = (
+    str(author_raw.get("name") or "arkmaster")
+    if isinstance(author_raw, dict)
+    else str(author_raw or "arkmaster")
+)
 schema = cfg_mod.generate_plugin_config_schema(
     Model,
     plugin_id=plugin.PLUGIN_ID,
-    plugin_name="憧憬成为明日方舟糕手",
-    plugin_version="1.0.0",
-    plugin_description="",
-    plugin_author="arkmaster",
+    plugin_name=plugin_name,
+    plugin_version=plugin_version,
+    plugin_description=plugin_desc,
+    plugin_author=plugin_author,
 )
 print("schema sections:", list(schema["sections"]))
 bad_labels = []

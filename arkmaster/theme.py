@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections import OrderedDict
 from typing import Dict, Tuple
 
 from PIL import ImageFont
@@ -74,9 +75,14 @@ class FontLibrary:
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     )
 
+    _CACHE_MAX = 128
+
     def __init__(self, extra_dirs: Tuple[str, ...] = ()):
-        self._cache: Dict[Tuple[int, int], ImageFont.FreeTypeFont] = {}
+        self._cache: "OrderedDict[Tuple[int, int], ImageFont.FreeTypeFont]" = OrderedDict()
         self._lock = threading.Lock()
+        self._scan_lock = threading.Lock()
+        self._fallback_scanned = False
+        self._fallback_cjk_path: str | None = None
         self._vf = None
         for d in extra_dirs:
             if not d or not os.path.isdir(d):
@@ -118,50 +124,75 @@ class FontLibrary:
             except OSError:
                 continue
 
+    def _discover_fallback_cjk(self, size: int) -> ImageFont.FreeTypeFont | None:
+        """在缓存锁外按需扫描并记住首个可用系统 CJK 字体路径，避免反复 os.walk 卡住渲染线程。"""
+        with self._scan_lock:
+            if self._fallback_scanned:
+                if self._fallback_cjk_path:
+                    try:
+                        return ImageFont.truetype(self._fallback_cjk_path, size)
+                    except OSError:
+                        self._fallback_cjk_path = None
+                return None
+            seen: set[str] = set()
+            for path in self._iter_fallback_cjk():
+                if path in seen:
+                    continue
+                seen.add(path)
+                try:
+                    font = ImageFont.truetype(path, size)
+                except OSError:
+                    continue
+                self._fallback_cjk_path = path
+                self._fallback_scanned = True
+                return font
+            self._fallback_scanned = True
+            return None
+
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:
         key = (size, weight)
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None:
+                self._cache.move_to_end(key)
                 return hit
 
-            font = None
-            if self._vf:
+        font = None
+        if self._vf:
+            try:
+                font = ImageFont.truetype(self._vf, size)
+                font.set_variation_by_axes([weight])
+            except Exception:
+                font = None
+
+        if font is None:
+            bold = weight >= 600
+            candidates = self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES
+            seen: set[str] = set()
+            for path in candidates:
+                if not path or path in seen or not os.path.exists(path):
+                    continue
+                seen.add(path)
                 try:
-                    font = ImageFont.truetype(self._vf, size)
-                    font.set_variation_by_axes([weight])
-                except Exception:
-                    font = None
-
+                    font = ImageFont.truetype(path, size)
+                    break
+                except OSError:
+                    continue
             if font is None:
-                bold = weight >= 600
-                candidates = self._BOLD_CANDIDATES if bold else self._REGULAR_CANDIDATES
-                seen: set[str] = set()
-                for path in candidates:
-                    if not path or path in seen or not os.path.exists(path):
-                        continue
-                    seen.add(path)
-                    try:
-                        font = ImageFont.truetype(path, size)
-                        break
-                    except OSError:
-                        continue
-                if font is None:
-                    for path in self._iter_fallback_cjk():
-                        if path in seen:
-                            continue
-                        seen.add(path)
-                        try:
-                            font = ImageFont.truetype(path, size)
-                            break
-                        except OSError:
-                            continue
-                if font is None:
-                    # 实在找不到任何可用 CJK 字体：宁可抛明确异常让上层降级为纯文本，
-                    # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
-                    raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
+                font = self._discover_fallback_cjk(size)
+            if font is None:
+                # 实在找不到任何可用 CJK 字体：宁可抛明确异常让上层降级为纯文本，
+                # 也不要返回画不了中文的默认字体（会抛 UnicodeEncodeError 或出豆腐块）。
+                raise RuntimeError("找不到可渲染中文的字体，无法生成图片卡片")
 
+        with self._lock:
+            existing = self._cache.get(key)
+            if existing is not None:
+                self._cache.move_to_end(key)
+                return existing
             self._cache[key] = font
+            while len(self._cache) > self._CACHE_MAX:
+                self._cache.popitem(last=False)
             return font
 
     # 便捷别名 ------------------------------------------------------
@@ -194,3 +225,12 @@ def fonts() -> FontLibrary:
                 )
                 _LIB = FontLibrary(extra_dirs=(bundled,) if os.path.isdir(bundled) else ())
     return _LIB
+
+
+def has_cjk_font() -> bool:
+    """非抛错探针：启动自检当前环境是否存在可用的中文字体。"""
+    try:
+        fonts().regular(16)
+        return True
+    except Exception:
+        return False

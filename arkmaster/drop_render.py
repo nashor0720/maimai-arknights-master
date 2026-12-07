@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageChops, ImageDraw
 
 from . import theme as T
+from .textutil import ellipsize
 
 WIDTH = 1080
 MARGIN = 22
@@ -26,6 +28,7 @@ CARD_GAP = 14
 RADIUS = 14
 ROW_H = 58
 TABLE_HEAD = 42
+_MAX_CANVAS_H = 12000
 
 Color = Tuple[int, int, int]
 
@@ -84,19 +87,49 @@ class DropRow:
         return max(0.0, self.stage_rel - self.target_rel)
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, Any]],
                value_ap: float, limit: int = 8) -> List[DropRow]:
     """把 ``Penguin.best_stages`` 的原始行换算成综合效率行并按综合效率排序。"""
-    eff_map = {str(r.get("stage_id") or ""): r.get("efficiency") for r in stage_table}
+    value_ap = _safe_float(value_ap, 0.0)
+    eff_map = {str(r.get("stage_id") or ""): r.get("efficiency") for r in stage_table if isinstance(r, dict)}
     out: List[DropRow] = []
     for raw in rows:
-        ap = int(raw.get("ap_cost") or 0)
-        per_run = float(raw.get("per_run") or 0.0)
+        if not isinstance(raw, dict):
+            continue
+        ap = _safe_int(raw.get("ap_cost"), 0)
+        per_run = _safe_float(raw.get("per_run"), 0.0)
         if ap <= 0 or per_run <= 0:
             continue
         sid = str(raw.get("stage_id") or "")
-        stage_eff = eff_map.get(sid)
-        target_eff = per_run * value_ap / ap if value_ap else 0.0
+        raw_seff = eff_map.get(sid)
+        stage_eff_val: Optional[float] = None
+        if raw_seff is not None:
+            cand_eff = _safe_float(raw_seff, -1.0)
+            if cand_eff >= 0.0:
+                stage_eff_val = cand_eff
+        target_eff = per_run * value_ap / ap if value_ap > 0 else 0.0
+        ap_per_unit = _safe_float(raw.get("ap_per_unit"), ap / per_run)
+        if ap_per_unit <= 0:
+            ap_per_unit = ap / per_run
         out.append(
             DropRow(
                 code=str(raw.get("code") or sid),
@@ -104,10 +137,10 @@ def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, A
                 stage_type=str(raw.get("stage_type") or ""),
                 ap_cost=ap,
                 per_run=per_run,
-                ap_per_unit=float(raw.get("ap_per_unit") or (ap / per_run)),
-                times=int(raw.get("times") or 0),
+                ap_per_unit=ap_per_unit,
+                times=_safe_int(raw.get("times"), 0),
                 target_eff=target_eff,
-                stage_eff=float(stage_eff) if stage_eff is not None else None,
+                stage_eff=stage_eff_val,
             )
         )
     out.sort(key=lambda r: (-(r.target_eff if value_ap else r.per_run), -r.per_run, -r.times))
@@ -132,7 +165,7 @@ def _eff_color(eff: float) -> Color:
 
 def fmt_times(times: int) -> str:
     """样本量按中文习惯缩写，避免 2209838634 这种长串。"""
-    n = float(times or 0)
+    n = _safe_float(times, 0.0)
     if n >= 1e8:
         return f"{n / 1e8:.1f} 亿"
     if n >= 1e4:
@@ -202,20 +235,7 @@ def _render_hero(item_name: str, rarity: int, value_ap: float, accent: Color, as
     f_sub = T.fonts().regular(14)
     f_badge = T.fonts().medium(12)
 
-    d.text((text_x, 26), item_name or "材料刷取推荐", font=f_title, fill=HERO_TEXT, anchor="la")
-    if rarity:
-        stars = "★" * rarity
-        nw = f_title.getlength(item_name or "材料刷取推荐")
-        d.text((text_x + nw + 12, 36), stars, font=T.fonts().bold(16), fill=accent, anchor="la")
-
-    sub = "材料刷取 · 综合效率推荐"
-    if value_ap > 0:
-        sub += f"   ·   理智估值 {value_ap:.2f} / 个"
-    else:
-        sub += "   ·   暂无理智估值（按掉率排序）"
-    d.text((text_x, 76), sub, font=f_sub, fill=HERO_SUB, anchor="la")
-
-    # 右上数据源胶囊
+    # 右上数据源胶囊（先算宽，便于限制主标题最大宽度避免撞车）
     src_txt = "企鹅物流 × 一图流"
     sw = f_badge.getlength(src_txt) + 20
     d.rounded_rectangle(
@@ -226,6 +246,22 @@ def _render_hero(item_name: str, rarity: int, value_ap: float, accent: Color, as
         width=1,
     )
     d.text((INNER_W - 24 - sw / 2, 39), src_txt, font=f_badge, fill=accent, anchor="mm")
+
+    stars = "★" * rarity if rarity else ""
+    stars_w = (T.fonts().bold(16).getlength(stars) + 12) if stars else 0
+    title_max_w = max(160.0, INNER_W - 24 - sw - 16 - text_x - stars_w)
+    title_disp = ellipsize(item_name or "材料刷取推荐", f_title, title_max_w)
+    d.text((text_x, 26), title_disp, font=f_title, fill=HERO_TEXT, anchor="la")
+    if stars:
+        nw = f_title.getlength(title_disp)
+        d.text((text_x + nw + 12, 36), stars, font=T.fonts().bold(16), fill=accent, anchor="la")
+
+    sub = "材料刷取 · 综合效率推荐"
+    if value_ap > 0:
+        sub += f"   ·   理智估值 {value_ap:.2f} / 个"
+    else:
+        sub += "   ·   暂无理智估值（按掉率排序）"
+    d.text((text_x, 76), ellipsize(sub, f_sub, max(200.0, INNER_W - 24 - text_x)), font=f_sub, fill=HERO_SUB, anchor="la")
 
     return _roundify(hero, RADIUS)
 
@@ -248,9 +284,15 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
     hero = _render_hero(item_name, rarity, value_ap, accent, assets)
 
     verdict_h = 114
-    table_card_h = CARD_PAD + 34 + TABLE_HEAD + ROW_H * max(1, len(rows)) + CARD_PAD
     footer_h = 40
-    total = MARGIN + hero.height + CARD_GAP + verdict_h + CARD_GAP + table_card_h + CARD_GAP + footer_h + MARGIN
+    max_rows = max(
+        1,
+        (_MAX_CANVAS_H - MARGIN * 2 - hero.height - verdict_h - footer_h - CARD_GAP * 3 - CARD_PAD * 2 - 34 - TABLE_HEAD)
+        // ROW_H,
+    )
+    rows = list(rows[:max_rows])
+    table_card_h = CARD_PAD + 34 + TABLE_HEAD + ROW_H * max(1, len(rows)) + CARD_PAD
+    total = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + verdict_h + CARD_GAP + table_card_h + CARD_GAP + footer_h + MARGIN)
 
     canvas = Image.new("RGBA", (WIDTH, total), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
@@ -270,10 +312,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
                font=f_body, fill=T.TEXT_FAINT, anchor="la")
     else:
         best = rows[0]
-        label = f"最优推荐  {best.zone + ' · ' if best.zone else ''}{best.code}"
-        d.text((MARGIN + CARD_PAD + 6, y + 20), label, font=f_big, fill=T.TEXT_STRONG, anchor="la")
-
-        # 右侧期望理智高亮胶囊
+        # 右侧期望理智高亮胶囊（先算宽，便于左标题截断防重叠）
         tag = f"期望 {best.ap_per_unit:.1f} 理智 / 个"
         tw = lib.get(22, 700).getlength(tag) + 28
         d.rounded_rectangle(
@@ -284,6 +323,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
             width=1,
         )
         d.text((WIDTH - MARGIN - CARD_PAD - tw / 2, y + 38), tag, font=lib.get(22, 700), fill=GOOD, anchor="mm")
+
+        label = f"最优推荐  {best.zone + ' · ' if best.zone else ''}{best.code}"
+        verdict_title_w = max(180.0, WIDTH - MARGIN * 2 - CARD_PAD * 2 - tw - 24)
+        d.text((MARGIN + CARD_PAD + 6, y + 20), ellipsize(label, f_big, verdict_title_w), font=f_big, fill=T.TEXT_STRONG, anchor="la")
 
         line1 = f"单次消耗 {best.ap_cost} 理智   ·   掉率 {best.per_run * 100:.1f}% / 次   ·   统计样本 {fmt_times(best.times)}"
         d.text((MARGIN + CARD_PAD + 6, y + 64), line1, font=f_body, fill=T.TEXT, anchor="la")
@@ -385,9 +428,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
     out = img
-    if max_width and img.width > max_width:
-        h = int(img.height * max_width / img.width)
-        out = img.resize((max_width, h), Image.LANCZOS)
+    mw = int(max_width or 0)
+    if mw > 0 and img.width > mw:
+        h = max(1, int(img.height * mw / float(img.width)))
+        out = img.resize((mw, h), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()

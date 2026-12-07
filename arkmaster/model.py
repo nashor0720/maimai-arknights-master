@@ -96,7 +96,7 @@ class Operator:
     name_en: str = ""
     name_jp: str = ""
     char_id: str = ""
-    rarity: int = 6
+    rarity: int = 5
     profession: str = ""
     branch: str = ""
     position: str = ""
@@ -150,13 +150,15 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
     op.source_url = f"https://prts.wiki/w/{page_name}"
 
     # ---- 干员信息 CharinfoV2 ----
+    found_charinfo = False
     for name, body, _s, _e in wt.find_templates(src, {"CharinfoV2", "干员信息"}):
+        found_charinfo = True
         _n, p, _pos = wt.parse_template(body)
         op.name = wt.strip_markup(p.get("干员名", "")) or op.name
         op.name_en = wt.strip_markup(p.get("干员外文名", ""))
         op.name_jp = wt.strip_markup(p.get("干员名jp", ""))
         op.char_id = wt.strip_markup(p.get("干员id", ""))
-        op.rarity = wt.parse_int(p.get("稀有度", "5"), 5)
+        op.rarity = max(0, min(5, wt.parse_int(p.get("稀有度", "5"), 5)))
         op.profession = wt.strip_markup(p.get("职业", ""))
         op.branch = wt.strip_markup(p.get("分支", ""))
         op.position = wt.strip_markup(p.get("位置", ""))
@@ -168,6 +170,10 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
         op.org = wt.strip_markup(p.get("所属组织", ""))
         op.team = wt.strip_markup(p.get("所属团队", ""))
         break
+    if not found_charinfo:
+        # 非干员页面（如「源石」「公开招募」「剧情」）不含干员信息模板，置空 name 防伪干员卡
+        op.name = ""
+        return op
 
     # ---- 获得方式 ----
     for _name, body, _s, _e in wt.find_templates(src, {"干员获得方式", "获得方式"}):

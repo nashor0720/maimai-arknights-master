@@ -68,7 +68,7 @@
 开启「自然语言自动识别」与「公开招募截图识别」后，遵循 **「宁可少发，绝不多发」** 原则，仅在意图明确时触发，日常闲聊保持静默：
 
 - **干员大卡**：明确提及面板/数值/卡片词时触发 —— 例：`逻各斯面板`、`看看小羊的数值`
-- **技能 / 模组专卡**：明确询问具体技能或模组时触发 —— 例：`爆裂黎明是什么`、`逻各斯2技能`、`逻各斯的技能是什么`、`逻各斯y模`
+- **技能 / 模组专卡**：明确询问具体技能或模组时触发 —— 例：`爆裂黎明技能是什么`、`逻各斯2技能`、`逻各斯的技能是什么`、`逻各斯y模`
 - **敌人与机制卡**：支持明确面板词及专用 **「机制」** 触发词 —— 例：`爱国者的机制是什么`、`奎隆机制`、`蒸汽骑士面板`、`泥岩的机制是什么`
 - **材料刷取推荐**：包含刷取/掉落意图并命中材料名时触发 —— 例：`固源岩在哪刷最好`、`半自动溶剂怎么刷`（支持错字纠正）
 - **公开招募识图**：在聊天中直接发送游戏内「公开招募」界面截图即可自动识别标签并回复组合图（普通图片与表情包自动忽略）
@@ -91,12 +91,14 @@
 
 ## 开发与自检
 
+> 以下命令仅适用于 GitHub 源码仓库根目录（发行的插件市场压缩包已精简 `tools/` 与 `tests/` 目录）。插件运行时需 **Python 3.10+**；`tools\validate_config.py` 依赖内置 `tomllib` 与 `maibot_sdk`，需在 MaiBot 虚拟环境（**Python 3.11+**）中执行。
+
 ```powershell
-python tools\check_version.py         # 校验各文件版本号一致性及 manifest 无 BOM
-python tests\test_plugin.py quick     # 运行离线快速单元测试
-python tests\test_plugin.py           # 运行完整联网与渲染回归测试
-python tools\package.py               # 构建发布目录与 zip 至 dist\
-python tools\package.py --install     # 打包并覆盖安装至本机 MaiBot（保留现有 config.toml）
+python tools\check_version.py            # 校验版本号、PLUGIN_ID、CHANGELOG 及 manifest 无 BOM
+python tests\test_plugin.py quick        # 运行离线快速单元测试（加 --strict 严禁跳过）
+python tests\test_plugin.py              # 运行完整联网与渲染回归测试
+python tools\package.py                  # 构建发布目录与 zip 至 dist\（含产物净度校验）
+python tools\package.py --install        # 打包并覆盖安装至本机 MaiBot（保留现有 config.toml）
 ```
 
 ---
@@ -146,5 +148,6 @@ python tools\package.py --install     # 打包并覆盖安装至本机 MaiBot（
 | 关卡掉率统计 | [企鹅物流数据统计](https://penguin-stats.cn/) |
 | 材料理智估值 | [明日方舟一图流](https://ark.yituliu.cn/) |
 
-- **开源协议**：本插件源代码基于 [**MIT License**](LICENSE) 开源。
-- **版权声明**：《明日方舟》游戏内相关名称、角色立绘、图标及设定文本等素材版权均归 **上海鹰角网络科技有限公司（Hypergryph）** 所有。本项目仅为非营利性同人辅助工具，严禁用于任何商业用途。
+- **开源协议**：本插件源代码基于 [**MIT License**](LICENSE) 开源（仅涵盖插件源码；上述第三方 Wiki/统计数据遵循各自原始许可，如 PRTS Wiki 为 CC BY-NC-SA 4.0）。
+- **日志与隐私说明**：默认不记录完整聊天内容，常规黑白名单拦截、关键词命中与群播报日志均对 QQ 号与群号做中间打码脱敏且不输出完整会话标识；仅在手动开启 `[basic].log_queries` 时输出详细查询调试日志。
+- **非官方与版权声明**：本项目为社区维护的非官方非营利性同人辅助工具，与上海鹰角网络科技有限公司无任何隶属或合作关系。《明日方舟》游戏内相关名称、角色立绘、图标及设定文本等素材版权均归 **上海鹰角网络科技有限公司（Hypergryph）** 所有，严禁用于任何商业用途。

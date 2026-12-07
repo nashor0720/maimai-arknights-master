@@ -62,6 +62,11 @@ def wrap_runs(
     measure: bool = True,
 ) -> List[Line]:
     """按像素宽度贪心折行，返回若干行 runs。"""
+    if measure and max_width <= 0:
+        try:
+            max_width = max(16.0, float(font.getlength("中")))
+        except Exception:
+            max_width = 16.0
     units = _units(runs)
     lines: List[Line] = []
     cur: Line = []
@@ -138,12 +143,25 @@ def wrap_plain(
 
 
 def ellipsize(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> str:
+    if not text:
+        return ""
+    if max_width <= 0:
+        return "…"
     if font.getlength(text) <= max_width:
         return text
     ell = "…"
-    while text and font.getlength(text + ell) > max_width:
-        text = text[:-1]
-    return text + ell
+    ell_w = font.getlength(ell)
+    if ell_w > max_width:
+        return ell
+    # 二分查找最长前缀，将长串截断从 O(n^2) 降至 O(log n)
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.getlength(text[:mid] + ell) <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
 
 
 def is_note_line(text: str) -> bool:
