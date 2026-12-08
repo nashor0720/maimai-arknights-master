@@ -16,12 +16,14 @@ import difflib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import net
 from .model import Enemy, Operator, parse_enemy, parse_operator
@@ -86,7 +88,7 @@ class Prts:
     def __init__(self, cache_dir: Optional[str] = None, ttl: float = 7 * 86400) -> None:
         self.cache_dir = cache_dir
         self.ttl = ttl
-        self._mem: Dict[str, Any] = {}
+        self._mem: "OrderedDict[str, Any]" = OrderedDict()
         self._mem_ts: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._chars: Optional[List[Dict[str, Any]]] = None
@@ -102,6 +104,7 @@ class Prts:
 
     _SF_WAIT_TIMEOUT: float = 45.0
     _MISSING_TTL: float = 300.0
+    _MAX_MEM_ITEMS: int = 256
 
     def _mark_stale(self) -> None:
         with self._lock:
@@ -144,7 +147,7 @@ class Prts:
             self._missing_ts.pop(title, None)
 
     def _single_flight(self, key: str, loader: Callable[[], Any]) -> Any:
-        """同 key 并发去重：每次请求独享独立结果容器，超时仅单个等待者原子接管。"""
+        """同 key 并发去重：每次请求独享独立结果/异常容器，失败直接透传防惊群，超时仅单个等待者原子接管。"""
         for _attempt in range(2):
             wait_slot: Optional[Dict[str, Any]] = None
             owner_slot: Optional[Dict[str, Any]] = None
@@ -153,24 +156,32 @@ class Prts:
                 if existing is not None:
                     wait_slot = existing
                 else:
-                    owner_slot = {"ev": threading.Event(), "ok": False, "res": None}
+                    owner_slot = {"ev": threading.Event(), "ok": False, "res": None, "err": None}
                     self._inflight[key] = owner_slot
             if wait_slot is not None:
                 signaled = wait_slot["ev"].wait(timeout=self._SF_WAIT_TIMEOUT)
-                if signaled and wait_slot["ok"]:
-                    return wait_slot["res"]
+                if signaled:
+                    if wait_slot["ok"]:
+                        return wait_slot["res"]
+                    if wait_slot["err"] is not None:
+                        raise wait_slot["err"]
                 with self._lock:
                     if self._inflight.get(key) is wait_slot:
-                        owner_slot = {"ev": threading.Event(), "ok": False, "res": None}
+                        owner_slot = {"ev": threading.Event(), "ok": False, "res": None, "err": None}
                         self._inflight[key] = owner_slot
                     else:
                         continue
             try:
                 res = loader()
-                assert owner_slot is not None
+                if owner_slot is None:
+                    raise RuntimeError("single-flight owner_slot 未初始化")
                 owner_slot["res"] = res
                 owner_slot["ok"] = True
                 return res
+            except BaseException as exc:
+                if owner_slot is not None:
+                    owner_slot["err"] = exc
+                raise
             finally:
                 with self._lock:
                     if self._inflight.get(key) is owner_slot:
@@ -220,35 +231,47 @@ class Prts:
     def _is_error_payload(data: Any) -> bool:
         return isinstance(data, dict) and "error" in data
 
-    def _cache_read(
+    def _mem_put(self, key: str, data: Any, ts: float) -> None:
+        self._mem[key] = data
+        self._mem.move_to_end(key)
+        self._mem_ts[key] = ts
+        while len(self._mem) > self._MAX_MEM_ITEMS:
+            old_k, _ = self._mem.popitem(last=False)
+            self._mem_ts.pop(old_k, None)
+
+    def _cache_read_with_ts(
         self,
         key: str,
         allow_stale: bool = False,
         max_age: Optional[float] = None,
-    ) -> Any:
-        """读缓存。``allow_stale=True`` 时连过期项也返回（仅用于网络失败或禁网兜底）。
-
-        ``max_age`` 允许上层（如 30 分钟刷新的版本日历）按更短的新鲜度要求校验缓存，
-        避免被 PRTS 默认 7 天 TTL 架空。
-        """
+    ) -> Tuple[Any, Optional[float]]:
+        """读缓存并返回 ``(data, ts)``，带未来时钟偏移与 NaN 守卫。"""
         eff_ttl = self._effective_ttl(max_age)
         now = time.time()
         with self._lock:
             ts = self._mem_ts.get(key)
-            if ts is not None and (allow_stale or now - ts <= eff_ttl):
-                cached = self._mem[key]
-                if not self._is_error_payload(cached):
-                    return cached
+            if ts is not None and math.isfinite(ts) and (allow_stale or (ts <= now + 300.0 and now - ts <= eff_ttl)):
+                cached = self._mem.get(key)
+                if cached is not None and not self._is_error_payload(cached):
+                    self._mem.move_to_end(key)
+                    return cached, ts
         path = self._cache_path(key)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                blob_ts = float(blob.get("ts", 0) or 0.0)
+                if not isinstance(blob, dict):
+                    return None, None
+                raw_ts = blob.get("ts")
+                if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                    return None, None
+                blob_ts = float(raw_ts)
+                if not math.isfinite(blob_ts):
+                    return None, None
                 data = blob.get("data")
                 if self._is_error_payload(data):
-                    return None
-                if allow_stale or now - blob_ts <= eff_ttl:
+                    return None, None
+                if allow_stale or (blob_ts <= now + 300.0 and now - blob_ts <= eff_ttl):
                     try:
                         st = os.stat(path)
                         if now - st.st_mtime >= 86400.0:
@@ -256,12 +279,20 @@ class Prts:
                     except OSError:
                         pass
                     with self._lock:
-                        self._mem[key] = data
-                        self._mem_ts[key] = blob_ts
-                    return data
+                        self._mem_put(key, data, blob_ts)
+                    return data, blob_ts
             except Exception:
                 pass
-        return None
+        return None, None
+
+    def _cache_read(
+        self,
+        key: str,
+        allow_stale: bool = False,
+        max_age: Optional[float] = None,
+    ) -> Any:
+        data, _ts = self._cache_read_with_ts(key, allow_stale=allow_stale, max_age=max_age)
+        return data
 
     def prune_cache(self, max_age_days: int = 30, max_mb: int = 100) -> Dict[str, int]:
         """清理长期未命中或历史残留错误响应的 PRTS 磁盘缓存，并按容量上限做 LRU 兜底。"""
@@ -334,8 +365,7 @@ class Prts:
     def _cache_write(self, key: str, data: Any) -> None:
         now = time.time()
         with self._lock:
-            self._mem[key] = data
-            self._mem_ts[key] = now
+            self._mem_put(key, data, now)
         path = self._cache_path(key)
         if not path:
             return
@@ -375,9 +405,19 @@ class Prts:
                 raise
             raise PrtsError(f"PRTS 请求失败：{exc}") from exc
         action = str(params.get("action") or "").lower()
+        q_obj = data.get("query") if isinstance(data.get("query"), dict) else {}
+        is_empty_search = action == "query" and str(params.get("list") or "").lower() == "search" and not (q_obj.get("search") or [])
+        is_all_missing = False
+        if action == "query" and params.get("titles") and not params.get("prop"):
+            pages_obj = q_obj.get("pages")
+            p_vals = list(pages_obj.values()) if isinstance(pages_obj, dict) else (pages_obj if isinstance(pages_obj, list) else [])
+            if p_vals and all(isinstance(r, dict) and (r.get("missing") is not None or r.get("invalid") is not None) for r in p_vals):
+                is_all_missing = True
         empty_query = (
-            (action == "ask" and not ((data.get("query") or {}).get("results")))
+            (action == "ask" and not (q_obj.get("results")))
             or (action == "cargoquery" and not (data.get("cargoquery") or []))
+            or is_empty_search
+            or is_all_missing
         )
         if not empty_query:
             self._cache_write(key, data)
@@ -385,32 +425,43 @@ class Prts:
 
     # ------------------------------------------------------------ 搜索
     def search(self, query: str, limit: int = 10) -> List[str]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        neg_key = f"search:{q}"
+        if self._is_missing_cached(neg_key):
+            return []
         data = self.api({
             "action": "query",
             "list": "search",
-            "srsearch": query,
+            "srsearch": q,
             "srlimit": limit,
             "srnamespace": 0,
         })
-        return [h.get("title", "") for h in (data.get("query", {}) or {}).get("search", []) or []]
+        hits = [h.get("title", "") for h in (data.get("query", {}) or {}).get("search", []) or []]
+        if not hits:
+            self._mark_missing(neg_key)
+        return hits
 
     def resolve(self, query: str) -> Optional[str]:
-        """把用户输入解析成 PRTS 页面标题（先重定向，再搜索）。"""
+        """把用户输入解析成 PRTS 页面标题（先重定向，再搜索）；拦截含管道符 `|` 的多标题注入。"""
         query = (query or "").strip()
-        if not query:
+        if not query or "|" in query:
             return None
-        data = self.api({
-            "action": "query",
-            "titles": query,
-            "redirects": 1,
-            "converttitles": 1,
-        })
-        q = data.get("query") or {}
-        pages = q.get("pages") or {}
-        for _pid, page in pages.items():
-            title = page.get("title") or ""
-            if title and not page.get("missing") and not _SKIP_TITLE_RE.match(title):
-                return title
+        if not self._is_missing_cached(f"resolve:{query}"):
+            data = self.api({
+                "action": "query",
+                "titles": query,
+                "redirects": 1,
+                "converttitles": 1,
+            })
+            q = data.get("query") or {}
+            pages = q.get("pages") or {}
+            for _pid, page in pages.items():
+                title = page.get("title") or ""
+                if title and page.get("missing") is None and page.get("invalid") is None and not _SKIP_TITLE_RE.match(title):
+                    return title
+            self._mark_missing(f"resolve:{query}")
         for title in self.search(query, limit=1):
             if not _SKIP_TITLE_RE.match(title):
                 return title
@@ -476,6 +527,8 @@ class Prts:
         q = (page or "").strip()
         if not q:
             raise PrtsError("页面标题为空")
+        if "|" in q:
+            raise PrtsError(f"无效页面标题：{q}")
         alias_key = f"wikitext_alias:{q}"
         if not refresh:
             canon_hit = self._cache_read(alias_key, max_age=max_age)
@@ -567,6 +620,12 @@ class Prts:
 
         for title in unique:
             if not refresh:
+                canon_hit = self._cache_read(f"wikitext_alias:{title}", max_age=max_age)
+                if isinstance(canon_hit, str) and canon_hit:
+                    wt_alias = self._cache_read(f"wikitext:{canon_hit}", max_age=max_age)
+                    if isinstance(wt_alias, str) and wt_alias:
+                        texts[title] = wt_alias
+                        continue
                 hit = self._cache_read(f"wikitext:{title}", max_age=max_age)
                 if isinstance(hit, str) and hit:
                     texts[title] = hit
@@ -592,7 +651,7 @@ class Prts:
         step = max(1, min(50, int(chunk_size)))
         for i in range(0, len(todo), step):
             chunk = todo[i : i + step]
-            params: Dict[str, Any] = {
+            base_params: Dict[str, Any] = {
                 "action": "query",
                 "prop": "revisions",
                 "rvprop": "content|timestamp",
@@ -602,37 +661,43 @@ class Prts:
                 "titles": "|".join(chunk),
             }
             if redirects:
-                params["redirects"] = 1
-            try:
-                data = net.fetch_json(API, params=params)
-                if self._is_error_payload(data):
-                    err = data.get("error")
-                    info = str(err.get("info") if isinstance(err, dict) else err or "error")
-                    raise PrtsError(f"PRTS 批量查询失败：{info}")
-            except Exception as exc:
-                _LOG.warning("PRTS 批量拉取 %d 页失败，尝试旧缓存兜底：%s", len(chunk), exc)
-                for title in chunk:
-                    stale = self._cache_read(f"wikitext:{title}", allow_stale=True)
-                    if isinstance(stale, str) and stale:
-                        self._mark_stale()
-                        texts[title] = stale
-                    else:
-                        transient_fails.append(title)
-                continue
+                base_params["redirects"] = 1
 
-            qobj = data.get("query") or {}
+            # 跟进 MediaWiki 批量返回的 continue 翻页（防大页面触发 wgAPIMaxResultSize 静默漏页）
             norm_map: Dict[str, str] = {}
-            for item in qobj.get("normalized") or []:
-                f_t = str(item.get("from") or "")
-                t_t = str(item.get("to") or "")
-                if f_t and t_t:
-                    norm_map[f_t] = t_t
             redir_map: Dict[str, str] = {}
-            for item in qobj.get("redirects") or []:
-                f_t = str(item.get("from") or "")
-                t_t = str(item.get("to") or "")
-                if f_t and t_t:
-                    redir_map[f_t] = t_t
+            chunk_pages: List[Dict[str, Any]] = []
+            cont_params: Dict[str, Any] = {}
+            chunk_failed = False
+            for _page_hop in range(8):
+                req_params = {**base_params, **cont_params}
+                try:
+                    data = net.fetch_json(API, params=req_params)
+                    if self._is_error_payload(data):
+                        err = data.get("error")
+                        info = str(err.get("info") if isinstance(err, dict) else err or "error")
+                        raise PrtsError(f"PRTS 批量查询失败：{info}")
+                except Exception as exc:
+                    _LOG.warning("PRTS 批量拉取 %d 页失败，尝试旧缓存兜底：%s", len(chunk), exc)
+                    chunk_failed = True
+                    break
+                qobj = data.get("query") or {}
+                for item in qobj.get("normalized") or []:
+                    f_t = str(item.get("from") or "")
+                    t_t = str(item.get("to") or "")
+                    if f_t and t_t:
+                        norm_map[f_t] = t_t
+                for item in qobj.get("redirects") or []:
+                    f_t = str(item.get("from") or "")
+                    t_t = str(item.get("to") or "")
+                    if f_t and t_t:
+                        redir_map[f_t] = t_t
+                chunk_pages.extend(qobj.get("pages") or [])
+                nxt_cont = data.get("continue")
+                if isinstance(nxt_cont, dict) and nxt_cont:
+                    cont_params = dict(nxt_cont)
+                else:
+                    break
 
             # 建立 最终页面标题 -> 所有原始请求标题 的反向映射
             rev_lookup: Dict[str, List[str]] = {}
@@ -647,11 +712,16 @@ class Prts:
                     cur = nxt
                 rev_lookup.setdefault(cur, []).append(orig)
 
-            for row in qobj.get("pages") or []:
+            confirmed_missing: set[str] = set()
+            for row in chunk_pages:
+                if not isinstance(row, dict):
+                    continue
                 final_title = str(row.get("title") or "").strip()
                 if not final_title or row.get("missing") or row.get("invalid"):
                     for miss_orig in rev_lookup.get(final_title, [final_title]):
-                        self._mark_missing(miss_orig)
+                        if miss_orig:
+                            self._mark_missing(miss_orig)
+                            confirmed_missing.add(miss_orig)
                     continue
                 revs = row.get("revisions") or []
                 if not revs:
@@ -666,11 +736,28 @@ class Prts:
                 for orig in targets:
                     texts[orig] = content
                     if orig != final_title:
-                        self._cache_write(f"wikitext:{orig}", content)
+                        # 仅写别名指针，避免同一正文多份冗余落盘或与重定向目标不同步
+                        self._cache_write(f"wikitext_alias:{orig}", final_title)
                     if ts is not None:
                         revs_out[orig] = ts
                 if ts is not None:
                     revs_out[final_title] = ts
+
+            # 对本次未拿到正文且非明确 missing 的标题：尝试旧缓存兜底，否则记入 transient_fails 绝不静默丢页
+            for orig in chunk:
+                if orig in texts or orig in confirmed_missing:
+                    continue
+                canon_stale = self._cache_read(f"wikitext_alias:{orig}", allow_stale=True)
+                stale = (
+                    self._cache_read(f"wikitext:{canon_stale}", allow_stale=True)
+                    if isinstance(canon_stale, str) and canon_stale
+                    else self._cache_read(f"wikitext:{orig}", allow_stale=True)
+                )
+                if isinstance(stale, str) and stale:
+                    self._mark_stale()
+                    texts[orig] = stale
+                elif chunk_failed or orig not in confirmed_missing:
+                    transient_fails.append(orig)
 
         return texts, revs_out, transient_fails
 
@@ -680,7 +767,7 @@ class Prts:
         refresh: bool = False,
         max_age: Optional[float] = None,
     ) -> Dict[str, int]:
-        """批量查询多页最新修订时间戳（单次请求最多 40 页，不传 rvlimit 即可合法多标题查询）。"""
+        """批量查询多页最新修订时间戳（单次请求最多 40 页，兼容含 `|` 标题与旧缓存兜底）。"""
         unique = [str(p).strip() for p in dict.fromkeys(pages) if str(p or "").strip()]
         out: Dict[str, int] = {}
         todo: List[str] = []
@@ -694,7 +781,36 @@ class Prts:
         if not todo:
             return out
 
+        pipe_titles = [t for t in todo if "|" in t]
         todo = [t for t in todo if "|" not in t]
+        for pt in pipe_titles:
+            try:
+                data_pt = net.fetch_json(
+                    API,
+                    params={
+                        "action": "query",
+                        "prop": "revisions",
+                        "rvprop": "timestamp",
+                        "rvlimit": 1,
+                        "formatversion": 2,
+                        "format": "json",
+                        "titles": pt,
+                    },
+                )
+                if not self._is_error_payload(data_pt):
+                    rows_pt = (data_pt.get("query") or {}).get("pages") or []
+                    if rows_pt and rows_pt[0].get("revisions"):
+                        ts_pt = self._parse_iso_ts(str(rows_pt[0]["revisions"][0].get("timestamp") or ""))
+                        if ts_pt is not None:
+                            out[pt] = ts_pt
+                            self._cache_write(f"calendar:revision_ts:{pt}", ts_pt)
+                            continue
+            except Exception:
+                pass
+            stale_pt = self._cache_read(f"calendar:revision_ts:{pt}", allow_stale=True)
+            if isinstance(stale_pt, (int, float)) and stale_pt > 0:
+                out[pt] = int(stale_pt)
+
         for i in range(0, len(todo), 40):
             chunk = todo[i : i + 40]
             try:
@@ -711,8 +827,13 @@ class Prts:
                     },
                 )
                 if self._is_error_payload(data):
-                    continue
+                    raise PrtsError("revisions_batch error")
             except Exception:
+                for orig in chunk:
+                    stale_ts = self._cache_read(f"calendar:revision_ts:{orig}", allow_stale=True)
+                    if isinstance(stale_ts, (int, float)) and stale_ts > 0:
+                        self._mark_stale()
+                        out[orig] = int(stale_ts)
                 continue
             qobj = data.get("query") or {}
             norm_map = {
@@ -780,15 +901,18 @@ class Prts:
         *,
         where: str = "",
         order_by: str = "",
+        dedupe_field: str = "",
         page_size: int = 500,
         max_pages: int = 10,
         refresh: bool = False,
         max_age: Optional[float] = None,
     ) -> Tuple[List[Dict[str, Any]], bool]:
-        """按 500 条分页拉全 Cargo 表，规避 PRTS Cargo 服务端 limit=500 静默截断。"""
+        """按 500 条分页拉全 Cargo 表，带确定性排序、去重与整表同源刷新防跨时刻撕裂读。"""
         step = min(500, max(1, int(page_size)))
         all_rows: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
         complete = False
+        # 翻页整表重建时对第 2 页起或 refresh 态统一强刷，杜绝不同缓存时刻的分页拼接撕裂
         for page_idx in range(max_pages):
             batch = self.cargo(
                 tables,
@@ -797,13 +921,20 @@ class Prts:
                 order_by=order_by,
                 limit=step,
                 offset=page_idx * step,
-                refresh=refresh,
+                refresh=True if (refresh or page_idx > 0) else False,
                 max_age=max_age,
             )
             if not batch:
                 complete = True
                 break
-            all_rows.extend(batch)
+            for row in batch:
+                if dedupe_field and isinstance(row, dict):
+                    dk = str(row.get(dedupe_field) or "").strip()
+                    if dk:
+                        if dk in seen_keys:
+                            continue
+                        seen_keys.add(dk)
+                all_rows.append(row)
             if len(batch) < step:
                 complete = True
                 break
@@ -823,7 +954,7 @@ class Prts:
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._chars is not None and (not allow_network or now - self._chars_ts <= self.ttl):
+                if self._chars is not None and (not allow_network or (self._chars_ts <= now + 300.0 and now - self._chars_ts <= self.ttl)):
                     return self._chars
 
         fields = "charId,cn,jp,en,rarity,profession,subProfession,position,tag,nation,org"
@@ -837,12 +968,12 @@ class Prts:
         }
         legacy_key = API + "?" + json.dumps(legacy_params, sort_keys=True, ensure_ascii=False)
         if not refresh:
-            cached_rows = self._cache_read(paged_key, allow_stale=not allow_network)
+            cached_rows, cached_ts = self._cache_read_with_ts(paged_key, allow_stale=not allow_network)
             if isinstance(cached_rows, list) and cached_rows:
                 with self._lock:
                     self._chars = cached_rows
-                    if allow_network:
-                        self._chars_ts = now
+                    if allow_network and cached_ts is not None:
+                        self._chars_ts = cached_ts
                 return cached_rows
             if not allow_network:
                 legacy = self._cache_read(legacy_key, allow_stale=True)
@@ -858,11 +989,11 @@ class Prts:
 
         def _load() -> List[Dict[str, Any]]:
             if not refresh:
-                hit = self._cache_read(paged_key)
+                hit, hit_ts = self._cache_read_with_ts(paged_key)
                 if isinstance(hit, list) and hit:
                     with self._lock:
                         self._chars = hit
-                        self._chars_ts = time.time()
+                        self._chars_ts = hit_ts if hit_ts is not None else time.time()
                     return hit
             rows: List[Dict[str, Any]] = []
             complete = False
@@ -870,9 +1001,11 @@ class Prts:
                 rows, complete = self._cargo_paginated(
                     "chara",
                     fields,
+                    order_by="charId",
+                    dedupe_field="charId",
                     page_size=500,
                     max_pages=10,
-                    refresh=refresh,
+                    refresh=True,
                 )
             except Exception as exc:
                 stale = self._cache_read(paged_key, allow_stale=True)
@@ -1061,11 +1194,10 @@ class Prts:
         return list(self._iter_candidate_titles(query))
 
     def suggest(self, query: str, limit: int = 3) -> List[str]:
-        """给「找不到干员」兜个相似名字，方便用户重试。"""
+        """给「找不到干员」兜个相似名字（去重），方便用户重试。"""
         query = (query or "").strip()
         chars = self.all_chars() or []
-        names = [(row.get("cn") or "").strip() for row in chars]
-        names = [n for n in names if n]
+        names = list(dict.fromkeys((row.get("cn") or "").strip() for row in chars if (row.get("cn") or "").strip()))
         scored: List[Tuple[float, str]] = []
         for name in names:
             score = _similarity(query, name) if query else 0.0
@@ -1074,7 +1206,7 @@ class Prts:
             if score >= 0.34:
                 scored.append((score, name))
         scored.sort(reverse=True)
-        return [name for _score, name in scored[:limit]]
+        return [name for _score, name in scored[: max(0, int(limit))]]
 
     # ------------------------------------------------------------ 敌人
     def all_enemies(
@@ -1092,17 +1224,16 @@ class Prts:
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._enemies is not None and (not allow_network or now - self._enemies_ts <= self.ttl):
+                if self._enemies is not None and (not allow_network or (self._enemies_ts <= now + 300.0 and now - self._enemies_ts <= self.ttl)):
                     return self._enemies
         key = "prts:all_enemies:v1"
         if not refresh and allow_disk:
-            hit = self._cache_read(key, allow_stale=not allow_network)
+            hit, hit_ts = self._cache_read_with_ts(key, allow_stale=not allow_network)
             if isinstance(hit, list) and hit:
                 with self._lock:
                     self._enemies = hit
-                    if allow_network:
-                        self._enemies_ts = now
-                    # 仅从过期缓存兜底加载时不刷新 _enemies_ts，下次在后台工作线程访问仍会按期更新
+                    if allow_network and hit_ts is not None:
+                        self._enemies_ts = hit_ts
                 return hit
         if not allow_network:
             with self._lock:
@@ -1110,11 +1241,11 @@ class Prts:
 
         def _load_enemies() -> List[str]:
             if not refresh and allow_disk:
-                hit_inner = self._cache_read(key)
+                hit_inner, hit_ts_in = self._cache_read_with_ts(key)
                 if isinstance(hit_inner, list) and hit_inner:
                     with self._lock:
                         self._enemies = hit_inner
-                        self._enemies_ts = time.time()
+                        self._enemies_ts = hit_ts_in if hit_ts_in is not None else time.time()
                     return hit_inner
             titles: List[str] = []
             cmcontinue = ""
@@ -1132,6 +1263,10 @@ class Prts:
                     if cmcontinue:
                         params["cmcontinue"] = cmcontinue
                     data = net.fetch_json(API, params=params)
+                    if self._is_error_payload(data):
+                        err = data.get("error")
+                        info = str(err.get("info") if isinstance(err, dict) else err or "error")
+                        raise PrtsError(f"PRTS 敌人列表分页接口报错：{info}")
                     for row in (data.get("query") or {}).get("categorymembers") or []:
                         t = str((row or {}).get("title") or "").strip()
                         if t and not _SKIP_TITLE_RE.match(t):
@@ -1150,14 +1285,14 @@ class Prts:
                         self._enemies_ts = self._stale_mem_ts()
                     return stale
             if complete and titles:
+                titles = list(dict.fromkeys(titles))
                 self._cache_write(key, titles)
                 with self._lock:
                     self._enemies = titles
                     self._enemies_ts = time.time()
                 return titles
             if titles:
-                # 半截分页结果只做当次内存兜底，绝不写入 7 天磁盘缓存
-                return titles
+                return list(dict.fromkeys(titles))
             return self._enemies or []
 
         return self._single_flight(f"all_enemies:{int(bool(refresh))}", _load_enemies)
@@ -1225,7 +1360,7 @@ class Prts:
                 score = 0.96
             elif q_len >= 2 and ql in ncl:
                 score = 0.86 + 0.09 * (q_len / max(1, len(ncl)))
-            elif abs(len(ncl) - q_len) <= max(4, q_len):
+            elif q_len <= 64 and abs(len(ncl) - q_len) <= max(4, min(q_len, 16)):
                 score = max(_similarity(ql, ncl), difflib.SequenceMatcher(None, ql, ncl).ratio() * 0.88)
             score -= penalty
             if score > best[0]:
@@ -1233,15 +1368,35 @@ class Prts:
         return best[1] if best[0] >= threshold else None
 
     def recruit_pool_names(self, refresh: bool = False) -> set[str]:
-        """从 PRTS ``char_obtain`` Cargo 表读取官方公开招募干员集合（1★~6★ 全量精确池）。"""
-        rows = self.cargo(
-            "char_obtain",
-            "_pageName=cn,obtainMethod",
-            where='obtainMethod LIKE "%公开招募%"',
-            limit=500,
-            refresh=refresh,
-        )
-        return {str((r or {}).get("cn") or "").strip() for r in (rows or []) if (r or {}).get("cn")}
+        """从 PRTS ``char_obtain`` Cargo 表分页读取官方公开招募干员集合（1★~6★ 全量精确池）。"""
+        key = "cargo_all:char_obtain:recruit:v1"
+        if not refresh:
+            hit = self._cache_read(key)
+            if isinstance(hit, list) and hit:
+                return set(hit)
+
+        def _load() -> List[str]:
+            if not refresh:
+                hit_in = self._cache_read(key)
+                if isinstance(hit_in, list) and hit_in:
+                    return list(hit_in)
+            rows, complete = self._cargo_paginated(
+                "char_obtain",
+                "_pageName=cn,obtainMethod",
+                where='obtainMethod LIKE "%公开招募%"',
+                order_by="_pageName",
+                dedupe_field="cn",
+                page_size=500,
+                max_pages=6,
+                refresh=True,
+            )
+            names = [str((r or {}).get("cn") or "").strip() for r in (rows or []) if (r or {}).get("cn")]
+            names = list(dict.fromkeys(names))
+            if complete and names:
+                self._cache_write(key, names)
+            return names
+
+        return set(self._single_flight(f"recruit_pool:{int(bool(refresh))}", _load))
 
     def enemy(self, query: str) -> Enemy:
         """按名称取敌人完整数据（惰性候选：本地命中/直查成功时跳过多余的 resolve 与翻页全表拉取）。"""
@@ -1313,16 +1468,35 @@ class Prts:
             hit = self._cache_read(key)
             if isinstance(hit, list) and hit:
                 return hit
-        try:
-            rows, complete = self._cargo_paginated(
-                "item", fields, page_size=500, max_pages=10, refresh=refresh
-            )
-            if complete and rows:
-                self._cache_write(key, rows)
-            return rows
-        except Exception:
-            stale = self._cache_read(key, allow_stale=True)
-            return stale if isinstance(stale, list) else []
+
+        def _load_items() -> List[Dict[str, Any]]:
+            if not refresh:
+                hit_in = self._cache_read(key)
+                if isinstance(hit_in, list) and hit_in:
+                    return hit_in
+            try:
+                rows, complete = self._cargo_paginated(
+                    "item",
+                    fields,
+                    order_by="itemId",
+                    dedupe_field="itemId",
+                    page_size=500,
+                    max_pages=10,
+                    refresh=True,
+                )
+                if complete and rows:
+                    self._cache_write(key, rows)
+                return rows
+            except Exception as exc:
+                stale = self._cache_read(key, allow_stale=True)
+                if isinstance(stale, list) and stale:
+                    self._mark_stale()
+                    _LOG.warning("PRTS 材料索引拉取失败，降级使用旧缓存：%s", exc)
+                    return stale
+                _LOG.warning("PRTS 材料索引拉取失败且无旧缓存：%s", exc)
+                return []
+
+        return self._single_flight(f"item_index:{int(bool(refresh))}", _load_items)
 
 
 def _similarity(a: str, b: str) -> float:

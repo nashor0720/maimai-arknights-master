@@ -8,9 +8,9 @@ from pathlib import Path
 
 try:
     import tomllib
-except ModuleNotFoundError:
+except ModuleNotFoundError as exc:
     print("错误：tools/validate_config.py 需要 Python 3.11+（内置 tomllib 模块）；当前解释器版本为", sys.version.split()[0])
-    raise SystemExit(2)
+    raise SystemExit(2) from exc
 
 if len(sys.argv) < 2:
     print("用法: python tools/validate_config.py <插件目录>")
@@ -24,7 +24,7 @@ try:
     from maibot_sdk import config as cfg_mod  # noqa: E402
 except ImportError as exc:
     print(f"错误：未能导入 maibot_sdk（{exc}）。请使用 MaiBot 虚拟环境的 python 并设置 MAIBOT_INSTANCE_DIR 后重试。")
-    raise SystemExit(2)
+    raise SystemExit(2) from exc
 
 Model = plugin.ArknightsConfig
 
@@ -53,7 +53,7 @@ try:
     print("version:", cfg_mod.extract_plugin_config_version(on_disk))
 except Exception as exc:  # noqa: BLE001
     print("FAIL:", type(exc).__name__, exc)
-    raise SystemExit(1)
+    raise SystemExit(1) from exc
 
 print("\n== 4. merge + validate ==")
 merged, changed = cfg_mod.merge_plugin_config_data(defaults, on_disk)
@@ -72,7 +72,18 @@ print("\n== 5. generate_plugin_config_schema ==")
 manifest_path = PLUGIN_DIR / "_manifest.json"
 manifest_data = {}
 if manifest_path.exists():
-    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    raw_manifest = manifest_path.read_bytes()
+    if raw_manifest.startswith(b"\xef\xbb\xbf"):
+        print("FAIL: _manifest.json 带 UTF-8 BOM（MaiBot 宿主 json.load 会拒绝解析）")
+        raise SystemExit(1)
+    manifest_data = json.loads(raw_manifest.decode("utf-8"))
+webui_path = PLUGIN_DIR / "webui.json"
+if webui_path.exists():
+    raw_webui = webui_path.read_bytes()
+    if raw_webui.startswith(b"\xef\xbb\xbf"):
+        print("FAIL: webui.json 带 UTF-8 BOM")
+        raise SystemExit(1)
+    json.loads(raw_webui.decode("utf-8"))
 plugin_version = str(manifest_data.get("version") or getattr(plugin, "CONFIG_VERSION", "1.0.0"))
 plugin_name = str(manifest_data.get("name") or "憧憬成为明日方舟糕手")
 plugin_desc = str(manifest_data.get("description") or "")

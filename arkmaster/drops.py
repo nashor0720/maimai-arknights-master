@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import net
 from .data import item_alias
@@ -54,7 +55,8 @@ class Penguin:
         self._items: Optional[List[Dict[str, Any]]] = None
         self._items_ts: float = 0.0
         self._by_key: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
-        self._inflight: Dict[str, threading.Event] = {}
+        self._by_key_ts: Dict[str, float] = {}
+        self._inflight: Dict[str, Dict[str, Any]] = {}
         self._stale_hits: int = 0
         self._tls = threading.local()
         if cache_dir:
@@ -88,26 +90,41 @@ class Penguin:
             return None
         return os.path.join(self.cache_dir, f"penguin_{name}.json")
 
-    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
+    def _read_with_ts(self, name: str, allow_stale: bool = False) -> Tuple[Optional[Any], Optional[float]]:
         path = self._path(name)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
-                    return blob.get("data")
+                if not isinstance(blob, dict):
+                    return None, None
+                raw_ts = blob.get("ts")
+                if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                    return None, None
+                ts = float(raw_ts)
+                if not math.isfinite(ts):
+                    return None, None
+                now = time.time()
+                if allow_stale or (ts <= now + 300.0 and now - ts <= self.ttl):
+                    return blob.get("data"), ts
             except Exception:
                 pass
-        return None
+        return None, None
 
-    def _write(self, name: str, data: Any) -> None:
+    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
+        data, _ts = self._read_with_ts(name, allow_stale=allow_stale)
+        return data
+
+    def _write(self, name: str, data: Any) -> float:
+        ts = time.time()
         path = self._path(name)
         if not path:
-            return
+            return ts
         try:
-            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
+            net.atomic_write_text(path, json.dumps({"ts": ts, "data": data}, ensure_ascii=False))
         except Exception as exc:
             _LOG.warning("企鹅物流缓存写入失败（%s）：%s", name, exc)
+        return ts
 
     def _get(
         self,
@@ -117,49 +134,70 @@ class Penguin:
         *,
         deadline: Optional[float] = None,
         retries: int = 2,
-    ) -> Tuple[List[Dict[str, Any]], bool]:
+    ) -> Tuple[List[Dict[str, Any]], bool, float]:
         if not refresh:
-            hit = self._valid_payload(name, self._read(name))
-            if hit is not None:
-                return hit, False
-        # Single-flight：缓存过期瞬间并发只放行一个线程去拉大 JSON，其余等待复用结果
-        wait_ev: Optional[threading.Event] = None
-        owner_ev: Optional[threading.Event] = None
+            raw_hit, hit_ts = self._read_with_ts(name)
+            hit = self._valid_payload(name, raw_hit)
+            if hit is not None and hit_ts is not None:
+                return hit, False, hit_ts
+        # Single-flight：传递 (val, stale, ts, err)，避免失败惊群并支持 cache_dir=None 内存复用
+        wait_slot: Optional[Dict[str, Any]] = None
+        owner_slot: Optional[Dict[str, Any]] = None
         with self._lock:
             existing = self._inflight.get(name)
             if existing is not None:
-                wait_ev = existing
+                wait_slot = existing
             else:
-                owner_ev = threading.Event()
-                self._inflight[name] = owner_ev
-        if wait_ev is not None:
+                owner_slot = {"ev": threading.Event(), "val": None, "stale": False, "ts": None, "err": None}
+                self._inflight[name] = owner_slot
+        if wait_slot is not None:
             wait_s = 35.0
             if deadline is not None:
                 wait_s = max(0.2, min(wait_s, deadline - time.monotonic()))
-            wait_ev.wait(timeout=wait_s)
-            hit = self._valid_payload(name, self._read(name))
-            if hit is not None:
-                return hit, False
-            stale = self._valid_payload(name, self._read(name, allow_stale=True))
+            signaled = wait_slot["ev"].wait(timeout=wait_s)
+            if signaled:
+                if wait_slot["val"] is not None:
+                    if wait_slot["stale"]:
+                        self._mark_stale()
+                    return wait_slot["val"], bool(wait_slot["stale"]), float(wait_slot["ts"] or time.time())
+                if wait_slot["err"] is not None:
+                    raise wait_slot["err"]
+            raw_hit, hit_ts = self._read_with_ts(name)
+            hit = self._valid_payload(name, raw_hit)
+            if hit is not None and hit_ts is not None:
+                return hit, False, hit_ts
+            raw_stale, stale_ts = self._read_with_ts(name, allow_stale=True)
+            stale = self._valid_payload(name, raw_stale)
             if stale is not None:
                 self._mark_stale()
-                return stale, True
+                return stale, True, float(stale_ts or self._stale_mem_ts())
             if deadline is not None and time.monotonic() >= deadline - 0.5:
                 raise TimeoutError(f"企鹅物流 {name} 等待单飞超时")
-            # 前一个请求失败且预算仍有余量，兜底自行拉一次
             return self._get_direct(name, url, deadline=deadline, retries=retries)
         try:
             if not refresh:
-                hit = self._valid_payload(name, self._read(name))
-                if hit is not None:
-                    return hit, False
-            return self._get_direct(name, url, deadline=deadline, retries=retries)
+                raw_hit, hit_ts = self._read_with_ts(name)
+                hit = self._valid_payload(name, raw_hit)
+                if hit is not None and hit_ts is not None:
+                    owner_slot["val"] = hit
+                    owner_slot["stale"] = False
+                    owner_slot["ts"] = hit_ts
+                    return hit, False, hit_ts
+            rows, used_stale, ts = self._get_direct(name, url, deadline=deadline, retries=retries)
+            owner_slot["val"] = rows
+            owner_slot["stale"] = used_stale
+            owner_slot["ts"] = ts
+            return rows, used_stale, ts
+        except Exception as exc:
+            if owner_slot is not None:
+                owner_slot["err"] = exc
+            raise
         finally:
             with self._lock:
-                if self._inflight.get(name) is owner_ev:
+                if self._inflight.get(name) is owner_slot:
                     self._inflight.pop(name, None)
-            if owner_ev is not None:
-                owner_ev.set()
+            if owner_slot is not None:
+                owner_slot["ev"].set()
 
     def _get_direct(
         self,
@@ -168,7 +206,7 @@ class Penguin:
         *,
         deadline: Optional[float] = None,
         retries: int = 2,
-    ) -> Tuple[List[Dict[str, Any]], bool]:
+    ) -> Tuple[List[Dict[str, Any]], bool, float]:
         eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
         try:
             data = net.fetch_json(url, timeout=30, retries=retries, deadline=eff_deadline)
@@ -176,14 +214,15 @@ class Penguin:
             if rows is None:
                 raise RuntimeError(f"企鹅物流 {name} 返回空或异常结构")
         except Exception as exc:
-            stale = self._valid_payload(name, self._read(name, allow_stale=True))
+            raw_stale, _stale_ts = self._read_with_ts(name, allow_stale=True)
+            stale = self._valid_payload(name, raw_stale)
             if stale is not None:
                 self._mark_stale()
                 _LOG.warning("企鹅物流 %s 拉取失败，降级使用旧缓存：%s", name, exc)
-                return stale, True
+                return stale, True, self._stale_mem_ts()
             raise
-        self._write(name, data)
-        return rows, False
+        ts = self._write(name, data)
+        return rows, False, ts
 
     # ------------------------------------------------------------ 数据
     def stages(
@@ -199,9 +238,10 @@ class Penguin:
         if not refresh:
             with self._lock:
                 cached = self._stages.get(server)
-                if cached is not None and now - self._stages_ts.get(server, 0.0) <= self.ttl:
+                ts = self._stages_ts.get(server, 0.0)
+                if cached is not None and ts <= now + 300.0 and now - ts <= self.ttl:
                     return cached
-        rows, used_stale = self._get(
+        rows, used_stale, ts = self._get(
             f"stages_{server}",
             f"{BASE}/stages?server={server}",
             refresh,
@@ -210,7 +250,7 @@ class Penguin:
         )
         with self._lock:
             self._stages[server] = rows
-            self._stages_ts[server] = self._stale_mem_ts() if used_stale else time.time()
+            self._stages_ts[server] = self._stale_mem_ts() if used_stale else ts
             return rows
 
     def matrix(
@@ -226,9 +266,10 @@ class Penguin:
         if not refresh:
             with self._lock:
                 cached = self._matrix.get(server)
-                if cached is not None and now - self._matrix_ts.get(server, 0.0) <= self.ttl:
+                ts = self._matrix_ts.get(server, 0.0)
+                if cached is not None and ts <= now + 300.0 and now - ts <= self.ttl:
                     return cached
-        rows, used_stale = self._get(
+        rows, used_stale, ts = self._get(
             f"matrix_{server}",
             f"{BASE}/result/matrix?server={server}&show_closed_zones=false",
             refresh,
@@ -237,9 +278,9 @@ class Penguin:
         )
         with self._lock:
             self._matrix[server] = rows
-            self._matrix_ts[server] = self._stale_mem_ts() if used_stale else time.time()
-            # 倒排索引依赖对应 server 的 matrix，重拉后仅失效该 server 索引
+            self._matrix_ts[server] = self._stale_mem_ts() if used_stale else ts
             self._by_key.pop(server, None)
+            self._by_key_ts.pop(server, None)
             return rows
 
     def items(
@@ -252,9 +293,9 @@ class Penguin:
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._items is not None and now - self._items_ts <= self.ttl:
+                if self._items is not None and self._items_ts <= now + 300.0 and now - self._items_ts <= self.ttl:
                     return self._items
-        rows, used_stale = self._get(
+        rows, used_stale, ts = self._get(
             "items",
             f"{BASE}/items",
             refresh,
@@ -263,7 +304,7 @@ class Penguin:
         )
         with self._lock:
             self._items = rows
-            self._items_ts = self._stale_mem_ts() if used_stale else time.time()
+            self._items_ts = self._stale_mem_ts() if used_stale else ts
             return self._items
 
     # ------------------------------------------------------------ 索引
@@ -291,9 +332,8 @@ class Penguin:
         for it in items:
             alias = it.get("alias") or {}
             for vals in alias.values():
-                if isinstance(vals, str):
-                    vals = [vals]
-                if q in (vals or []):
+                val_list = [vals] if isinstance(vals, str) else (vals or [])
+                if q in val_list:
                     return it
         # 3) 名称包含（仅对 ≥2 字查询词生效，单字只走精确匹配与别名，防止错配其他材料）
         if len(q) < 2:
@@ -310,27 +350,39 @@ class Penguin:
     # ------------------------------------------------------------ 掉率
     def _matrix_index(self, server: str = "CN") -> Dict[Tuple[str, str], Dict[str, Any]]:
         server = _norm_server(server)
+        now = time.time()
         with self._lock:
             existing = self._by_key.get(server)
-            if existing:
+            idx_ts = self._by_key_ts.get(server, 0.0)
+            mat_ts = self._matrix_ts.get(server, 0.0)
+            if existing is not None and idx_ts == mat_ts and mat_ts <= now + 300.0 and now - mat_ts <= self.ttl:
                 return existing
+        rows = self.matrix(server)
+        with self._lock:
+            mat_ts = self._matrix_ts.get(server, 0.0)
         idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for row in self.matrix(server):
+        for row in rows:
             key = (row.get("stageId", ""), str(row.get("itemId", "")))
             idx[key] = row
         with self._lock:
-            self._by_key[server] = idx
+            if self._matrix_ts.get(server, 0.0) == mat_ts:
+                self._by_key[server] = idx
+                self._by_key_ts[server] = mat_ts
         return idx
 
     @staticmethod
     def _rate(row: Optional[Dict[str, Any]]) -> float:
         if not row:
             return 0.0
-        times = row.get("times") or 0
-        qty = row.get("quantity") or 0
-        if not times:
+        try:
+            times = float(row.get("times") or 0)
+            qty = float(row.get("quantity") or 0)
+        except (TypeError, ValueError):
             return 0.0
-        return qty / times
+        if not (math.isfinite(times) and math.isfinite(qty)) or times <= 0 or qty <= 0:
+            return 0.0
+        rate = qty / times
+        return rate if math.isfinite(rate) and rate > 0 else 0.0
 
     def drop_rate(self, stage_id: str, item_id: Any, server: str = "CN") -> Optional[Dict[str, Any]]:
         row = self._matrix_index(server).get((stage_id, str(item_id)))
@@ -396,10 +448,17 @@ class Penguin:
             stype = (s.get("stageType") or "").upper()
             if stype in _EXCLUDE_STAGE_TYPES:
                 continue
-            # 过滤已结束的活动关与常驻插曲/别传混合样本，与 best_stages 口径保持一致
-            if stype == "ACTIVITY" and not self.current_event(s, server):
+            # 过滤已结束的活动关与常驻插曲/别传混合样本，非活动关同样走 stage_open 校验
+            if stype == "ACTIVITY":
+                if not self.current_event(s, server):
+                    continue
+            elif not self.stage_open(s, server):
                 continue
-            if not s.get("apCost"):
+            try:
+                ap_f = float(s.get("apCost") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(ap_f) or ap_f <= 0:
                 continue
             out.append(s)
         return out
@@ -441,27 +500,36 @@ class Penguin:
                 continue
             if not include_event and stype == "ACTIVITY":
                 continue
-            # 活动关卡只留「当期活动」：旧活动/别传插曲的掉率混了活动期与非活动期，不可信
-            if stype == "ACTIVITY" and not self.current_event(st, server):
+            # 活动关卡只留「当期活动」；非活动关校验 stage_open 拦截外服未开或已关关卡
+            if stype == "ACTIVITY":
+                if not self.current_event(st, server):
+                    continue
+            elif not self.stage_open(st, server):
                 continue
-            if not st.get("apCost"):
+            try:
+                ap = float(st.get("apCost") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(ap) or ap <= 0:
                 continue
             per_run = self._rate(row)
-            if per_run <= 0:
+            if not math.isfinite(per_run) or per_run <= 0:
                 continue
-            ap = st.get("apCost") or 0
+            expected_ap = ap / per_run
+            if not math.isfinite(expected_ap) or expected_ap <= 0:
+                continue
             rows.append({
                 "stage": st,
                 "stage_id": sid,
                 "code": code,
                 "zone_id": st.get("zoneId"),
                 "stage_type": stype,
-                "ap_cost": ap,
+                "ap_cost": st.get("apCost") or ap,
                 "per_run": per_run,
                 "rate": per_run,
                 "times": times,
-                "ap_per_unit": ap / per_run if per_run else 0.0,
-                "expected_ap": ap / per_run if per_run else 0.0,
+                "ap_per_unit": expected_ap,
+                "expected_ap": expected_ap,
             })
         # 同一关卡可能有「普通/磨难」等多个 stageId，按关卡代号去重，
         # 保留样本量最大的那条（最能代表真实掉率）。
@@ -472,5 +540,6 @@ class Penguin:
             if cur is None or r["times"] > cur["times"]:
                 dedup[key] = r
         rows = list(dedup.values())
-        rows.sort(key=lambda r: (-r["per_run"], -r["times"]))
-        return item, rows[:limit]
+        # 按单件期望理智升序排序，确保 1-7 等低理智高性价比关卡不被高理智单次掉落略高关截断
+        rows.sort(key=lambda r: (r["expected_ap"], -r["times"]))
+        return item, rows[: max(0, int(limit))]

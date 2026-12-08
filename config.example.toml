@@ -5,7 +5,7 @@
 # 总开关
 enabled = true
 # 配置版本号，请勿手动改小
-config_version = "2.6.10"
+config_version = "2.6.11"
 
 [basic]
 # 指令前缀（可配多个，大小写不敏感；留空则只走自然语言）
@@ -22,7 +22,7 @@ scan_recruit_image = true
 [render]
 # 是否发送图片卡片（关掉只发文字）
 send_image = true
-# 卡片最大宽度（像素，600 ~ 2000）
+# 卡片最大宽度（像素，0 ~ 4096；0 表示按原画尺寸输出）
 max_width = 1080
 # 拉图 + 渲染超时（秒），超时回退为纯文字
 timeout_sec = 45.0
@@ -84,6 +84,31 @@ platform = "qq"
 persona = true
 # 生成人设文案超时（秒）
 timeout_sec = 30.0
+
+[guide]
+# 【实验性功能 · 默认关闭】开启活动期 B 站摆完挂机攻略自动监测与推送（启用后请填写下方 UP 主列表）
+enabled = false
+# 监测的 B 站 UP 主 UID 或个人空间链接，支持用 # 加备注（每行一位）
+# 示例：["31009079 # 萧然Q", "https://space.bilibili.com/13164144"]
+up_list = []
+# 标题包含任意一条关键词即命中
+include_keywords = ["摆完挂机"]
+# 标题包含任意一条排除词则跳过（避免推送终末地、其他游戏或录播）
+exclude_keywords = ["终末地", "直播回放", "录播", "原神", "星穹铁道", "绝区零", "鸣潮"]
+# 活动或二阶段开启后持续监测的时长（小时，默认 2 小时；某 UP 命中后立即停检该 UP）
+window_hours = 2.0
+# 开服前提前回溯视频发布时间的分钟数（默认 90 分钟，防止提前开门抢跑漏推）
+pre_open_minutes = 90
+# 监测窗口内的轮询间隔（分钟，默认 3 分钟）
+poll_interval_minutes = 3
+# 单轮每个群最多推送的视频条数上限（防单关连发刷屏）
+max_push_per_round = 5
+# 是否同时监测活动二阶段（EX / S / MO 关等）开放节点
+include_phases = true
+# 全天候监测开关（默认关闭，仅在活动/二阶段开启后监测）
+always_monitor = false
+# 攻略推送群号列表（留空时自动复用 [broadcast].group_ids，填写则单独覆写）
+group_ids = []
 
 [permission]
 # 管理员 QQ 号，不受黑白名单限制

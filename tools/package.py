@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ DIST = ROOT / "dist"
 NAME = "arkmaster_arknights_master"
 TARGET = DIST / NAME
 ZIP = DIST / f"{NAME}.zip"
+
+
 def _detect_installed_dir() -> Path:
     """自动定位本机 MaiBot 插件安装目录（支持通过 MAIBOT_PLUGINS_DIR 覆盖）。"""
     env_dir = os.environ.get("MAIBOT_PLUGINS_DIR", "").strip()
@@ -28,9 +31,10 @@ def _detect_installed_dir() -> Path:
         return Path(env_dir) / "github_arkmaster_arknights-master"
     base = Path(os.path.expandvars(r"%APPDATA%\MaiBotOneKeyDesktop"))
     if base.exists():
-        for cand in sorted(base.glob(r"*\modules\MaiBot\plugins")):
-            if cand.is_dir():
-                return cand / "github_arkmaster_arknights-master"
+        cands = [cand for cand in base.glob(r"*\modules\MaiBot\plugins") if cand.is_dir()]
+        if cands:
+            cands.sort(key=lambda p: p.parent.stat().st_mtime, reverse=True)
+            return cands[0] / "github_arkmaster_arknights-master"
     return base / "modules" / "MaiBot" / "plugins" / "github_arkmaster_arknights-master"
 
 
@@ -46,12 +50,80 @@ INCLUDE_FILES = [
     "webui.json",
 ]
 INCLUDE_DIRS = ["arkmaster", "assets", "webui"]
-SKIP_NAMES = {"__pycache__", "data", ".pytest_cache"}
+SKIP_NAMES = {
+    "__pycache__",
+    "data",
+    ".pytest_cache",
+    ".ruff_cache",
+    "Thumbs.db",
+    ".DS_Store",
+    "desktop.ini",
+    "config.toml",
+}
 SKIP_SUFFIX = {".pyc", ".pyo"}
 
 
-def _ignore(_dir: str, names: list[str]) -> set[str]:
-    return {n for n in names if n in SKIP_NAMES or Path(n).suffix in SKIP_SUFFIX}
+def _is_skipped_name(name: str) -> bool:
+    return (
+        name in SKIP_NAMES
+        or Path(name).suffix in SKIP_SUFFIX
+        or name.endswith((".local.toml", "_state.json"))
+        or ".tmp." in name
+    )
+
+
+def _ignore(cur_dir: str, names: list[str]) -> set[str]:
+    skipped: set[str] = set()
+    for n in names:
+        if _is_skipped_name(n):
+            skipped.add(n)
+            continue
+        p = Path(cur_dir) / n
+        if p.is_symlink():
+            raise SystemExit(f"禁止打包符号链接：{p}")
+    return skipped
+
+
+def _assert_safe_sources() -> None:
+    """拒绝任何符号链接与仓库目录外逃逸路径，防止越界打包敏感文件。"""
+    real_root = os.path.realpath(str(ROOT))
+
+    def _check_path(p: Path) -> None:
+        if p.is_symlink():
+            raise SystemExit(f"禁止打包符号链接：{p}")
+        real_p = os.path.realpath(str(p))
+        try:
+            in_root = os.path.commonpath([real_root, real_p]) == real_root
+        except ValueError:
+            in_root = False
+        if not in_root:
+            raise SystemExit(f"禁止打包仓库外路径：{p} -> {real_p}")
+
+    for name in INCLUDE_FILES:
+        src = ROOT / name
+        if not src.exists():
+            raise SystemExit(f"缺少必需分发文件：{src}")
+        _check_path(src)
+
+    for name in INCLUDE_DIRS:
+        root_dir = ROOT / name
+        if not root_dir.is_dir():
+            raise SystemExit(f"缺少必需分发目录：{root_dir}")
+        _check_path(root_dir)
+        for cur, dirs, files in os.walk(root_dir, followlinks=False):
+            cur_p = Path(cur)
+            keep_dirs: list[str] = []
+            for d in dirs:
+                if _is_skipped_name(d):
+                    continue
+                dp = cur_p / d
+                _check_path(dp)
+                keep_dirs.append(d)
+            dirs[:] = keep_dirs
+            for f in files:
+                if _is_skipped_name(f):
+                    continue
+                _check_path(cur_p / f)
 
 
 def _copy_text(src: Path, dst: Path) -> None:
@@ -69,9 +141,7 @@ def _copy_text(src: Path, dst: Path) -> None:
 
 
 def _check_manifest() -> None:
-    """打包前先确认 manifest 能被 `json.load` 原样解析（不带 BOM）。"""
-    import json
-
+    """打包前校验 manifest、webui.json（UTF-8 无 BOM + JSON 合法）以及多处版本号一致。"""
     path = ROOT / "_manifest.json"
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -80,11 +150,35 @@ def _check_manifest() -> None:
     for key in ("manifest_version", "id", "version", "name"):
         if not data.get(key):
             raise SystemExit(f"_manifest.json 缺少字段：{key}")
-    print(f"manifest OK：{data['id']} v{data['version']}（{data['name']}）")
+
+    webui_path = ROOT / "webui.json"
+    if not webui_path.exists():
+        raise SystemExit("缺少 webui.json")
+    webui_raw = webui_path.read_bytes()
+    if webui_raw.startswith(b"\xef\xbb\xbf"):
+        raise SystemExit("webui.json 带 UTF-8 BOM，请另存为「UTF-8 无 BOM」")
+    webui_data = json.loads(webui_raw.decode("utf-8"))
+    if not isinstance(webui_data, dict):
+        raise SystemExit("webui.json 根节点必须为 JSON 对象")
+
+    ver = str(data["version"])
+    checks = [
+        (ROOT / "plugin.py", r'CONFIG_VERSION\s*=\s*"([^"]+)"', "plugin.py:CONFIG_VERSION"),
+        (ROOT / "arkmaster" / "__init__.py", r'__version__\s*=\s*"([^"]+)"', "arkmaster/__init__.py:__version__"),
+        (ROOT / "config.example.toml", r'(?m)^\s*config_version\s*=\s*"([^"]+)"', "config.example.toml:config_version"),
+    ]
+    for fpath, pat, label in checks:
+        m = re.search(pat, fpath.read_text(encoding="utf-8"))
+        found = m.group(1) if m else "<缺失>"
+        if found != ver:
+            raise SystemExit(f"版本号不一致：_manifest.json={ver}，但 {label}={found}")
+
+    print(f"manifest & webui OK：{data['id']} v{ver}（{data['name']}）")
 
 
 def build() -> int:
     _check_manifest()
+    _assert_safe_sources()
     if TARGET.exists():
         shutil.rmtree(TARGET)
     TARGET.mkdir(parents=True)
@@ -100,17 +194,24 @@ def build() -> int:
         for path in sorted(TARGET.rglob("*")):
             if path.is_file():
                 zf.write(path, Path(NAME) / path.relative_to(TARGET))
+        # 显式写入空 data/ 目录项，确保解压后目录存在
+        data_info = zipfile.ZipInfo(f"{NAME}/data/")
+        data_info.external_attr = 0o755 << 16
+        zf.writestr(data_info, b"")
 
-    # 产物净度强校验：严禁夹带个人 config.toml、字节码缓存或审计报告
+    # 产物净度强校验：严禁夹带个人 config.toml、本地覆盖配置、状态文件、系统垃圾、字节码或审计报告
     with zipfile.ZipFile(ZIP, "r") as zf:
         bad_entries: list[str] = []
         for entry in zf.namelist():
             parts = [p for p in entry.replace("\\", "/").split("/") if p]
             base = parts[-1] if parts else ""
             if (
-                base == "config.toml"
+                base in ("config.toml", "Thumbs.db", ".DS_Store", "desktop.ini")
                 or "__pycache__" in parts
-                or base.endswith((".pyc", ".pyo"))
+                or ".pytest_cache" in parts
+                or ".ruff_cache" in parts
+                or base.endswith((".pyc", ".pyo", ".local.toml", "_state.json"))
+                or ".tmp." in base
                 or (base.upper().startswith("AUDIT") and base.lower().endswith(".md"))
             ):
                 bad_entries.append(entry)
@@ -126,18 +227,14 @@ def build() -> int:
 
 
 def _carry_over_personal_config() -> str | None:
-    """把已安装目录里 config.toml 的 admin_users 等个人设置抄到安装目录，并同步最新 config_version。"""
-    import json
+    """原样保留已安装目录里的 config.toml（仅剥离可能存在的 UTF-8 BOM）。
 
+    不再盲改 config_version，以免欺骗 MaiBot 宿主跳过新配置段（如 [calendar]/[guide]）的合并迁移。
+    """
     src = INSTALLED / "config.toml"
     if not src.exists():
         return None
-    # utf-8-sig 会把可能存在的 BOM 吃掉，避免它被原样搬回去
-    text = src.read_text(encoding="utf-8-sig")
-    ver = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8")).get("version", "")
-    if ver:
-        text = re.sub(r'(config_version\s*=\s*)"[^"]*"', rf'\1"{ver}"', text, count=1)
-    return text
+    return src.read_text(encoding="utf-8-sig")
 
 
 def install(*, copy_local_config: bool = False) -> int:
@@ -145,6 +242,7 @@ def install(*, copy_local_config: bool = False) -> int:
     if not INSTALLED.parent.exists():
         print(f"未找到 MaiBot 插件目录：{INSTALLED.parent}")
         return 1
+    _assert_safe_sources()
     keep = _carry_over_personal_config()
     INSTALLED.mkdir(parents=True, exist_ok=True)
     for name in INCLUDE_FILES:

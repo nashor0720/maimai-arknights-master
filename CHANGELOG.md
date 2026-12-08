@@ -4,6 +4,34 @@
 
 ---
 
+## [2.6.11] - 2026-12-09
+
+### ✨ 活动期 B 站「摆完挂机」攻略监测（实验性，默认关闭）
+- **精准活动窗口监测与单 UP 独立早停**：新增 `[guide]` 配置段（面板显示为 **「摆完挂机攻略监测（实验性）」**，默认关闭）。开启并填写目标 B 站 UP 主 UID/主页链接后，在新活动或二阶段关卡（EX/S/MO 等）开启时间到达时立即触发首检（兼容提前 90 分钟抢跑投稿），并在开服后 2 小时内按轮询间隔持续监测；任意 UP 主发布符合关键词的摆完挂机攻略并完成推送后立即停止该 UP 在本窗口内的后续监测，非活动期零 B 站请求。
+- **罗德岛战术视频卡片与快捷指令**：新增 `arkmaster/bilibili.py` 与 `arkmaster/guide_render.py`，推送含高清封面、UP 主头像、播放/点赞/收藏数据、分 P 关卡速览与直达二维码（缺 `qrcode` 依赖时自动降级链接提示）的战术卡片；新增 `/ark 攻略`（手动查最新攻略）、`/ark 攻略 状态`（查看监测与早停进度）与管理员专用 `/ark 攻略 测试`（不污染去重状态）。
+- **严谨去重与防误判**：支持排除词过滤（默认排除终末地、录播及其他游戏）、重叠活动窗口归属追踪（不误早停相邻窗口）、单轮推送上限积压续推、全天候模式 30 天单调基线防复推、风控/HTTP 412 指数退避与目标群全退避零请求跳过。
+
+### 🛡️ 全量安全与权限防线加固
+- **严格会话权限边界（Fail-Closed）**：`_tool_block()` 严禁从 `_session_ctx` 借用 `user_id`，杜绝非白名单群内管理员发言后被同群普通成员借权绕过；裸 `user_id` 缺上下文及未知 MD5 均按 `unknown_scope` 保守拦截；`/ark 攻略 测试`、`/ark 播报 测试`、`/ark 日历 刷新` 统一强制管理员 Fail-Closed 校验与冷却，非管理员 `/ark 攻略` 增加会话冷却。
+- **间接提示词注入与信息泄漏防护**：活动播报 `_persona_reminder()` 对 PRTS 外部名称/时间清洗脱敏并用 `<untrusted_data>` 隔离，校验模型输出长度与中英文提示词泄漏特征；`_skill_names` 仅收录规范官方技能名防止跨群内存污染；限制 `/ark` 命令体最大长度 120 字；被拦截自然语言静默返回 `None` 不阻断宿主聊天；入口即拦截自身消息；查询日志剥离 `_ctx` 并对群号/QQ/会话号打码，报错文案全面脱敏。
+- **ReDoS、OOM 与多线程安全修复**：重写 `recruit.py` / `calendar.py` / `wikitext.py` 高复杂度正则消除指数/三次方回溯风险；`guide_render` / `calendar_render` / `enemy_render` 改为原图坐标空间先裁后缩并转 RGBA 防止极端纵横比图 OOM；`FontLibrary` 改用 `threading.local()` 消除 FreeType 跨线程共享崩溃；`AssetStore` 异步落盘改用 `img.copy()` 消除并发 `save`/`close` 竞态，`prune_disk()` 拒绝符号链接与非规范文件名并新增 `reopen_stores()` 防止关闭后复活；`recruit_scan` 强化解前体积校验、像素/单边上限、连通域预算与 4 秒内部 deadline。
+
+### 🧩 数据准确性、渲染与生命周期修复
+- **算法与数据源纠错**：修复 `Penguin.best_stages()` 排序基准改为按期望理智 `expected_ap` 升序；`Recruit.pool()` 在 `all_chars()` 为空时拒绝缓存残缺公招池；`normalize_tag()` 改为长标签优先并拦截歧义子串；`Prts._mem` 加上 256 项有界 LRU 上限，`all_enemies()` 校验 MediaWiki 错误响应且分页中断不落盘，`wikitext_resolved()` 拦截含 `|` 标题；`Yituliu` 过滤 `NaN`/`Inf` 估值；修复 `wikitext` 编号参数 `2=`、`section(level=1)` 与 `parse_int("5weeks")` 边界。
+- **渲染细节与边界防护**：钳制 `drop_render` 稀有度范围 `[0, 6]` 与全链路负 `limit`/`max_events`，清洗药丸/标签内换行符，校验 `e2_focus_v2.json` 有限值并按 `max(W, H)` 缩放对焦图，修复 `calendar_render` 超限首块条目溢出与 `O(N^2)` 纵坐标累计。
+- **事件循环与生命周期**：`on_unload()` 首行原子置位 `_unloading` 并并发收敛后台任务；`on_config_update()` 加 `asyncio.Lock` 串行化；`ArkService` 所有懒属性关闭后拒绝访问；关键词回复冷却在延迟前原子预占位防并发连发；JSON 状态写盘全面下放后台线程池避免阻塞主事件循环；修复 `render.send_image=False` 播报路径与非 24 倍数 `hours_before` 静音时段偏差。
+
+### 🎨 WebUI 状态机与无障碍修复
+- **根除 >24 张海报无限 LRU RPC 循环**：`webui/calendar.html` 引入本视图已升清记录 `hdUpgradedInView`、DOM 清晰度检测与单视图上限，超过 24 张海报时升清完成后自动终止，不再与 24 项 LRU 缓存冲突引发请求风暴。
+- **消除刷新/同步轮询竞态与前后端契约对齐**：引入动作与轮询世代号（`pollSeq` / `refreshActionSeq` / `syncActionSeq`），防止在途旧 `sync_status` 响应误把刚启动的同步判为完成；后端将 `warn` 视为降级且不设 60s 冷却，前端 `renderSyncChips` 透出 `r.detail || r.error`。
+- **安全与键盘无障碍**：独立窗口模式严格校验 `message` 来源，所有动态映射改用 `Object.create(null)` 并拦截 `__proto__`/`constructor`/`prototype`；所有卡片补齐 `role="button" tabindex="0"`、`:focus-visible` 与 `Enter`/`Space` 监听；首屏预算略过缩略图时弹窗仍预留容器供原画回填；响应 `res.disabled` 立即停止重试，过滤 `NaN` 进度并在 `beforeunload` 断开 `MutationObserver` 与清理定时器。
+
+### 📝 打包、配置治理与测试体系
+- **安全打包与无损迁移**：`tools/package.py` 打包前拒绝符号链接与仓库外路径、校验 `webui.json` 无 BOM 与多处版本号一致、写入空 `data/` 目录项并扩充脏文件黑名单；停止盲改已安装 `config.toml` 的 `config_version`，完整交由 MaiBot 宿主执行配置段合并迁移；`tools/validate_config.py` 严格拒绝 `_manifest.json` / `webui.json` 的 UTF-8 BOM。
+- **配置与测试可信度升级**：补齐 `_LEGACY_NUM_BOUNDS` 全部 11 项遗漏字段与浮点取整；`tests/test_plugin.py` 解除 `stub_sdk` 抢占使真 SDK 下 `quick --strict` 实现 23/23 零跳过全绿，隔离 `quick` 模式离线运行并新增全量安全审计与强化 WebUI 沙盒回归测试；`stub_sdk` 补齐 `Field` 数值边界校验。
+
+---
+
 ## [2.6.10] - 2026-12-07
 
 ### 🧩 公招已勾选标签识图修复与防护

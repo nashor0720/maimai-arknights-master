@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import List, Optional, Sequence, Tuple
 
@@ -31,6 +32,7 @@ RIGHT_W = INNER_W - LEFT_W - COL_GAP  # 600
 CARD_GAP = 14
 CARD_PAD = 20
 CARD_RADIUS = 14
+_MAX_SUBCARD_H = 10000
 
 Color = Tuple[int, int, int]
 
@@ -216,26 +218,41 @@ def _render_hero(enemy: Enemy, assets) -> Image.Image:
     dd.text((22, 10), "ENEMY DOSSIER", font=fwm, fill=(255, 255, 255, 13), anchor="la")
     hero.alpha_composite(deco, (0, 0))
 
-    # 右侧可选剧情立绘渐隐融合
+    # 右侧可选剧情立绘渐隐融合（先在原图坐标系裁剪视窗再缩放，杜绝极端宽高比整图放大 OOM）
     if portrait is not None:
-        art_w = 430
-        src = _crop_alpha(portrait)
-        scale = max(art_w / max(1, src.width), (h * 1.12) / max(1, src.height))
-        nw, nh = max(1, int(src.width * scale)), max(1, int(src.height * scale))
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        crop_x = max(0, (nw - art_w) // 2)
-        crop_y = 0
-        cropped = resized.crop((crop_x, crop_y, crop_x + art_w, crop_y + h))
-        # 左侧与底部柔和渐隐
-        fade = Image.new("L", (art_w, h), 255)
-        fd = ImageDraw.Draw(fade)
-        fade_left = 150
-        for px in range(fade_left):
-            a = int(255 * (px / fade_left) ** 1.35)
-            fd.line((px, 0, px, h), fill=a)
-        alpha = ImageChops.multiply(cropped.split()[3], fade)
-        cropped.putalpha(alpha)
-        hero.alpha_composite(cropped, (INNER_W - art_w, 0))
+        try:
+            art_w = 430
+            src = _crop_alpha(portrait)
+            try:
+                sw, sh = src.size
+                if sw > 0 and sh > 0:
+                    scale = max(art_w / float(sw), (h * 1.12) / float(sh))
+                    nw = max(art_w, int(round(sw * scale)))
+                    nh = max(h, int(round(sh * scale)))
+                    crop_x = max(0, (nw - art_w) // 2)
+                    sx0 = max(0, int(math.floor(crop_x * sw / float(nw))))
+                    sx1 = min(sw, max(sx0 + 1, int(math.ceil((crop_x + art_w) * sw / float(nw)))))
+                    sy1 = min(sh, max(1, int(math.ceil(h * sh / float(nh)))))
+                    roi = src.crop((sx0, 0, sx1, sy1))
+                    try:
+                        cropped = roi.resize((art_w, h), Image.LANCZOS)
+                    finally:
+                        roi.close()
+                    fade = Image.new("L", (art_w, h), 255)
+                    fd = ImageDraw.Draw(fade)
+                    fade_left = 150
+                    for px in range(fade_left):
+                        a = int(255 * (px / fade_left) ** 1.35)
+                        fd.line((px, 0, px, h), fill=a)
+                    alpha = ImageChops.multiply(cropped.split()[3], fade)
+                    fade.close()
+                    cropped.putalpha(alpha)
+                    hero.alpha_composite(cropped, (INNER_W - art_w, 0))
+                    cropped.close()
+            finally:
+                src.close()
+        except Exception:
+            pass
 
     # 左侧敌人头像
     ax, ay, av_size = 26, 26, 112
@@ -397,7 +414,7 @@ def _render_stats_card(
         div_inc = min(14, rem)
         div_gap += div_inc
         rem = max(0, rem - div_inc)
-    total_h = pad + header_h + core_h + ((div_gap + param_rows * param_step) if params else 0) + pad + rem
+    total_h = min(_MAX_SUBCARD_H, max(60, pad + header_h + core_h + ((div_gap + param_rows * param_step) if params else 0) + pad + rem))
     top_pad_shift = rem // 2
 
     card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
@@ -434,7 +451,7 @@ def _render_stats_card(
             d.rounded_rectangle((pad, y, pad + inner, y + bar_h), radius=6, fill=bg)
             vals = [f"Lv.{lv.index}", lv.hp or "-", lv.atk or "-", lv.defense or "-", lv.res or "-"]
             cx = pad
-            for ci, ((_t, cw), v) in enumerate(zip(cols, vals)):
+            for ci, ((_t, cw), v) in enumerate(zip(cols, vals, strict=True)):
                 fg = accent if ci == 0 else T.TITLE
                 d.text((cx + cw / 2, y + bar_h / 2), v, font=f_td, fill=fg, anchor="mm")
                 cx += cw
@@ -563,7 +580,7 @@ def _render_resist_card(
     if not imm_rows and not vul_rows:
         used_body_h = 26
 
-    total_h = pad + 36 + max(base_body_h + add, used_body_h) + pad
+    total_h = min(_MAX_SUBCARD_H, max(60, pad + 36 + max(base_body_h + add, used_body_h) + pad))
     top_shift = max(0, (total_h - (pad + 36 + used_body_h + pad)) // 2)
 
     card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
@@ -673,7 +690,7 @@ def _render_mechanics_card(
         if phase_specs:
             body_h -= 10
 
-        total_h = pad + 36 + body_h + pad
+        total_h = min(_MAX_SUBCARD_H, max(60, pad + 36 + body_h + pad))
         card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
         d = ImageDraw.Draw(card)
         d.rounded_rectangle((0, 0, w - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
@@ -721,7 +738,7 @@ def _render_mechanics_card(
     if rendered and add > 0:
         item_gap_extra = min(6, add // max(1, len(rendered)))
     used_extra = item_gap_extra * max(0, len(rendered) - 1) if rendered else 0
-    total_h = pad + 36 + base_body_h + max(add, used_extra) + pad
+    total_h = min(_MAX_SUBCARD_H, max(60, pad + 36 + base_body_h + max(add, used_extra) + pad))
     top_shift = max(0, (add - used_extra) // 2) if (not rendered or len(rendered) <= 4) else 0
 
     card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
@@ -800,7 +817,7 @@ def _render_skills_card(
             row_specs.append([_prep(skills[-1], inner)])
 
         body_h = sum(r[0][4] for r in row_specs) + 10 * max(0, len(row_specs) - 1)
-        total_h = pad + 36 + body_h + pad
+        total_h = min(_MAX_SUBCARD_H, max(60, pad + 36 + body_h + pad))
         card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
         d = ImageDraw.Draw(card)
         d.rounded_rectangle((0, 0, w - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
@@ -832,7 +849,7 @@ def _render_skills_card(
             it[4] += q + (1 if idx < r else 0)
         body_h += add
 
-    total_h = pad + 36 + body_h + pad
+    total_h = min(_MAX_SUBCARD_H, max(60, pad + 36 + body_h + pad))
     card = Image.new("RGBA", (w, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(card)
     d.rounded_rectangle((0, 0, w - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
@@ -864,180 +881,207 @@ def _col_height(cards: Sequence[Image.Image]) -> int:
     return sum(c.height for c in cards) + CARD_GAP * max(0, len(cards) - 1) if cards else 0
 
 
+def _close_images(imgs: Sequence[Optional[Image.Image]]) -> None:
+    seen: set[int] = set()
+    for im in imgs:
+        if im is None or id(im) in seen:
+            continue
+        seen.add(id(im))
+        try:
+            im.close()
+        except Exception:
+            pass
+
+
 def render_enemy(enemy: Enemy, assets=None, note: str = "") -> Image.Image:
     """渲染完整的敌人战术档案卡（参照干员卡 Bento 自适应排布，消除左右大留白）。"""
     accent = _accent_for(enemy)
-    hero = _render_hero(enemy, assets)
-    lv0 = enemy.levels[0] if enemy.levels else None
-    skills = list(lv0.skills) if (lv0 and lv0.skills) else []
-    has_skills = bool(skills)
+    created: List[Image.Image] = []
 
-    # 基准双栏方案（std）：左 [属性, 抗性] / 右 [机制, 技能?]
-    st_std = _render_stats_card(enemy, accent, LEFT_W)
-    re_std = _render_resist_card(enemy, accent, LEFT_W)
-    me_std = _render_mechanics_card(enemy, accent, RIGHT_W)
-    sk_std = _render_skills_card(skills, accent, RIGHT_W) if has_skills else None
+    def _track(im: Image.Image) -> Image.Image:
+        created.append(im)
+        return im
 
-    l_std = _col_height([st_std, re_std])
-    r_std = _col_height([me_std] + ([sk_std] if sk_std is not None else []))
-    gap_std = abs(l_std - r_std)
+    try:
+        hero = _track(_render_hero(enemy, assets))
+        lv0 = enemy.levels[0] if enemy.levels else None
+        skills = list(lv0.skills) if (lv0 and lv0.skills) else []
+        has_skills = bool(skills)
 
-    # 候选布局：(不平衡度, 优先级, 模式名, lw, rw, left_spec, right_spec, bottom_cards)
-    # 优先级越小越偏向标准紧凑布局；仅当能显著缩小不平衡度时切换流式布局
-    chosen_mode = "std"
-    left_w, right_w = LEFT_W, RIGHT_W
-    left_cards: List[Image.Image] = [st_std, re_std]
-    right_cards: List[Image.Image] = [me_std] + ([sk_std] if sk_std is not None else [])
-    bottom_cards: List[Image.Image] = []
+        # 基准双栏方案（std）：左 [属性, 抗性] / 右 [机制, 技能?]
+        st_std = _track(_render_stats_card(enemy, accent, LEFT_W))
+        re_std = _track(_render_resist_card(enemy, accent, LEFT_W))
+        me_std = _track(_render_mechanics_card(enemy, accent, RIGHT_W))
+        sk_std = _track(_render_skills_card(skills, accent, RIGHT_W)) if has_skills else None
 
-    if gap_std > 90:
-        best_score = (gap_std, 0)
+        l_std = _col_height([st_std, re_std])
+        r_std = _col_height([me_std] + ([sk_std] if sk_std is not None else []))
+        gap_std = abs(l_std - r_std)
 
-        # 方案 2（无技能短机制，如源石虫/普通/精英怪）：双等宽栏，左 [属性] / 右 [机制, 抗性]
-        if not has_skills and (l_std - r_std) > 120:
-            eq_lw = (INNER_W - COL_GAP) // 2
-            eq_rw = INNER_W - eq_lw - COL_GAP
-            st_eq = _render_stats_card(enemy, accent, eq_lw)
-            me_eq = _render_mechanics_card(enemy, accent, eq_rw)
-            re_eq = _render_resist_card(enemy, accent, eq_rw)
-            g_eq = abs(_col_height([st_eq]) - _col_height([me_eq, re_eq]))
-            if g_eq + 30 < best_score[0]:
-                best_score = (g_eq, 1)
-                chosen_mode = "move_resist"
-                left_w, right_w = eq_lw, eq_rw
-                left_cards = [st_eq]
-                right_cards = [me_eq, re_eq]
-                bottom_cards = []
+        # 候选布局：(不平衡度, 优先级, 模式名, lw, rw, left_spec, right_spec, bottom_cards)
+        # 优先级越小越偏向标准紧凑布局；仅当能显著缩小不平衡度时切换流式布局
+        chosen_mode = "std"
+        left_w, right_w = LEFT_W, RIGHT_W
+        left_cards: List[Image.Image] = [st_std, re_std]
+        right_cards: List[Image.Image] = [me_std] + ([sk_std] if sk_std is not None else [])
+        bottom_cards: List[Image.Image] = []
 
-        # 方案 3（多技能领袖，如爱国者/蒸汽骑士）：左 [属性, 抗性] / 右 [机制]，底部全宽双列 [敌方技能]
-        if has_skills and (r_std - l_std) > 120:
-            g_sb = abs(l_std - me_std.height)
-            cand_lw, cand_rw = LEFT_W, RIGHT_W
-            cand_l = [st_std, re_std]
-            cand_r = [me_std]
-            # 若单靠机制仍明显高于左栏，尝试小幅加宽右栏（386 / 634）减少折行
-            if me_std.height - l_std > 110:
-                alt_lw, alt_rw = 386, INNER_W - 386 - COL_GAP
-                st_a = _render_stats_card(enemy, accent, alt_lw)
-                re_a = _render_resist_card(enemy, accent, alt_lw)
-                me_a = _render_mechanics_card(enemy, accent, alt_rw)
-                g_a = abs(_col_height([st_a, re_a]) - me_a.height)
-                if g_a + 16 < g_sb:
-                    g_sb = g_a
-                    cand_lw, cand_rw = alt_lw, alt_rw
-                    cand_l, cand_r = [st_a, re_a], [me_a]
-            if g_sb + 30 < best_score[0]:
-                best_score = (g_sb, 2)
-                chosen_mode = "skills_bottom"
-                left_w, right_w = cand_lw, cand_rw
-                left_cards = cand_l
-                right_cards = cand_r
-                bottom_cards = [_render_skills_card(skills, accent, INNER_W, two_col=True)]
+        if gap_std > 90:
+            best_score = (gap_std, 0)
 
-        # 方案 4（超长机制巨型领袖，如奎隆/黑蛇）：上排双栏 [属性] | [抗性]，下方全宽 [机制] + [双列技能]
-        if best_score[0] > 130 and (me_std.height - l_std) > 110:
-            fs_lw = 540
-            fs_rw = INNER_W - fs_lw - COL_GAP
-            st_fs = _render_stats_card(enemy, accent, fs_lw)
-            re_fs = _render_resist_card(enemy, accent, fs_rw)
-            g_fs = abs(st_fs.height - re_fs.height)
-            if g_fs + 30 < best_score[0]:
-                best_score = (g_fs, 3)
-                chosen_mode = "full_stack"
-                left_w, right_w = fs_lw, fs_rw
-                left_cards = [st_fs]
-                right_cards = [re_fs]
-                bottom_cards = [_render_mechanics_card(enemy, accent, INNER_W)]
-                if has_skills:
-                    bottom_cards.append(_render_skills_card(skills, accent, INNER_W, two_col=True))
+            # 方案 2（无技能短机制，如源石虫/普通/精英怪）：双等宽栏，左 [属性] / 右 [机制, 抗性]
+            if not has_skills and (l_std - r_std) > 120:
+                eq_lw = (INNER_W - COL_GAP) // 2
+                eq_rw = INNER_W - eq_lw - COL_GAP
+                st_eq = _track(_render_stats_card(enemy, accent, eq_lw))
+                me_eq = _track(_render_mechanics_card(enemy, accent, eq_rw))
+                re_eq = _track(_render_resist_card(enemy, accent, eq_rw))
+                g_eq = abs(_col_height([st_eq]) - _col_height([me_eq, re_eq]))
+                if g_eq + 30 < best_score[0]:
+                    best_score = (g_eq, 1)
+                    chosen_mode = "move_resist"
+                    left_w, right_w = eq_lw, eq_rw
+                    left_cards = [st_eq]
+                    right_cards = [me_eq, re_eq]
+                    bottom_cards = []
 
-    # 微差底边齐平（Bento 对齐：把 <= 68px/卡 的差值均匀吸收到较短栏内）
-    cur_lh = _col_height(left_cards)
-    cur_rh = _col_height(right_cards)
-    delta = cur_rh - cur_lh
-    if delta > 0:
-        inc = min(delta, 68 * len(left_cards))
-        if chosen_mode in ("std", "skills_bottom"):
-            i_st = inc // 2
-            i_re = inc - i_st
-            left_cards = [
-                _render_stats_card(enemy, accent, left_w, extra_h=i_st),
-                _render_resist_card(enemy, accent, left_w, extra_h=i_re),
-            ]
-        else:
-            left_cards = [_render_stats_card(enemy, accent, left_w, extra_h=inc)]
-    elif delta < 0:
-        inc = min(-delta, 68 * len(right_cards))
-        if chosen_mode == "move_resist":
-            i_me = inc // 3
-            i_re = inc - i_me
-            right_cards = [
-                _render_mechanics_card(enemy, accent, right_w, extra_h=i_me),
-                _render_resist_card(enemy, accent, right_w, extra_h=i_re),
-            ]
-        elif chosen_mode == "full_stack":
-            right_cards = [_render_resist_card(enemy, accent, right_w, extra_h=inc)]
-        elif chosen_mode == "std" and has_skills:
-            i_me = inc // 2
-            i_sk = inc - i_me
-            right_cards = [
-                _render_mechanics_card(enemy, accent, right_w, extra_h=i_me),
-                _render_skills_card(skills, accent, right_w, extra_h=i_sk),
-            ]
-        else:
-            right_cards = [_render_mechanics_card(enemy, accent, right_w, extra_h=inc)]
+            # 方案 3（多技能领袖，如爱国者/蒸汽骑士）：左 [属性, 抗性] / 右 [机制]，底部全宽双列 [敌方技能]
+            if has_skills and (r_std - l_std) > 120:
+                g_sb = abs(l_std - me_std.height)
+                cand_lw, cand_rw = LEFT_W, RIGHT_W
+                cand_l = [st_std, re_std]
+                cand_r = [me_std]
+                # 若单靠机制仍明显高于左栏，尝试小幅加宽右栏（386 / 634）减少折行
+                if me_std.height - l_std > 110:
+                    alt_lw, alt_rw = 386, INNER_W - 386 - COL_GAP
+                    st_a = _track(_render_stats_card(enemy, accent, alt_lw))
+                    re_a = _track(_render_resist_card(enemy, accent, alt_lw))
+                    me_a = _track(_render_mechanics_card(enemy, accent, alt_rw))
+                    g_a = abs(_col_height([st_a, re_a]) - me_a.height)
+                    if g_a + 16 < g_sb:
+                        g_sb = g_a
+                        cand_lw, cand_rw = alt_lw, alt_rw
+                        cand_l, cand_r = [st_a, re_a], [me_a]
+                if g_sb + 30 < best_score[0]:
+                    best_score = (g_sb, 2)
+                    chosen_mode = "skills_bottom"
+                    left_w, right_w = cand_lw, cand_rw
+                    left_cards = cand_l
+                    right_cards = cand_r
+                    bottom_cards = [_track(_render_skills_card(skills, accent, INNER_W, two_col=True))]
 
-    mid_h = max(_col_height(left_cards), _col_height(right_cards))
-    bot_h = _col_height(bottom_cards)
+            # 方案 4（超长机制巨型领袖，如奎隆/黑蛇）：上排双栏 [属性] | [抗性]，下方全宽 [机制] + [双列技能]
+            if best_score[0] > 130 and (me_std.height - l_std) > 110:
+                fs_lw = 540
+                fs_rw = INNER_W - fs_lw - COL_GAP
+                st_fs = _track(_render_stats_card(enemy, accent, fs_lw))
+                re_fs = _track(_render_resist_card(enemy, accent, fs_rw))
+                g_fs = abs(st_fs.height - re_fs.height)
+                if g_fs + 30 < best_score[0]:
+                    best_score = (g_fs, 3)
+                    chosen_mode = "full_stack"
+                    left_w, right_w = fs_lw, fs_rw
+                    left_cards = [st_fs]
+                    right_cards = [re_fs]
+                    bottom_cards = [_track(_render_mechanics_card(enemy, accent, INNER_W))]
+                    if has_skills:
+                        bottom_cards.append(_track(_render_skills_card(skills, accent, INNER_W, two_col=True)))
 
-    footer_h = 40
-    _max_canvas_h = 12000
-    total_h = min(
-        _max_canvas_h,
-        MARGIN
-        + hero.height
-        + CARD_GAP
-        + mid_h
-        + (CARD_GAP + bot_h if bot_h else 0)
-        + CARD_GAP
-        + footer_h
-        + MARGIN,
-    )
-    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
+        # 微差底边齐平（Bento 对齐：把 <= 68px/卡 的差值均匀吸收到较短栏内）
+        cur_lh = _col_height(left_cards)
+        cur_rh = _col_height(right_cards)
+        delta = cur_rh - cur_lh
+        if delta > 0:
+            inc = min(delta, 68 * len(left_cards))
+            if chosen_mode in ("std", "skills_bottom"):
+                i_st = inc // 2
+                i_re = inc - i_st
+                left_cards = [
+                    _track(_render_stats_card(enemy, accent, left_w, extra_h=i_st)),
+                    _track(_render_resist_card(enemy, accent, left_w, extra_h=i_re)),
+                ]
+            else:
+                left_cards = [_track(_render_stats_card(enemy, accent, left_w, extra_h=inc))]
+        elif delta < 0:
+            inc = min(-delta, 68 * len(right_cards))
+            if chosen_mode == "move_resist":
+                i_me = inc // 3
+                i_re = inc - i_me
+                right_cards = [
+                    _track(_render_mechanics_card(enemy, accent, right_w, extra_h=i_me)),
+                    _track(_render_resist_card(enemy, accent, right_w, extra_h=i_re)),
+                ]
+            elif chosen_mode == "full_stack":
+                right_cards = [_track(_render_resist_card(enemy, accent, right_w, extra_h=inc))]
+            elif chosen_mode == "std" and has_skills:
+                i_me = inc // 2
+                i_sk = inc - i_me
+                right_cards = [
+                    _track(_render_mechanics_card(enemy, accent, right_w, extra_h=i_me)),
+                    _track(_render_skills_card(skills, accent, right_w, extra_h=i_sk)),
+                ]
+            else:
+                right_cards = [_track(_render_mechanics_card(enemy, accent, right_w, extra_h=inc))]
 
-    canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
-    canvas.alpha_composite(hero, (MARGIN, MARGIN))
+        mid_h = max(_col_height(left_cards), _col_height(right_cards))
+        bot_h = _col_height(bottom_cards)
 
-    mid_y = MARGIN + hero.height + CARD_GAP
-    ly = mid_y
-    for c in left_cards:
-        if ly < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ly))), (MARGIN, ly))
-        ly += c.height + CARD_GAP
+        footer_h = 40
+        _max_canvas_h = 12000
+        total_h = min(
+            _max_canvas_h,
+            MARGIN
+            + hero.height
+            + CARD_GAP
+            + mid_h
+            + (CARD_GAP + bot_h if bot_h else 0)
+            + CARD_GAP
+            + footer_h
+            + MARGIN,
+        )
+        content_bottom = total_h - MARGIN - footer_h - CARD_GAP
 
-    ry = mid_y
-    rx = MARGIN + left_w + COL_GAP
-    for c in right_cards:
-        if ry < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ry))), (rx, ry))
-        ry += c.height + CARD_GAP
+        canvas = _track(Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,)))
+        canvas.alpha_composite(hero, (MARGIN, MARGIN))
 
-    by = mid_y + mid_h + CARD_GAP
-    for c in bottom_cards:
-        if by < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - by))), (MARGIN, by))
-        by += c.height + CARD_GAP
+        mid_y = MARGIN + hero.height + CARD_GAP
+        ly = mid_y
+        for c in left_cards:
+            if ly < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - ly)))
+                canvas.alpha_composite(piece, (MARGIN, ly))
+                piece.close()
+            ly += c.height + CARD_GAP
 
-    # 统一页脚条（与干员/掉落/公招/日历卡保持一致的上下边距与圆角底条）
-    fy = total_h - MARGIN - footer_h
-    d = ImageDraw.Draw(canvas)
-    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=FOOTER_BG + (255,))
-    f_foot = T.fonts().regular(12)
-    left_note = note or "数据来源：PRTS Wiki · 敌方单位战术档案"
-    d.text((MARGIN + 16, fy + footer_h // 2), ellipsize(left_note, f_foot, INNER_W - 180), font=f_foot, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, fy + footer_h // 2), "arknights-master", font=f_foot, fill=T.TEXT_FAINT, anchor="rm")
+        ry = mid_y
+        rx = MARGIN + left_w + COL_GAP
+        for c in right_cards:
+            if ry < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - ry)))
+                canvas.alpha_composite(piece, (rx, ry))
+                piece.close()
+            ry += c.height + CARD_GAP
 
-    return canvas.convert("RGB")
+        by = mid_y + mid_h + CARD_GAP
+        for c in bottom_cards:
+            if by < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - by)))
+                canvas.alpha_composite(piece, (MARGIN, by))
+                piece.close()
+            by += c.height + CARD_GAP
+
+        # 统一页脚条（与干员/掉落/公招/日历卡保持一致的上下边距与圆角底条）
+        fy = total_h - MARGIN - footer_h
+        d = ImageDraw.Draw(canvas)
+        d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=FOOTER_BG + (255,))
+        f_foot = T.fonts().regular(12)
+        left_note = note or "数据来源：PRTS Wiki · 敌方单位战术档案"
+        d.text((MARGIN + 16, fy + footer_h // 2), ellipsize(left_note, f_foot, INNER_W - 180), font=f_foot, fill=T.TEXT_DIM, anchor="lm")
+        d.text((WIDTH - MARGIN - 16, fy + footer_h // 2), "arknights-master", font=f_foot, fill=T.TEXT_FAINT, anchor="rm")
+
+        return canvas.convert("RGB")
+    finally:
+        _close_images(created)
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:

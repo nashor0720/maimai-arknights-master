@@ -20,6 +20,7 @@ import io
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -27,13 +28,21 @@ try:
     import numpy as np
 except ImportError:  # pragma: no cover - 缺包保护：避免顶层硬导入拖垮整个插件加载
     np = None  # type: ignore[assignment]
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, PngImagePlugin
 
 from . import theme as T
 from .recruit import TAGS
 
 _LOG = logging.getLogger(__name__)
 _WARNED_NO_NUMPY = False
+
+try:
+    if getattr(PngImagePlugin, "MAX_TEXT_MEMORY", 64 * 1024 * 1024) > 4 * 1024 * 1024:
+        PngImagePlugin.MAX_TEXT_MEMORY = 4 * 1024 * 1024
+    if getattr(Image, "MAX_IMAGE_PIXELS", None) is None or Image.MAX_IMAGE_PIXELS > 32_000_000:
+        Image.MAX_IMAGE_PIXELS = 32_000_000
+except Exception:
+    pass
 
 # 截图上的文案 -> 规范标签（游戏里职业类标签带「干员」后缀）
 UI_LABELS: Dict[str, str] = {
@@ -74,14 +83,21 @@ UI_LABELS = {k: v for k, v in UI_LABELS.items() if v in TAGS}
 _NORM_H = 40          # 文字归一化后的高度
 _MIN_SCORE = 0.45     # 最佳匹配的最低相关系数
 _MIN_MARGIN = 0.10    # 与次优的最小差距（区分标签主要靠这个，不靠绝对分）
-_WIDTH_TOL = 0.24     # 已废弃：改为按字数拉伸比对
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024   # 单张待识别原图字节上限（与入口 8MB 构成双重兜底）
-_MAX_IMAGE_PIXELS = 40_000_000        # 40MP 像素上限，防止超大 PNG/JPEG 解压炸弹 OOM
+_MAX_IMAGE_PIXELS = 25_000_000        # 25MP 像素上限，防止超大 PNG/JPEG 解压炸弹 OOM
+_MAX_IMAGE_DIM = 8192                 # 单边像素上限，拦住 25000000x1 极端细长图
+_MAX_RUNS = 100_000                   # 连通域行游程上限，防棋盘格/高频噪点 CPU DoS
+_MAX_RAW_COMPONENTS = 1500            # 原始连通域上限
+_MAX_CANDIDATE_BOXES = 64             # 单图至多评估的候选框总数
+_MAX_COLOR_CANDIDATES = 32            # 单色彩通道至多评估的候选框数
+_SCAN_TIME_BUDGET_SEC = 4.0           # 单次识图内部 CPU 预算（避免超时后后台线程被永久钉死）
+_TEMPLATES_MAX = 128
+_STRETCH_CACHE_MAX = 256
 
 _SCAN_LOCK = threading.Lock()
-_TEMPLATES: Dict[str, Any] = {}
-# 同一条消息会连着问两次「这是公招图吗」「读出了哪些标签」，缓存一下省一半时间
-_CACHE: "OrderedDict[str, List[str]]" = OrderedDict()
+_SCAN_SEM = threading.BoundedSemaphore(2)
+_TEMPLATES: "OrderedDict[str, Any]" = OrderedDict()
+_STRETCH_CACHE: "OrderedDict[Tuple[str, int], Any]" = OrderedDict()
 _CACHE_MAX = 4
 
 
@@ -113,16 +129,37 @@ def _mask_from_text(text: str) -> np.ndarray:
 
 
 def template(text: str) -> np.ndarray:
-    """取（并缓存）某个标签的归一化模板。"""
+    """取（并缓存）某个标签的归一化模板（有界 LRU，防外部调用无限增长）。"""
     with _SCAN_LOCK:
         hit = _TEMPLATES.get(text)
         if hit is not None:
+            _TEMPLATES.move_to_end(text)
             return hit
     mask = _mask_from_text(text)
     norm = _normalize(mask)
     with _SCAN_LOCK:
         _TEMPLATES[text] = norm
+        _TEMPLATES.move_to_end(text)
+        while len(_TEMPLATES) > _TEMPLATES_MAX:
+            _TEMPLATES.popitem(last=False)
     return norm
+
+
+def _template_stretched(name: str, stretch: int) -> np.ndarray:
+    """按 (标签名, 目标宽) 缓存拉伸后的模板，避免候选匹配循环反复做 PIL LANCZOS 缩放。"""
+    key = (name, stretch)
+    with _SCAN_LOCK:
+        hit = _STRETCH_CACHE.get(key)
+        if hit is not None:
+            _STRETCH_CACHE.move_to_end(key)
+            return hit
+    stretched = _stretch(template(name), stretch)
+    with _SCAN_LOCK:
+        _STRETCH_CACHE[key] = stretched
+        _STRETCH_CACHE.move_to_end(key)
+        while len(_STRETCH_CACHE) > _STRETCH_CACHE_MAX:
+            _STRETCH_CACHE.popitem(last=False)
+    return stretched
 
 
 def _normalize(mask: np.ndarray) -> np.ndarray:
@@ -165,11 +202,16 @@ def _stretch(mask: np.ndarray, width: int) -> np.ndarray:
     return np.asarray(img, dtype=np.uint8) > 128
 
 
-def _components(mask: np.ndarray) -> List[Tuple[int, int, int, int]]:
+def _components(
+    mask: np.ndarray,
+    *,
+    max_runs: int = _MAX_RUNS,
+    max_boxes: int = _MAX_RAW_COMPONENTS,
+) -> List[Tuple[int, int, int, int]]:
     """行游程 + 并查集做连通域，返回 (x0, y0, x1, y1) 列表。
 
     纯 numpy + 标准库实现，不依赖 cv2/scipy。只要相邻两行的游程有横向重叠就并到一起，
-    所以字形残缺、上下不等宽也不会被拆散。
+    所以字形残缺、上下不等宽也不会被拆散。带游程与连通域数量硬上限以防畸形图 CPU DoS。
     """
     h, _w = mask.shape
     runs: List[Tuple[int, int, int]] = []          # (y, start, end)
@@ -181,7 +223,11 @@ def _components(mask: np.ndarray) -> List[Tuple[int, int, int, int]]:
             continue
         begin = len(runs)
         diff = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
-        for s, e in zip(np.flatnonzero(diff == 1), np.flatnonzero(diff == -1)):
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+        if len(runs) + len(starts) > max_runs:
+            return []
+        for s, e in zip(starts, ends, strict=True):
             runs.append((y, int(s), int(e)))
         row_ranges.append((begin, len(runs)))
 
@@ -218,6 +264,8 @@ def _components(mask: np.ndarray) -> List[Tuple[int, int, int, int]]:
         root = find(i)
         box = boxes.get(root)
         if box is None:
+            if len(boxes) >= max_boxes:
+                return []
             boxes[root] = [s, y, e, y + 1]
         else:
             box[0] = min(box[0], s)
@@ -225,26 +273,6 @@ def _components(mask: np.ndarray) -> List[Tuple[int, int, int, int]]:
             box[2] = max(box[2], e)
             box[3] = max(box[3], y + 1)
     return [(b[0], b[1], b[2], b[3]) for b in boxes.values()]
-
-
-def _box_sum(mask: np.ndarray, k: int) -> np.ndarray:
-    """(2k+1)×(2k+1) 窗口内的布尔和，用积分图实现。"""
-    h, w = mask.shape
-    src = mask.astype(np.int32)
-    integral = np.zeros((h + 1, w + 1), dtype=np.int32)
-    integral[1:, 1:] = src.cumsum(axis=0).cumsum(axis=1)
-    y0 = np.clip(np.arange(h) - k, 0, h)
-    y1 = np.clip(np.arange(h) + k + 1, 0, h)
-    x0 = np.clip(np.arange(w) - k, 0, w)
-    x1 = np.clip(np.arange(w) + k + 1, 0, w)
-    total = (
-        integral[np.ix_(y1, x1)]
-        - integral[np.ix_(y0, x1)]
-        - integral[np.ix_(y1, x0)]
-        + integral[np.ix_(y0, x0)]
-    )
-    area = ((y1 - y0)[:, None] * (x1 - x0)[None, :]).astype(np.int32)
-    return total / np.maximum(area, 1)
 
 
 def _box_mean(arr: np.ndarray, k: int) -> np.ndarray:
@@ -381,12 +409,15 @@ def _match_variants(
     inset_x: int,
     inset_y: int,
     strip_frame: bool = False,
+    deadline: Optional[float] = None,
 ) -> Tuple[float, str, float, float, Optional[Tuple[int, int, int, int]]]:
     """对同一候选区域的多组二值掩码做模板匹配，返回最优命中详情。"""
     best_score, best_name, second = -1.0, "", 0.0
     best_probe_ratio = 0.0
     best_local_box: Optional[Tuple[int, int, int, int]] = None
     for variant in variants:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         res = _text_mask_box(variant, inset_x, inset_y, strip_frame=strip_frame)
         if res is None:
             continue
@@ -398,12 +429,17 @@ def _match_variants(
         # 字数对得上的那个候选几乎不需要形变，得分会明显高于其它候选。
         probe_ratio = probe.shape[1] / max(1, probe.shape[0])
         scored: List[Tuple[float, str]] = []
+        probe_stretched_by_w: Dict[int, np.ndarray] = {}
         for name in names:
             cells = len(name)
             if abs(probe_ratio - cells * 1.12) > cells * 0.42:
                 continue
             stretch = max(8, int(round(_NORM_H * cells * 1.06)))
-            scored.append((_correlate(_stretch(probe, stretch), _stretch(template(name), stretch)), name))
+            p_st = probe_stretched_by_w.get(stretch)
+            if p_st is None:
+                p_st = _stretch(probe, stretch)
+                probe_stretched_by_w[stretch] = p_st
+            scored.append((_correlate(p_st, _template_stretched(name, stretch)), name))
         if not scored:
             continue
         scored.sort(reverse=True)
@@ -428,6 +464,7 @@ def _scan_selected_buttons(
     found_boxes: Dict[str, Tuple[int, int, int, int]],
     found_colored: Dict[str, bool],
     uncertain: Dict[str, float],
+    deadline: Optional[float] = None,
     debug: bool = False,
 ) -> None:
     """识别已被勾选高亮的标签按钮：
@@ -437,6 +474,8 @@ def _scan_selected_buttons(
     """
     if not color_mask.any():
         return
+    if deadline is not None and time.monotonic() > deadline:
+        return
     height, width = raw.shape
     # 轻微膨胀桥接可能被致密字形切开的底色（约 0.2% 尺寸，远小于相邻按钮 1.7% 的间距）
     dilated = _dilate(
@@ -444,7 +483,12 @@ def _scan_selected_buttons(
         rx=max(1, int(width * 0.002)),
         ry=max(1, int(height * 0.002)),
     )
+    evaluated = 0
     for comp in _components(dilated):
+        if evaluated >= _MAX_COLOR_CANDIDATES:
+            break
+        if deadline is not None and time.monotonic() > deadline:
+            break
         cx0, cy0, cx1, cy1 = comp
         cw, ch = cx1 - cx0, cy1 - cy0
         if ch < height * 0.024 or ch > height * 0.35:
@@ -472,6 +516,7 @@ def _scan_selected_buttons(
         # 实心底色按钮覆盖率通常 60%~92%；未勾选金字按钮仅 9%~15%，自然区分不误入
         if float(btn_mask.mean()) < 0.45:
             continue
+        evaluated += 1
 
         crop_raw = raw[y0:y1, x0:x1]
         crop_lm = local_mean[y0:y1, x0:x1]
@@ -503,6 +548,7 @@ def _scan_selected_buttons(
             inset_x=inset_x,
             inset_y=inset_y,
             strip_frame=True,
+            deadline=deadline,
         )
         if best_score < _MIN_SCORE or best_score - second < _MIN_MARGIN:
             if best_name and best_score >= 0.36 and best_score - second >= 0.04:
@@ -531,16 +577,51 @@ def _scan_selected_buttons(
             )
 
 
-def _cache_key(source: bytes | str | Image.Image) -> Optional[str]:
-    """同一条消息里 has_recruit_ui + recruit_scan_card 会各调一次，用这个做去重键。"""
-    if isinstance(source, bytes):
-        return "b:" + hashlib.sha1(source, usedforsecurity=False).hexdigest()
-    if isinstance(source, str):
+def _check_source_size(source: bytes | bytearray | memoryview | str | os.PathLike | Image.Image) -> None:
+    """在哈希与解码前先拦截超体积输入（兼容 bytes 与磁盘文件路径）。"""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        if len(source) > _MAX_IMAGE_BYTES:
+            raise ScanError(f"图片体积过大（{len(source) // (1024 * 1024)} MB）")
+    elif isinstance(source, (str, os.PathLike)):
         try:
-            stat = os.stat(source)
+            st = os.stat(source)
+        except OSError:
+            return
+        if st.st_size > _MAX_IMAGE_BYTES:
+            raise ScanError(f"图片体积过大（{st.st_size // (1024 * 1024)} MB）")
+
+
+def _apply_exif_orientation(im: Image.Image, orientation: int) -> Image.Image:
+    """仅对已缩小的图像按 EXIF Orientation 旋转/翻转，避免全分辨率 3 倍内存拷贝。"""
+    t = getattr(Image, "Transpose", Image)
+    if orientation == 2:
+        return im.transpose(t.FLIP_LEFT_RIGHT)
+    if orientation == 3:
+        return im.transpose(t.ROTATE_180)
+    if orientation == 4:
+        return im.transpose(t.FLIP_TOP_BOTTOM)
+    if orientation == 5:
+        return im.transpose(t.TRANSPOSE)
+    if orientation == 6:
+        return im.transpose(t.ROTATE_270)
+    if orientation == 7:
+        return im.transpose(t.TRANSVERSE)
+    if orientation == 8:
+        return im.transpose(t.ROTATE_90)
+    return im
+
+
+def _cache_key(source: bytes | str | os.PathLike | Image.Image) -> Optional[str]:
+    """同一条消息里 has_recruit_ui + recruit_scan_card 会各调一次，用这个做去重键。"""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return "b:" + hashlib.sha1(bytes(source), usedforsecurity=False).hexdigest()
+    if isinstance(source, (str, os.PathLike)):
+        p = os.fspath(source)
+        try:
+            stat = os.stat(p)
         except OSError:
             return None
-        return f"p:{source}:{stat.st_mtime_ns}:{stat.st_size}"
+        return f"p:{p}:{stat.st_mtime_ns}:{stat.st_size}"
     return None
 
 
@@ -548,7 +629,7 @@ _DETAIL_CACHE: "OrderedDict[str, Tuple[List[str], List[str], bool]]" = OrderedDi
 
 
 def read_tags_detail(
-    source: bytes | str | Image.Image, debug: bool = False
+    source: bytes | str | os.PathLike | Image.Image, debug: bool = False
 ) -> Tuple[List[str], List[str], bool]:
     """返回 ``(已确认标签列表, 低置信度疑似标签列表, 是否符合公招按钮版式)``。"""
     global _WARNED_NO_NUMPY
@@ -557,6 +638,7 @@ def read_tags_detail(
             _WARNED_NO_NUMPY = True
             _LOG.warning("公招截图识别不可用：当前 Python 环境未安装 numpy（请执行 pip install numpy）。")
         raise ScanUnavailable("当前 Python 环境未安装 numpy，无法进行公开招募截图识别。")
+    _check_source_size(source)
     key = None if debug else _cache_key(source)
     if key is not None:
         with _SCAN_LOCK:
@@ -565,7 +647,8 @@ def read_tags_detail(
                 tags, uncertain, ui_ok = _DETAIL_CACHE[key]
                 return list(tags), list(uncertain), ui_ok
     try:
-        tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
+        with _SCAN_SEM:
+            tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
     except (ScanError, ScanUnavailable):
         raise
     except RuntimeError as exc:
@@ -576,51 +659,87 @@ def read_tags_detail(
             _DETAIL_CACHE.move_to_end(key)
             while len(_DETAIL_CACHE) > _CACHE_MAX:
                 _DETAIL_CACHE.popitem(last=False)
-            _CACHE[key] = list(tags)
-            _CACHE.move_to_end(key)
-            while len(_CACHE) > _CACHE_MAX:
-                _CACHE.popitem(last=False)
     return tags, uncertain, ui_ok
 
 
-def read_tags(source: bytes | str | Image.Image, debug: bool = False) -> List[str]:
+def read_tags(source: bytes | str | os.PathLike | Image.Image, debug: bool = False) -> List[str]:
     """从公招界面截图里读出已选标签（规范化后的 TAGS 名称）。"""
     tags, _uncertain, _ui_ok = read_tags_detail(source, debug=debug)
     return tags
 
 
 def _read_tags_uncached(
-    source: bytes | str | Image.Image, debug: bool = False
+    source: bytes | str | os.PathLike | Image.Image, debug: bool = False
 ) -> Tuple[List[str], List[str], bool]:
+    deadline = time.monotonic() + _SCAN_TIME_BUDGET_SEC
+    im: Optional[Image.Image] = None
+    owned_im = False
     try:
-        if isinstance(source, bytes) and len(source) > _MAX_IMAGE_BYTES:
-            raise ScanError(f"图片体积过大（{len(source) // (1024 * 1024)} MB）")
+        _check_source_size(source)
         if isinstance(source, Image.Image):
             w, h = source.size
-            if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS:
+            if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS or max(w, h) > _MAX_IMAGE_DIM:
                 raise ScanError(f"图片分辨率过大（{w}x{h}）")
-            # 不关闭也不原地修改调用方传入的 Image 对象
-            transposed = ImageOps.exif_transpose(source)
-            im = transposed.convert("RGB")
+            try:
+                orientation = int(source.getexif().get(274, 1) or 1)
+            except Exception:
+                orientation = 1
+            # 先缩小至长边 <= 1600 再转 RGB 与 EXIF 旋转，避免全分辨率三倍拷贝峰值
+            work = source
+            if max(w, h) > 1600:
+                ratio = 1600.0 / float(max(w, h))
+                work = source.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.LANCZOS)
+                owned_im = True
+            if orientation != 1:
+                rot = _apply_exif_orientation(work, orientation)
+                if owned_im and work is not source:
+                    work.close()
+                work = rot
+                owned_im = True
+            rgb_img = work.convert("RGB")
+            if owned_im and work is not source and rgb_img is not work:
+                work.close()
+            im = rgb_img
+            owned_im = im is not source
         else:
-            opened_src = io.BytesIO(source) if isinstance(source, bytes) else source
+            opened_src = io.BytesIO(bytes(source)) if isinstance(source, (bytes, bytearray, memoryview)) else source
             with Image.open(opened_src) as opened:
                 w, h = opened.size
-                if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS:
+                if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS or max(w, h) > _MAX_IMAGE_DIM:
                     raise ScanError(f"图片分辨率过大（{w}x{h}）")
+                try:
+                    orientation = int(opened.getexif().get(274, 1) or 1)
+                except Exception:
+                    orientation = 1
                 # JPEG 场景先按目标边长草图降采样，避免整张 4K/8K 图全分辨率解码后再缩小
                 try:
                     opened.draft("RGB", (1600, 1600))
                 except Exception:
                     pass
-                transposed = ImageOps.exif_transpose(opened)
-                im = transposed.convert("RGB")
-        # 手机原图动辄 4K，先缩到长边 1600 再识别：匹配本身对缩放不敏感
-        # （960/1280/1920/2560 宽都实测过），这样钩子里的耗时稳定在 0.3s 以内。
-        if max(im.size) > 1600:
-            ratio = 1600 / float(max(im.size))
-            im = im.resize((max(1, int(im.width * ratio)), max(1, int(im.height * ratio))),
-                           Image.LANCZOS)
+                cur_w, cur_h = opened.size
+                if max(cur_w, cur_h) > 1600:
+                    ratio = 1600.0 / float(max(cur_w, cur_h))
+                    resized = opened.resize(
+                        (max(1, int(cur_w * ratio)), max(1, int(cur_h * ratio))),
+                        Image.LANCZOS,
+                    )
+                    try:
+                        if orientation != 1:
+                            rot = _apply_exif_orientation(resized, orientation)
+                            resized.close()
+                            resized = rot
+                        im = resized.convert("RGB")
+                    finally:
+                        if resized is not im:
+                            resized.close()
+                else:
+                    work = _apply_exif_orientation(opened, orientation) if orientation != 1 else opened
+                    try:
+                        im = work.convert("RGB")
+                    finally:
+                        if work is not opened and work is not im:
+                            work.close()
+                owned_im = True
     except ScanError:
         raise
     except Image.DecompressionBombError as exc:
@@ -629,7 +748,18 @@ def _read_tags_uncached(
         raise ScanError(f"图片读不出来：{exc}") from exc
 
     gray_img = im.convert("L")
-    raw = np.asarray(gray_img, dtype=np.float64)
+    try:
+        raw = np.asarray(gray_img, dtype=np.float64)
+        median_img = gray_img.filter(ImageFilter.MedianFilter(5))
+        try:
+            smooth_src = np.asarray(median_img, dtype=np.float64)
+        finally:
+            median_img.close()
+        rgb = np.asarray(im, dtype=np.int16)
+    finally:
+        gray_img.close()
+        if owned_im and im is not None:
+            im.close()
     height, width = raw.shape
     names = list(UI_LABELS)
     found: Dict[str, float] = {}
@@ -649,7 +779,6 @@ def _read_tags_uncached(
 
     # 未勾选的高星标签（资深干员 / 高级资深干员）是「深灰底 + 金色网点纹理 + 金字」，
     # 纹理会把 plain 打满噪点，所以再来一份先中值滤波（抹掉小圆点纹理）再二值化的掩码。
-    smooth_src = np.asarray(gray_img.filter(ImageFilter.MedianFilter(5)), dtype=np.float64)
     smooth_mean = _box_mean(smooth_src, radius)
     smooth = (smooth_src - smooth_mean > 26) & (smooth_src > 150)
 
@@ -657,7 +786,6 @@ def _read_tags_uncached(
     # - gold：未勾选高星标签的金黄色文字（红绿高、蓝低，比例约束防暖色护眼模式把灰阴影误当金色）；
     # - yellow_btn：已被勾选的高星标签实心亮黄底（此时文字反色为深黑字，必须单独走暗字提取）；
     # - blue_btn：已被勾选的普通标签实心亮蓝底（白字在红通道对比度 >200，且与外侧面板白底完全隔离）。
-    rgb = np.asarray(im, dtype=np.int16)
     red, green, blue = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
     gold = (red > 150) & (green > 110) & (blue < 120) & (red - blue > 60) & (blue < red * 0.65)
     yellow_btn = (red > 125) & (green > 100) & (red - blue > 65) & (green - blue > 45) & (blue < red * 0.65)
@@ -678,6 +806,7 @@ def _read_tags_uncached(
         found_boxes=found_boxes,
         found_colored=found_colored,
         uncertain=uncertain,
+        deadline=deadline,
         debug=debug,
     )
     _scan_selected_buttons(
@@ -691,6 +820,7 @@ def _read_tags_uncached(
         found_boxes=found_boxes,
         found_colored=found_colored,
         uncertain=uncertain,
+        deadline=deadline,
         debug=debug,
     )
 
@@ -698,7 +828,10 @@ def _read_tags_uncached(
     # 同一行的字粘成一个整体，按钮之间的空隙保持分离
     blobs = _dilate(detect, rx=max(4, int(width * 0.006)), ry=max(2, int(height * 0.004)))
 
+    evaluated = 0
     for box in _components(blobs):
+        if evaluated >= _MAX_CANDIDATE_BOXES or time.monotonic() > deadline:
+            break
         x0, y0, x1, y1 = box
         bw, bh = x1 - x0, y1 - y0
         if bh < height * 0.015 or bh > height * 0.20:
@@ -724,12 +857,15 @@ def _read_tags_uncached(
         if gold_seg is not None and gold_seg not in segs:
             segs.append(gold_seg)
         for seg in segs:
+            if evaluated >= _MAX_CANDIDATE_BOXES or time.monotonic() > deadline:
+                break
             sx0, sy0, sx1, sy1 = seg
             sw, sh = sx1 - sx0, sy1 - sy0
             if sw < width * 0.02 or sw > width * 0.28:
                 continue
             if sw / max(1, sh) < 1.2 or sw / max(1, sh) > 9.0:
                 continue
+            evaluated += 1
 
             # 多组掩码各试一遍，取分更高者：
             # plain / smooth → 深底亮字与去网点金字
@@ -751,6 +887,7 @@ def _read_tags_uncached(
                 names,
                 inset_x=inset,
                 inset_y=inset,
+                deadline=deadline,
             )
 
             if best_score < _MIN_SCORE or best_score - second < _MIN_MARGIN:
@@ -766,7 +903,7 @@ def _read_tags_uncached(
                 if local_box is not None
                 else seg
             )
-            if best_score >= found.get(tag, -1.0):
+            if best_score > found.get(tag, -1.0):
                 found[tag] = best_score
                 found_boxes[tag] = text_box
                 found_colored[tag] = False
@@ -785,7 +922,7 @@ def _read_tags_uncached(
 
     # 版式校验：
     # 1) 浅色背景卡片（如插件自己渲染的白底公招结果卡，bright_ratio >= 0.71）绝不当作游戏内公招截图；
-    # 2) 至少命中 2 个标签，且若只有 2 个标签时它们必须处在相近高度与同一水平行，且按钮底色偏暗或为已勾选彩底。
+    # 2) 至少命中 2 个标签，且若只有 2 个标签时允许同行或 3+2 双行网格内的相邻两行，字高相近且按钮底色偏暗或为已勾选彩底。
     ui_ok = False
     if len(tags_out) >= 2 and bright_ratio <= 0.56:
         boxes = [found_boxes[t] for t in tags_out if t in found_boxes]
@@ -796,11 +933,17 @@ def _read_tags_uncached(
             b1, b2 = boxes
             h1, h2 = max(1, b1[3] - b1[1]), max(1, b2[3] - b2[1])
             cy1, cy2 = (b1[1] + b1[3]) * 0.5, (b2[1] + b2[3]) * 0.5
-            same_row = abs(cy1 - cy2) <= max(h1, h2) * 0.8 and min(h1, h2) / max(h1, h2) >= 0.65
+            cx1, cx2 = (b1[0] + b1[2]) * 0.5, (b2[0] + b2[2]) * 0.5
+            max_h = max(h1, h2)
+            same_size = min(h1, h2) / max_h >= 0.65
+            same_row = abs(cy1 - cy2) <= max_h * 0.8
+            two_row_grid = abs(cy1 - cy2) <= max_h * 4.5 and abs(cx1 - cx2) <= width * 0.65
             # 抽查按钮局部背景是否偏暗，或属于已勾选的亮蓝/亮黄按钮（排除白底文字误认）
-            bg_med = float(np.median(raw[b1[1]:b1[3], b1[0]:b1[2]]))
-            valid_bg = bg_med < 175.0 or found_colored.get(t1, False) or found_colored.get(t2, False)
-            ui_ok = same_row and valid_bg
+            bg_med1 = float(np.median(raw[b1[1]:b1[3], b1[0]:b1[2]]))
+            bg_med2 = float(np.median(raw[b2[1]:b2[3], b2[0]:b2[2]]))
+            valid_bg1 = bg_med1 < 175.0 or found_colored.get(t1, False)
+            valid_bg2 = bg_med2 < 175.0 or found_colored.get(t2, False)
+            ui_ok = same_size and (same_row or two_row_grid) and valid_bg1 and valid_bg2
     return tags_out, uncertain_out, ui_ok
 
 

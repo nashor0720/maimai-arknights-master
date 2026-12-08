@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -125,7 +126,21 @@ def split_top_level(body: str, sep: str = "|") -> List[str]:
     return parts
 
 
-_KV_RE = re.compile(r"^\s*([^=\n{}\[\]|]+?)\s*=(.*)$", re.S)
+_KV_FORBIDDEN = frozenset("\n{}[]|")
+
+
+def _split_kv(raw: str) -> Optional[Tuple[str, str]]:
+    """线性 O(n) 拆分模板具名参数 ``key=val``，消除回溯型正则 ReDoS。"""
+    eq = raw.find("=")
+    if eq < 0:
+        return None
+    head = raw[:eq]
+    if any(ch in _KV_FORBIDDEN for ch in head):
+        return None
+    key = head.strip()
+    if not key:
+        return None
+    return key, raw[eq + 1 :].strip()
 
 
 def parse_template(body: str) -> Tuple[str, Dict[str, str], List[str]]:
@@ -135,9 +150,9 @@ def parse_template(body: str) -> Tuple[str, Dict[str, str], List[str]]:
     params: Dict[str, str] = {}
     positional: List[str] = []
     for raw in parts[1:]:
-        m = _KV_RE.match(raw)
-        if m:
-            params[m.group(1).strip()] = m.group(2).strip()
+        kv = _split_kv(raw)
+        if kv is not None:
+            params[kv[0]] = kv[1]
         else:
             text = raw.strip()
             if text:
@@ -180,8 +195,10 @@ def clean_links(text: str) -> str:
                 pipe = k
             k += 1
         if not closed:
-            out.append(text[j:])
-            break
+            # 跳过未闭合的 '[['，继续扫描后续完整链接
+            out.append(text[j : j + 2])
+            i = j + 2
+            continue
         inner = text[j + 2 : k]
         if pipe >= 0:
             label = text[pipe + 1 : k]
@@ -219,11 +236,13 @@ def _render_template(name: str, body: str, _depth: int = 0) -> str:
         # PRTS 常见写法为 {{变动数值|20001|+}} 或 {{变动数值|5%|-}}（值在前、方向在后）
         if positional[-1].strip().lower() in _CHANGE_DIRS:
             return _render_wikitext(positional[0], _depth + 1)
-    if positional:
-        return _render_wikitext(positional[-1], _depth + 1)
-    for key in ("内容", "文本", "text", "1"):
+    for key in ("内容", "文本", "text", "2"):
         if key in params:
             return _render_wikitext(params[key], _depth + 1)
+    if positional:
+        return _render_wikitext(positional[-1], _depth + 1)
+    if "1" in params:
+        return _render_wikitext(params["1"], _depth + 1)
     return ""
 
 
@@ -251,7 +270,7 @@ def strip_markup(text: str) -> str:
     s = clean_links(s)
     s = html.unescape(s)
     s = s.replace("'''", "").replace("''", "")
-    s = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", s)
+    s = re.sub(r"\[https?://[^\s\]]+[ \t]+([^\]]+)\]", r"\1", s)
     s = re.sub(r"([，。！？；：、])[ \t]+", r"\1", s)
     s = re.sub(r"[ \t]+\n", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
@@ -274,43 +293,60 @@ def parse_int(value: str, default: int = 0) -> int:
     if not value:
         return default
     clean = value.replace(",", "").strip()
-    m = re.search(r"(-?\d+(?:\.\d+)?)\s*([万wW亿])?", clean)
+    m = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:([万亿])|([wW])(?![A-Za-z]))?", clean)
     if not m:
         return default
-    num = float(m.group(1))
-    unit = (m.group(2) or "").lower()
-    if unit in ("万", "w"):
-        return int(round(num * 10000))
-    if unit == "亿":
-        return int(round(num * 100000000))
-    return int(num)
+    try:
+        num = float(m.group(1))
+        if not math.isfinite(num):
+            return default
+        unit = (m.group(2) or m.group(3) or "").lower()
+        if unit in ("万", "w"):
+            val = num * 10000
+        elif unit == "亿":
+            val = num * 100000000
+        else:
+            val = num
+        if not math.isfinite(val):
+            return default
+        return int(round(val)) if unit else int(val)
+    except (ValueError, OverflowError):
+        return default
 
 
 def parse_float(value: str, default: float = 0.0) -> float:
     if not value:
         return default
     m = re.search(r"-?\d+(?:\.\d+)?", value.replace(",", ""))
-    return float(m.group(0)) if m else default
+    if not m:
+        return default
+    try:
+        val = float(m.group(0))
+        return val if math.isfinite(val) else default
+    except (ValueError, OverflowError):
+        return default
 
 
 def section(wikitext: str, title: str, level: int = 2) -> str:
     """取出 ``==title==``（兼容两侧空白 ``== title ==``）到下一个同级或更高级标题之间的内容。"""
+    lv = max(1, int(level))
     hdr_re = re.compile(
-        r"^={" + str(level) + r"}\s*" + re.escape(title) + r"\s*={" + str(level) + r"}\s*$",
+        r"^={" + str(lv) + r"}[ \t]*" + re.escape(title) + r"[ \t]*={" + str(lv) + r"}[ \t]*$",
         re.M,
     )
     hit = hdr_re.search(wikitext)
     if not hit:
         return ""
     start = hit.end()
-    pattern = re.compile(r"^={2,%d}[^=\n]+={2,%d}\s*$" % (level, level), re.M)
+    pattern = re.compile(r"^={1,%d}[^=\r\n]+={1,%d}[ \t]*$" % (lv, lv), re.M)
     m = pattern.search(wikitext, start)
     return wikitext[start : m.start()] if m else wikitext[start:]
 
 
 def subsections(wikitext: str, level: int = 3) -> List[Tuple[str, str]]:
     """按指定层级切分小节，返回 ``[(标题, 内容)]``。"""
-    pattern = re.compile(r"^={%d}([^=\n]+)={%d}\s*$" % (level, level), re.M)
+    lv = max(1, int(level))
+    pattern = re.compile(r"^={%d}([^=\r\n]+)={%d}[ \t]*$" % (lv, lv), re.M)
     marks = list(pattern.finditer(wikitext))
     out: List[Tuple[str, str]] = []
     for i, m in enumerate(marks):

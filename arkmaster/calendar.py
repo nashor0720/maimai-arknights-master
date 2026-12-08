@@ -38,7 +38,7 @@ BANNER_PAGE_ALL = "卡池一览"
 # PRTS 官方维护的国服基础排期（含资源关卡全开起止 cndlystart / cndlyend）
 GAMEINFO_BASE_PAGE = "PRTS:Gameinfo/国服/基础"
 _GAMEINFO_LST_RE = re.compile(
-    r"""<section\b[^>]*\bbegin\s*=\s*["']?([A-Za-z0-9_]+)["']?[^>]*/?>(.*?)<section\b[^>]*\bend\s*=\s*["']?\1["']?[^>]*/?>""",
+    r"""<section\b[^>]*\bbegin\s*=\s*["']?(cndlystart|cndlyend)["']?[^>]*/?>([^<]*)<section\b[^>]*\bend\s*=\s*["']?\1["']?[^>]*/?>""",
     re.S | re.I,
 )
 
@@ -539,8 +539,8 @@ def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
         if not isinstance(prints, dict):
             prints = {}
 
-        def first(key: str) -> str:
-            values = prints.get(key)
+        def first(key: str, _prints: Dict[str, Any] = prints) -> str:
+            values = _prints.get(key)
             if not isinstance(values, list) or not values:
                 return ""
             value = values[0]
@@ -548,8 +548,8 @@ def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
                 return str(value.get("fulltext") or value.get("timestamp") or "")
             return str(value)
 
-        def ts(key: str) -> Optional[int]:
-            values = prints.get(key)
+        def ts(key: str, _prints: Dict[str, Any] = prints) -> Optional[int]:
+            values = _prints.get(key)
             if not isinstance(values, list) or not values:
                 return None
             value = values[0]
@@ -593,8 +593,46 @@ def parse_activity_ask(data: Dict[str, Any]) -> List[Activity]:
     return out
 
 
+def _split_top_double_pipe(text: str) -> List[str]:
+    """按顶层 ``||`` 切分单元格，忽略 ``{{...}}`` 与 ``[[...]]`` 内部的 ``||``。"""
+    parts: List[str] = []
+    buf: List[str] = []
+    db = dl = 0
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("{{", i):
+            db += 1
+            buf.append("{{")
+            i += 2
+            continue
+        if text.startswith("}}", i) and db > 0:
+            db -= 1
+            buf.append("}}")
+            i += 2
+            continue
+        if text.startswith("[[", i):
+            dl += 1
+            buf.append("[[")
+            i += 2
+            continue
+        if text.startswith("]]", i) and dl > 0:
+            dl -= 1
+            buf.append("]]")
+            i += 2
+            continue
+        if db == 0 and dl == 0 and text.startswith("||", i):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(text[i])
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
 def _table_rows(text: str) -> Iterable[List[str]]:
-    """按 ``|-`` 切出顶层表格的行，忽略嵌套表格内容。"""
+    """按 ``|-`` 切出顶层表格的行，忽略嵌套表格内容并保留单元格续行。"""
     depth = 0
     row: Optional[List[str]] = None
     for raw in text.splitlines():
@@ -625,13 +663,15 @@ def _table_rows(text: str) -> Iterable[List[str]]:
         if row is None:
             continue
         if line.startswith("||"):
-            row.extend(_strip_attrs(part) for part in line[2:].split("||"))
+            row.extend(_strip_attrs(part) for part in _split_top_double_pipe(line[2:]))
         elif line.startswith("|"):
             body_line = line[1:]
             if "||" in body_line:
-                row.extend(_strip_attrs(part) for part in body_line.split("||"))
+                row.extend(_strip_attrs(part) for part in _split_top_double_pipe(body_line))
             else:
                 row.append(_strip_attrs(body_line))
+        elif line and not line.startswith("!") and row:
+            row[-1] = row[-1] + "\n" + line
     if row:
         yield row
 
@@ -660,8 +700,11 @@ def _clean_link(cell: str) -> Tuple[str, str, str]:
     return display, page, series
 
 
-_ATTR_RE = re.compile(r"^\s*(?:[a-zA-Z-]+\s*=\s*(?:\"[^\"]*\"|[^\s|]*)\s*)+\|")
-_SECTION_RE = re.compile(r"^(==+)\s*(.+?)\s*\1\s*$", re.M)
+_ATTR_RE = re.compile(
+    r"^[ \t]*[a-zA-Z-]+[ \t]*=[ \t]*(?:\"[^\"]*\"|'[^']*'|[^\s|=]+)"
+    r"(?:[ \t]+[a-zA-Z-]+[ \t]*=[ \t]*(?:\"[^\"]*\"|'[^']*'|[^\s|=]+))*[ \t]*\|"
+)
+_SECTION_RE = re.compile(r"^(==+)[ \t]*([^\r\n]+?)[ \t]*\1[ \t]*$", re.M)
 
 
 def _strip_attrs(cell: str) -> str:
@@ -679,7 +722,7 @@ def _split_sections(text: str, level: Optional[int] = None) -> List[Tuple[str, s
     """按 ``== 标题 ==``（或指定层级）切出 ``(标题, 正文)``。"""
     if level is not None:
         eq = "=" * max(1, int(level))
-        pat = re.compile(rf"^{eq}(?!=)\s*(.+?)\s*(?<!=){eq}\s*$", re.M)
+        pat = re.compile(rf"^{eq}(?!=)[ \t]*([^\r\n]+?)[ \t]*(?<!=){eq}[ \t]*$", re.M)
         marks = [(m.start(), m.group(1).strip()) for m in pat.finditer(text)]
     else:
         marks = [(m.start(), m.group(2).strip()) for m in _SECTION_RE.finditer(text)]
@@ -746,13 +789,15 @@ def _row_cells(row: str) -> List[str]:
         if depth != 0:
             continue
         if text.startswith("||"):
-            cells.extend(_strip_attrs(part) for part in text[2:].split("||"))
+            cells.extend(_strip_attrs(part) for part in _split_top_double_pipe(text[2:]))
         elif text.startswith("|") and not text.startswith("|+"):
             body_line = text[1:]
             if "||" in body_line:
-                cells.extend(_strip_attrs(part) for part in body_line.split("||"))
+                cells.extend(_strip_attrs(part) for part in _split_top_double_pipe(body_line))
             else:
                 cells.append(_strip_attrs(body_line))
+        elif text and not text.startswith("!") and cells:
+            cells[-1] = cells[-1] + "\n" + text
     return cells
 
 
@@ -814,12 +859,12 @@ def parse_rotating_banners(text: str) -> List[Banner]:
             start = end = 0
             time_idx = -1
             for idx, cell in enumerate(cells):
-                raw_times = _TIME_RE.findall(cell)
-                if not raw_times:
+                raw_matches = [m.group(0) for m in _TIME_RE.finditer(cell)]
+                if not raw_matches:
                     continue
-                start = _to_ts("{}-{}-{} {}:{}".format(*raw_times[0])) or 0
-                if len(raw_times) > 1:
-                    end = _to_ts("{}-{}-{} {}:{}".format(*raw_times[1])) or 0
+                start = _to_ts(raw_matches[0]) or 0
+                if len(raw_matches) > 1:
+                    end = _to_ts(raw_matches[1]) or 0
                 elif "起" in cell:
                     end = 0
                 time_idx = idx
@@ -835,12 +880,11 @@ def parse_rotating_banners(text: str) -> List[Banner]:
             if not image_name:
                 image_name = _extract_file_image(raw)
 
-            link_page, link_label = "", ""
+            link_page = ""
             for cell in cells:
                 match = re.search(r"\[\[(?!文件:|File:)([^\]|]+)(?:\|([^\]]+))?\]\]", cell)
                 if match:
                     link_page = match.group(1).strip()
-                    link_label = (match.group(2) or "").strip()
                     break
 
             no = ""
@@ -875,9 +919,9 @@ def parse_rotating_banners(text: str) -> List[Banner]:
                 series = "中坚甄选"
                 name = f"甄选 {no}" if no else "中坚甄选"
                 note = "自选干员池：可自选 6★/5★，无固定概率提升"
-                # 甄选没有固定干员，只留一句说明
-                six = five = []
-                shop_ops = limited_ops = []
+                # 甄选没有固定干员，只留一句说明（独立空列表避免共享可变引用）
+                six, five = [], []
+                shop_ops, limited_ops = [], []
             elif is_kernel:
                 series = "中坚寻访"
                 name = f"轮换 #{no}" if no else "中坚寻访"
@@ -914,11 +958,11 @@ def parse_banners(text: str) -> List[Banner]:
             continue
         image_name = _extract_file_image(row[0] or "")
         name, page, series = _clean_link(row[0])
-        raw_times = _TIME_RE.findall(row[1] or "")
-        if len(raw_times) < 2 or not name:
+        raw_matches = [m.group(0) for m in _TIME_RE.finditer(row[1] or "")]
+        if len(raw_matches) < 2 or not name:
             continue
-        starts = _to_ts("{}-{}-{} {}:{}".format(*raw_times[0]))
-        ends = _to_ts("{}-{}-{} {}:{}".format(*raw_times[1]))
+        starts = _to_ts(raw_matches[0])
+        ends = _to_ts(raw_matches[1])
         if not starts or not ends:
             continue
         six, s6, l6 = _extract_op_flags(row[2] if len(row) > 2 else "")
@@ -945,8 +989,42 @@ def parse_banners(text: str) -> List[Banner]:
 _MONTH_DAY_RE = re.compile(r"(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})")
 _TIMELINE_RE = re.compile(r"\|\s*t(\d+)\s*=\s*([^\n]+)")
 _CN_TIME_SPAN_RE = re.compile(
-    r"(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})\s*[-~—－]\s*(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})"
+    r"(?:(\d{4})年\s*|(次年)\s*)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})"
+    r"\s*[-~～—–－至]\s*"
+    r"(?:(\d{4})年\s*|(次年)\s*)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})"
 )
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.I)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+
+
+def _parse_cn_span(span: re.Match, anchor_ts: Optional[int]) -> Tuple[Optional[int], Optional[int]]:
+    """解析中文起止时间区间，兼容显式年份/次年/波浪号，并以 start 为锚点保证跨年 end > start。"""
+    y1_str, next1, m1, d1, h1, mi1, y2_str, next2, m2, d2, h2, mi2 = span.groups()
+    m1_i, d1_i, h1_i, mi1_i = int(m1), int(d1), int(h1), int(mi1)
+    m2_i, d2_i, h2_i, mi2_i = int(m2), int(d2), int(h2), int(mi2)
+    base_year = datetime.fromtimestamp(anchor_ts, CN_TZ).year if anchor_ts else datetime.now(CN_TZ).year
+    if y1_str:
+        year1 = int(y1_str)
+    elif next1:
+        year1 = base_year + 1
+    else:
+        year1 = _year_for(m1_i, anchor_ts)
+    start = _month_day_ts(m1_i, d1_i, h1_i, mi1_i, year1)
+    if not start:
+        return None, None
+    if y2_str:
+        year2 = int(y2_str)
+    elif next2:
+        year2 = year1 + 1
+    else:
+        year2 = _year_for(m2_i, start)
+    end = _month_day_ts(m2_i, d2_i, h2_i, mi2_i, year2)
+    if end is not None and end <= start and not y2_str:
+        end_next = _month_day_ts(m2_i, d2_i, h2_i, mi2_i, year2 + 1)
+        if end_next and end_next > start:
+            end = end_next
+    return start, end
+
 
 # 阶段时间窗口：已开放节点默认保留 3 天，未来预告默认 30 天（均可在插件配置里自定义）
 PHASE_LOOKBACK_DAYS = 3
@@ -954,7 +1032,7 @@ PHASE_HORIZON_DAYS = 30
 
 
 def _plain(text: str) -> str:
-    """去掉颜色模板、链接、粗体等 wikitext 修饰，只留文字。"""
+    """去掉颜色模板、HTML 标签、链接、粗体等 wikitext 修饰，只留文字。"""
     out = text or ""
     for _ in range(4):
         new = re.sub(r"\{\{(?:color|cbox2|mdi|术语)[^{}]*?\|([^{}|]*)\}\}", r"\1", out)
@@ -964,6 +1042,8 @@ def _plain(text: str) -> str:
     out = re.sub(r"\{\{[^{}]*\}\}", "", out)
     out = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", out)
     out = re.sub(r"'''?", "", out)
+    out = _HTML_BR_RE.sub("\n", out)
+    out = _HTML_TAG_RE.sub("", out)
     out = out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     return out.strip()
 
@@ -1144,28 +1224,52 @@ def parse_permanent_updates(
     return None
 
 
+_SIDE_PHASE_LINE_RE = re.compile(
+    r"◆[ \t]*[「【《]?(?P<title>[^」】》\r\n：:]{1,28})[」】》]?[ \t]*(?:开启|开放)时间[ \t]*[：:][ \t]*(?P<rest>[^\r\n]*)"
+)
+_NON_STAGE_PHASE_HINTS = ("商店", "兑换", "寻访", "签到", "礼包", "售卖", "家具", "时装")
+_NON_STAGE_ACTIVITY_KINDS = frozenset({
+    "登录活动",
+    "签到活动",
+    "网页活动",
+    "限时掉落提升",
+    "物资筹备",
+    "采购中心",
+    "礼包",
+    "寻访",
+})
+
+
 def parse_announce_phases(text: str, activity: Activity) -> List[Phase]:
-    """解析活动公告里的「活动关卡将进行分段式开启」。"""
+    """解析活动公告里的「活动关卡将进行分段式开启」（兼容 <第X段> 与 SideStory 常规分段行）。"""
     out: List[Phase] = []
     name = activity.title
+    full_name = activity.name
     body_text = text.replace("&lt;", "<").replace("&gt;", ">")
+    name_candidates = [
+        cand for cand in {
+            name,
+            name.replace("「", "").replace("」", ""),
+            full_name,
+            full_name.replace("「", "").replace("」", ""),
+        }
+        if cand
+    ]
     for section_title, body in _top_sections(body_text):
         plain_title = _plain(section_title)
-        if name and name not in plain_title and name.replace("「", "").replace("」", "") not in plain_title:
+        if name_candidates and not any(cand in plain_title for cand in name_candidates):
             continue
         if "分段式开启" not in body:
             continue
         blocks = re.split(r"◆\s*<第[一二三四五六七八九十]+段>", body)
+        matched_in_sec = 0
         for chunk in blocks[1:]:
             span = _CN_TIME_SPAN_RE.search(chunk)
             if not span:
                 continue
-            year = _year_for(int(span.group(1)), activity.start)
-            start = _month_day_ts(int(span.group(1)), int(span.group(2)),
-                                  int(span.group(3)), int(span.group(4)), year)
-            year2 = _year_for(int(span.group(5)), activity.start)
-            end = _month_day_ts(int(span.group(5)), int(span.group(6)),
-                                int(span.group(7)), int(span.group(8)), year2)
+            start, end = _parse_cn_span(span, activity.start)
+            if not start:
+                continue
             areas = re.search(r"开放关卡[：:]\s*(.+)", chunk)
             title = _plain(areas.group(1)) if areas else "新关卡开放"
             title = re.sub(r"[【】]", "", title).strip(" 　")
@@ -1173,6 +1277,59 @@ def parse_announce_phases(text: str, activity: Activity) -> List[Phase]:
                 Phase(
                     activity=name,
                     title=title or "新关卡开放",
+                    start=start,
+                    end=end or activity.end,
+                    note="",
+                    source="公告",
+                )
+            )
+            matched_in_sec += 1
+        if matched_in_sec > 0:
+            continue
+        # 常规 SideStory / 故事集公告格式（兼容同行 <br> 分隔，遇子标题或离开 ◆ 分段块即停防误抓商店）：
+        tail = _HTML_BR_RE.sub("\n", body.split("分段式开启", 1)[1])
+        tail_lines = tail.splitlines()
+        seen_phase = False
+        idx_line = 0
+        while idx_line < len(tail_lines):
+            raw_line = tail_lines[idx_line]
+            idx_line += 1
+            stripped_raw = raw_line.strip()
+            if stripped_raw.startswith("==="):
+                break
+            plain_line = _plain(raw_line).strip()
+            if not plain_line:
+                continue
+            if seen_phase and not plain_line.startswith("◆"):
+                # 离开连续 ◆ 分段开启块后立即终止，防止后续剧情风商店/任务开放时间被误抓
+                break
+            m_line = _SIDE_PHASE_LINE_RE.search(plain_line)
+            if not m_line:
+                if seen_phase:
+                    break
+                continue
+            rest_text = m_line.group("rest")
+            span = _CN_TIME_SPAN_RE.search(rest_text)
+            if not span and idx_line < len(tail_lines):
+                # 兼容「◆「标题」开启时间：<br>12月28日 16:00 - 01月18日 03:59」两行排版
+                nxt_plain = _plain(tail_lines[idx_line]).strip()
+                if nxt_plain and not nxt_plain.startswith(("◆", "===")):
+                    span = _CN_TIME_SPAN_RE.search(nxt_plain)
+                    if span:
+                        idx_line += 1
+            if not span:
+                continue
+            phase_title = re.sub(r"[「」【】《》]", "", m_line.group("title") or "").strip(" 　")
+            if not phase_title or any(bad in phase_title for bad in _NON_STAGE_PHASE_HINTS):
+                continue
+            start, end = _parse_cn_span(span, activity.start)
+            if not start:
+                continue
+            seen_phase = True
+            out.append(
+                Phase(
+                    activity=name,
+                    title=phase_title,
                     start=start,
                     end=end or activity.end,
                     note="",
@@ -1220,12 +1377,7 @@ def parse_announce_banners(text: str, year_hint: Optional[int] = None) -> List[B
         span = _CN_TIME_SPAN_RE.search(body)
         if not span:
             continue
-        year = _year_for(int(span.group(1)), year_hint)
-        start = _month_day_ts(int(span.group(1)), int(span.group(2)),
-                              int(span.group(3)), int(span.group(4)), year)
-        year2 = _year_for(int(span.group(5)), year_hint)
-        end = _month_day_ts(int(span.group(5)), int(span.group(6)),
-                            int(span.group(7)), int(span.group(8)), year2)
+        start, end = _parse_cn_span(span, year_hint)
         if not start or not end:
             continue
         bracket = re.search(r"【([^】]+)】", plain_title)
@@ -1364,6 +1516,13 @@ class Calendar:
             with self._lock:
                 if self._inflight.get(key) is entry:
                     self._inflight.pop(key, None)
+                if len(self._inflight_gen) > 256:
+                    active_keys = set(self._inflight.keys())
+                    for gk in list(self._inflight_gen.keys()):
+                        if gk not in active_keys:
+                            self._inflight_gen.pop(gk, None)
+                            if len(self._inflight_gen) <= 128:
+                                break
             entry["ev"].set()
 
     # ---------------------------------------------------------- 原始抓取
@@ -1436,8 +1595,13 @@ class Calendar:
         now = time.time() if now is None else now
         cache_name = "activities_v2"
         if not refresh:
-            cached = self._hydrate_activities(self._read_disk(cache_name, self.ttl))
+            raw_cached, cached_ts = self._read_disk_with_ts(cache_name, self.ttl)
+            cached = self._hydrate_activities(raw_cached)
             if cached is not None:
+                with self._lock:
+                    self._last_act_stale = False
+                    self._last_act_partial = False
+                    self._last_act_ts = cached_ts
                 return cached
 
         since = (
@@ -1814,10 +1978,11 @@ class Calendar:
                 raw_stale, stale_ts = self._read_disk_with_ts(cache_name, None)
                 stale = self._hydrate_banners(raw_stale)
                 if stale is not None:
-                    with self._lock:
-                        self._last_ban_stale = True
-                        self._last_ban_partial = True
-                        self._last_ban_ts = stale_ts
+                    if self._is_flight_current(sf_key, my_gen):
+                        with self._lock:
+                            self._last_ban_stale = True
+                            self._last_ban_partial = True
+                            self._last_ban_ts = stale_ts
                     return stale, local_pages
                 if not items:
                     raise PrtsError("卡池一览暂时读不出来")
@@ -2051,18 +2216,35 @@ class Calendar:
         _page_cache: Optional[Dict[str, str]] = None,
         *,
         failed: Optional[List[str]] = None,
+        opened_sec: Optional[float] = None,
+        upcoming_sec: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        """活动里的内容更新节点（EX 关卡开放、赛季序列更新等）。"""
+        """活动里的内容更新节点（EX 关卡开放、赛季序列更新等）。
+
+        ``opened_sec`` / ``upcoming_sec`` 允许上层（如攻略监测窗口）传入独立时间边界，
+        不受日历展示参数 ``phase_opened_days = 0`` 或 ``phase_upcoming_days`` 干扰。
+        """
         now = time.time() if now is None else now
+        eff_opened_sec = (
+            float(opened_sec)
+            if opened_sec is not None
+            else (self.phase_opened_days * 86400.0 if self.phase_opened_days > 0 else 0.0)
+        )
+        eff_upcoming_sec = (
+            float(upcoming_sec)
+            if upcoming_sec is not None
+            else self.phase_upcoming_days * 86400.0
+        )
         if activities is None:
             activities = self.activities(now)
         pages: List[Tuple[Activity, str]] = []
+        end_keep_sec = max(self.recent_ended_days * 86400.0, eff_opened_sec)
         for activity in activities:
-            if not activity.page:
+            if not activity.page or activity.is_maintenance:
                 continue
             status = activity.status(now)
             recent = activity.recent_ts() or 0
-            if status == "ended" and now - (activity.end or 0) > max(self.recent_ended_days, self.phase_opened_days) * 86400:
+            if status == "ended" and now - (activity.end or 0) > end_keep_sec:
                 continue
             if status == "unknown" and (not recent or now - recent > PERMANENT_RECENT_DAYS * 86400):
                 continue
@@ -2109,12 +2291,12 @@ class Calendar:
             seen.add(key)
             if phase.end and now >= phase.end:
                 continue
-            if self.phase_opened_days <= 0:
+            if eff_opened_sec <= 0.0:
                 if phase.start <= now:
                     continue
-            elif phase.start < now - self.phase_opened_days * 86400:
+            elif phase.start < now - eff_opened_sec:
                 continue
-            if phase.start > now + self.phase_upcoming_days * 86400:
+            if phase.start > now + eff_upcoming_sec:
                 continue
             out.append(phase.to_dict(now))
         out.sort(key=lambda row: (row["start_ts"] or 0))
@@ -2537,7 +2719,7 @@ class Calendar:
             row["end_ts"] = item.end
             out.append(row)
         try:
-            bans = self.banners(activities=acts)
+            bans = self.banners(activities=acts, now=now)
         except Exception:
             bans = []
         for banner in bans:
@@ -2577,7 +2759,7 @@ class Calendar:
             row["end_ts"] = item.end
             out.append(row)
         try:
-            bans = self.banners(activities=acts)
+            bans = self.banners(activities=acts, now=now)
         except Exception:
             bans = []
         for banner in bans:
@@ -2590,6 +2772,128 @@ class Calendar:
             out.append(row)
         out.sort(key=lambda row: row.get("start_ts") or 0, reverse=True)
         return out
+
+    def guide_windows(
+        self,
+        now: Optional[float] = None,
+        *,
+        window_hours: float = 2.0,
+        lookahead_hours: float = 168.0,
+        include_phases: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """返回适合触发「摆完挂机攻略监测」的活跃/即将开启窗口列表。
+
+        使用独立 ``opened_sec`` / ``upcoming_sec`` 边界查询阶段节点，完全解耦日历展示参数
+        ``phase_opened_days``；自动剔除维护页与纯签到/网页/掉落提升/物资筹备/寻访，并对首日一阶段去重。
+        """
+        now = time.time() if now is None else float(now)
+        wh = float(window_hours) if isinstance(window_hours, (int, float)) and math.isfinite(float(window_hours)) else 2.0
+        lh = float(lookahead_hours) if isinstance(lookahead_hours, (int, float)) and math.isfinite(float(lookahead_hours)) else 168.0
+        win_sec = max(1800, int(round(max(0.5, min(168.0, wh)) * 3600)))
+        lookahead_sec = max(3600.0, min(720.0, lh) * 3600.0)
+        horizon = now + lookahead_sec
+
+        acts = self.activities(now)
+        windows: List[Dict[str, Any]] = []
+        act_starts: List[Tuple[str, int]] = []
+        phase_acts: List[Activity] = []
+
+        def _is_stage_activity(act: Activity) -> bool:
+            if act.permanent or act.is_maintenance or not act.start:
+                return False
+            if act.kind in _NON_STAGE_ACTIVITY_KINDS:
+                return False
+            blob = f"{act.kind} {act.title}"
+            if any(k in blob for k in ("签到", "网页活动", "资源收集", "掉落提升", "礼包", "寻访")):
+                return False
+            return True
+
+        for act in acts:
+            if act.is_maintenance:
+                continue
+            if act.permanent and act.kind in PERMANENT_KINDS:
+                phase_acts.append(act)
+                continue
+            if not _is_stage_activity(act) or not act.start:
+                continue
+            phase_acts.append(act)
+            start_ts = int(act.start)
+            # 先记录所有合法关卡活动的起始时间，避免主活动窗口过期后 Phase 1（晚 1~120s）作为新窗口重发
+            act_starts.append((act.title, start_ts))
+            end_ts = start_ts + win_sec
+            if act.end and act.end <= now:
+                continue
+            if end_ts <= now or start_ts > horizon:
+                continue
+            status = "active" if start_ts <= now < end_ts else "upcoming"
+            windows.append({
+                "key": f"act:{act.title}:{start_ts}",
+                "kind": "activity",
+                "activity": act.title,
+                "phase_title": "",
+                "label": act.title,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "start": fmt_ts(start_ts, True),
+                "end": fmt_ts(end_ts, True),
+                "status": status,
+            })
+
+        if include_phases and phase_acts:
+            try:
+                phase_rows = self.phases(
+                    phase_acts,
+                    now,
+                    opened_sec=float(win_sec),
+                    upcoming_sec=lookahead_sec,
+                )
+            except TypeError:
+                # 兼容单测中用无新参 lambda 桩替换 self.phases 的情况
+                try:
+                    phase_rows = self.phases(phase_acts, now)
+                except Exception:
+                    phase_rows = []
+            except Exception:
+                phase_rows = []
+            for p in phase_rows:
+                p_start = int(p.get("start_ts") or 0)
+                if not p_start:
+                    continue
+                p_end = p_start + win_sec
+                if p_end <= now or p_start > horizon:
+                    continue
+                p_act = str(p.get("activity") or "").strip()
+                p_title = str(p.get("title") or "").strip()
+                if not p_act or any(bad in p_title for bad in _NON_STAGE_PHASE_HINTS):
+                    continue
+                # 首日第一阶段与主活动开服时间重合（±120s 内）时不重复建窗
+                if any(a_name == p_act and abs(a_ts - p_start) <= 120 for a_name, a_ts in act_starts):
+                    continue
+                status = "active" if p_start <= now < p_end else "upcoming"
+                label = f"{p_act} · {p_title}" if p_title and p_title != p_act else p_act
+                windows.append({
+                    "key": f"phase:{p_act}:{p_title}:{p_start}",
+                    "kind": "phase",
+                    "activity": p_act,
+                    "phase_title": p_title,
+                    "label": label,
+                    "start_ts": p_start,
+                    "end_ts": p_end,
+                    "start": fmt_ts(p_start, True),
+                    "end": fmt_ts(p_end, True),
+                    "status": status,
+                })
+
+        # 去重同一 (activity, start_ts) 并按开始时间升序排列
+        dedup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        for w in windows:
+            dk = (w["activity"], int(w["start_ts"]))
+            prev = dedup.get(dk)
+            if prev is None or (prev["kind"] == "phase" and w["kind"] == "activity"):
+                dedup[dk] = w
+        out_win = list(dedup.values())
+        out_win.sort(key=lambda w: (0 if w["status"] == "active" else 1, int(w["start_ts"]), w["label"]))
+        return out_win
 
     def stats(self) -> Dict[str, Any]:
         now = time.time()

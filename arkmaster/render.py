@@ -46,6 +46,7 @@ INNER_W = WIDTH - MARGIN * 2  # 1036
 COL_GAP = 16
 LEFT_W = 432
 _MAX_CANVAS_H = 12000
+_MAX_SUBCARD_H = 10000
 _MAX_INPUT_PIXELS = 32_000_000
 _MAX_INPUT_DIM = 10_000
 
@@ -320,7 +321,15 @@ def _load_focus_disk(cache_dir: str) -> "OrderedDict[str, Tuple[float, float, fl
         if isinstance(raw, dict):
             for k, v in raw.items():
                 if isinstance(v, list) and len(v) == 4:
-                    data[str(k)] = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+                    try:
+                        vals = tuple(float(x) for x in v)
+                    except (TypeError, ValueError):
+                        continue
+                    if not all(math.isfinite(x) for x in vals):
+                        continue
+                    x0, y0, bw, bh = vals
+                    if -0.25 <= x0 <= 1.25 and -0.25 <= y0 <= 1.25 and 0.01 <= bw <= 1.5 and 0.01 <= bh <= 1.5:
+                        data[str(k)] = (x0, y0, bw, bh)
     except FileNotFoundError:
         pass
     except Exception as exc:
@@ -409,10 +418,19 @@ def _locate_e2_focus_fft(
         yy, xx = divmod(idx, vx)
         return (sc, xx, yy)
 
-    # 第一级：160px 全图多尺度稠密搜索（先缩略后转 RGBA，避免对 32MP 原图整张分配 128MB 缓冲）
-    W = 160
-    H = max(1, int(round(sh_orig * W / float(sw_orig))))
-    sp_arr = np.asarray(splash.resize((W, H), Image.BILINEAR).convert("RGBA"), dtype=np.float32)
+    # 第一级：按长边 <= 160px 全图多尺度稠密搜索（避免极细长竖图导致 H 暴涨引发超大 2D FFT）
+    scale1 = 160.0 / float(max(1, sw_orig, sh_orig))
+    W = max(24, int(round(sw_orig * scale1)))
+    H = max(24, int(round(sh_orig * scale1)))
+    sp1_img = splash.resize((W, H), Image.BILINEAR)
+    try:
+        sp1_rgba = sp1_img.convert("RGBA")
+        try:
+            sp_arr = np.asarray(sp1_rgba, dtype=np.float32)
+        finally:
+            sp1_rgba.close()
+    finally:
+        sp1_img.close()
     I_rgb = sp_arr[:, :, :3] * (1.0 / 255.0)
     I_a = (sp_arr[:, :, 3] > 128).astype(np.float32)
     I_sq = np.sum(I_rgb * I_rgb, axis=2)
@@ -441,12 +459,21 @@ def _locate_e2_focus_fft(
         if sc > best[0]:
             best = (sc, xx / float(W), yy / float(H), tw / float(W))
 
-    # 第二级：384px 局部窗口精修坐标与尺度
+    # 第二级：按长边 <= 384px 局部窗口精修坐标与尺度（杜绝细长立绘 H2 膨胀数百 MB）
     sc_c, x0_f, y0_f, bwf_c = best
     if sc_c >= 0.35:
-        W2 = 384
-        H2 = max(1, int(round(sh_orig * W2 / float(sw_orig))))
-        sp2_arr = np.asarray(splash.resize((W2, H2), Image.BILINEAR).convert("RGBA"), dtype=np.float32)
+        scale2 = 384.0 / float(max(1, sw_orig, sh_orig))
+        W2 = max(32, int(round(sw_orig * scale2)))
+        H2 = max(32, int(round(sh_orig * scale2)))
+        sp2_img = splash.resize((W2, H2), Image.BILINEAR)
+        try:
+            sp2_rgba = sp2_img.convert("RGBA")
+            try:
+                sp2_arr = np.asarray(sp2_rgba, dtype=np.float32)
+            finally:
+                sp2_rgba.close()
+        finally:
+            sp2_img.close()
         I2_rgb = sp2_arr[:, :, :3] * (1.0 / 255.0)
         I2_a = (sp2_arr[:, :, 3] > 128).astype(np.float32)
         best2 = best
@@ -475,6 +502,8 @@ def _locate_e2_focus_fft(
             if sc > best2[0]:
                 best2 = (sc, (rx0 + xx) / float(W2), (ry0 + yy) / float(H2), tw / float(W2))
         best = best2
+
+    bu_crop.close()
 
     sc_final, x0_f, y0_f, bw_f = best
     if sc_final < _E2_FOCUS_MIN_SCORE:
@@ -548,8 +577,9 @@ def _locate_e2_focus(
                     samples.append((u, v, r, g, b))
         if len(samples) >= 10:
             bust_aspect = bh / float(bw)
-            cw = 180
-            ch = max(1, int(splash.height * cw / float(splash.width)))
+            scale_fb = 180.0 / float(max(1, splash.width, splash.height))
+            cw = max(24, int(round(splash.width * scale_fb)))
+            ch = max(24, int(round(splash.height * scale_fb)))
             c_raw = splash.resize((cw, ch), Image.BILINEAR).convert("RGBA").tobytes()
             n_s = len(samples)
             best_coarse = (999.0, 0.5, 0.35, 0.14)
@@ -676,7 +706,7 @@ def _prepare_hero_portrait(
         if sh >= sw * 1.15:
             # 人形站姿全身立绘：按上半身比例裁剪可见区域后再转 RGBA 并缩放
             target_h = int((h - top_pad) * (1.85 if compact else 1.65))
-            scale = min(4.0, min(target_h / max(1, sh), (art_w - 24) / max(1, sw)))
+            scale = min(4.0, target_h / max(1, sh), (art_w - 24) / max(1, sw))
             nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
             ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 18))
             vis_h = min(nh, h - top_pad)
@@ -685,7 +715,7 @@ def _prepare_hero_portrait(
             layer.alpha_composite(piece, (ox, top_pad))
         else:
             # 近方形立绘（如 1★ 支援机械小车）：先缩放后转 RGBA
-            scale = min(4.0, min((art_w - 36) / max(1, sw), (h - top_pad - 10) / max(1, sh)))
+            scale = min(4.0, (art_w - 36) / max(1, sw), (h - top_pad - 10) / max(1, sh))
             nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
             resized = portrait.resize((nw, nh), Image.LANCZOS).convert("RGBA")
             ox = min(art_w - nw, max(0, (art_w - nw) // 2 + 14))
@@ -864,7 +894,7 @@ def _render_stat_card(op, width: int, *, extra_h: int = 0) -> Image.Image:
         + CARD_PAD
     )
     # 无论有无潜能区，都严格吸收全部 extra_h，确保 Bento 双栏底边像素级齐平
-    total_h = base_h + extra
+    total_h = min(_MAX_SUBCARD_H, max(60, base_h + extra))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -976,7 +1006,7 @@ def _render_talent_card(op, width: int, *, talents: Optional[Sequence] = None, e
         q, r = divmod(add_total, len(blocks))
         for idx, blk in enumerate(blocks):
             blk[2] += q + (1 if idx < r else 0)
-    total_h = base_h + add_total
+    total_h = min(_MAX_SUBCARD_H, max(60, base_h + add_total))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1037,7 +1067,7 @@ def _render_special_talents_card(op, special_talents: Sequence, width: int) -> O
         row_specs.append([(t, lines, inner, bh)])
 
     rows_total = sum(r[0][3] for r in row_specs) + 10 * max(0, len(row_specs) - 1)
-    total_h = CARD_PAD + 36 + rows_total + CARD_PAD
+    total_h = min(_MAX_SUBCARD_H, max(60, CARD_PAD + 36 + rows_total + CARD_PAD))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1085,7 +1115,7 @@ def _render_base_skill_card(op, width: int, assets: Assets, *, extra_h: int = 0)
         q, r = divmod(add_total, len(blocks))
         for idx, blk in enumerate(blocks):
             blk[2] += q + (1 if idx < r else 0)
-    total_h = base_h + add_total
+    total_h = min(_MAX_SUBCARD_H, max(60, base_h + add_total))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1157,7 +1187,7 @@ def _render_base_skill_card_wide(op, width: int, assets: Assets) -> Image.Image:
         row_specs.append([it])
 
     rows_total = sum(r[0][3] for r in row_specs) + 10 * max(0, len(row_specs) - 1)
-    total_h = CARD_PAD + 36 + rows_total + CARD_PAD
+    total_h = min(_MAX_SUBCARD_H, max(60, CARD_PAD + 36 + rows_total + CARD_PAD))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1246,7 +1276,7 @@ def _render_skills_card(op, width: int, assets: Assets, *, extra_h: int = 0) -> 
             inc = q + (1 if idx < r else 0)
             blk[4] += inc
             blk[5] = inc
-    total_h = base_h + add_total
+    total_h = min(_MAX_SUBCARD_H, max(60, base_h + add_total))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1463,7 +1493,7 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
             odd_spec = (m, stat_str, trait_lines, t_lines_list, mat_rows, single_h, inner)
 
     all_row_heights = [rh for rh, _ in pair_rows] + ([odd_spec[5]] if odd_spec is not None else [])
-    total_h = CARD_PAD + 36 + sum(all_row_heights) + col_gap * max(0, len(all_row_heights) - 1) + CARD_PAD
+    total_h = min(_MAX_SUBCARD_H, max(60, CARD_PAD + 36 + sum(all_row_heights) + col_gap * max(0, len(all_row_heights) - 1) + CARD_PAD))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1607,7 +1637,7 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
     elite_h = len(elite_rows) * 58 + 26 if elite_rows else 0
     skill_h = max((_skill_col_h(s) for s in skill_cols), default=60)
     body_h = max(elite_h, skill_h, 60)
-    total_h = CARD_PAD + 36 + body_h + CARD_PAD
+    total_h = min(_MAX_SUBCARD_H, max(60, CARD_PAD + 36 + body_h + CARD_PAD))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -1659,201 +1689,227 @@ def _col_height(cards: Sequence[Image.Image]) -> int:
     return sum(c.height for c in cards) + CARD_GAP * max(0, len(cards) - 1) if cards else 0
 
 
+def _close_images(imgs: Sequence[Optional[Image.Image]]) -> None:
+    seen: set[int] = set()
+    for im in imgs:
+        if im is None or id(im) in seen:
+            continue
+        seen.add(id(im))
+        try:
+            im.close()
+        except Exception:
+            pass
+
+
 def render_operator(op, assets: Optional[Assets] = None, note: str = "") -> Image.Image:
     """把干员渲染成完整卡片图（PIL Image，RGB）。"""
     assets = assets or Assets()
+    created: List[Image.Image] = []
 
-    hero = _render_hero(op, assets)
-    core_talents, special_talents = _split_talents(op.talents)
+    def _track(im: Image.Image) -> Image.Image:
+        created.append(im)
+        return im
 
-    base_wide_card: Optional[Image.Image] = None
-    if not op.skills:
-        # 1★~2★ 无主动技能干员：双等宽栏（左基础面板 / 右天赋+后勤），彻底避免右侧出现空技能占位大留白
-        left_col_w = (INNER_W - COL_GAP) // 2
-        right_col_w = INNER_W - left_col_w - COL_GAP
-        left_cards = [_render_stat_card(op, left_col_w)]
-        right_cards = [
-            _render_talent_card(op, right_col_w, talents=core_talents),
-            _render_base_skill_card(op, right_col_w, assets),
-        ]
-        diff = _col_height(right_cards) - _col_height(left_cards)
-        if diff > 0:
-            left_cards = [_render_stat_card(op, left_col_w, extra_h=min(diff, 72))]
-        elif diff < 0:
-            inc = min(-diff, 96)
+    try:
+        hero = _track(_render_hero(op, assets))
+        core_talents, special_talents = _split_talents(op.talents)
+
+        base_wide_card: Optional[Image.Image] = None
+        if not op.skills:
+            # 1★~2★ 无主动技能干员：双等宽栏（左基础面板 / 右天赋+后勤），彻底避免右侧出现空技能占位大留白
+            left_col_w = (INNER_W - COL_GAP) // 2
+            right_col_w = INNER_W - left_col_w - COL_GAP
+            left_cards = [_track(_render_stat_card(op, left_col_w))]
             right_cards = [
-                _render_talent_card(op, right_col_w, talents=core_talents, extra_h=inc // 2),
-                _render_base_skill_card(op, right_col_w, assets, extra_h=inc - inc // 2),
+                _track(_render_talent_card(op, right_col_w, talents=core_talents)),
+                _track(_render_base_skill_card(op, right_col_w, assets)),
             ]
-    else:
-        left_col_w = LEFT_W
-        right_col_w = RIGHT_W
-        stat_c = _render_stat_card(op, left_col_w)
-        tal_c = _render_talent_card(op, left_col_w, talents=core_talents)
-        base_l = _render_base_skill_card(op, left_col_w, assets)
-        sk_c = _render_skills_card(op, right_col_w, assets)
-
-        # 比较三种「后勤技能」排布：
-        #   left   —— 留在左栏（经典 6★ 三技能，左右天然齐平）
-        #   bottom —— 抽为中部下方的全宽双列横卡（5★/4★ 双技能黄金解：[基础面板+天赋] 与 [双技能] 高度近乎一致）
-        #   right  —— 移入右栏（3★ 单技能，左栏远高于单技能右栏时补齐右栏）
-        lh_left = _col_height([stat_c, tal_c, base_l])
-        rh_left = _col_height([sk_c])
-        gap_left = abs(lh_left - rh_left)
-
-        lh_no_base = _col_height([stat_c, tal_c])
-        gap_bottom = abs(lh_no_base - rh_left)
-
-        base_pos = "left"
-        best_gap = gap_left
-        base_r: Optional[Image.Image] = None
-
-        if gap_left > 80:
-            candidates: List[Tuple[int, int, str]] = [(gap_left, 0, "left")]
-            # bottom 比 right 更少压缩正文宽，同等差值优先 bottom
-            if gap_bottom + 20 < gap_left:
-                candidates.append((gap_bottom, 1, "bottom"))
-            if lh_left - rh_left > 140:
-                base_r = _render_base_skill_card(op, right_col_w, assets)
-                gap_right = abs(lh_no_base - _col_height([sk_c, base_r]))
-                if gap_right + 20 < gap_left:
-                    candidates.append((gap_right, 2, "right"))
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            best_gap, _pri, base_pos = candidates[0]
-
-        # 若三技能文本极长导致右栏仍大幅高于左栏，稍微加宽右栏（396 / 624）减少技能折行、同时拉高左栏
-        if base_pos == "left" and (rh_left - lh_left) > 140:
-            alt_lw = 396
-            alt_rw = INNER_W - alt_lw - COL_GAP
-            alt_stat = _render_stat_card(op, alt_lw)
-            alt_tal = _render_talent_card(op, alt_lw, talents=core_talents)
-            alt_base = _render_base_skill_card(op, alt_lw, assets)
-            alt_sk = _render_skills_card(op, alt_rw, assets)
-            alt_gap = abs(_col_height([alt_stat, alt_tal, alt_base]) - _col_height([alt_sk]))
-            if alt_gap + 24 < best_gap:
-                left_col_w, right_col_w = alt_lw, alt_rw
-                stat_c, tal_c, base_l, sk_c = alt_stat, alt_tal, alt_base, alt_sk
-
-        if base_pos == "left":
-            left_cards = [stat_c, tal_c, base_l]
-            right_cards = [sk_c]
-        elif base_pos == "right":
-            if base_r is None:
-                base_r = _render_base_skill_card(op, right_col_w, assets)
-            left_cards = [stat_c, tal_c]
-            right_cards = [sk_c, base_r]
-        else:
-            left_cards = [stat_c, tal_c]
-            right_cards = [sk_c]
-            base_wide_card = _render_base_skill_card_wide(op, INNER_W, assets)
-
-        # 微差底边齐平（Bento 网格对齐：将 <= 52px/卡 的余量均匀融入较短栏的内部子块间距中）
-        cur_lh = _col_height(left_cards)
-        cur_rh = _col_height(right_cards)
-        delta = cur_rh - cur_lh
-        if delta > 0:
-            inc = min(delta, 48 * len(left_cards))
-            if base_pos != "left":
-                i_stat = inc // 3
-                i_tal = inc - i_stat
-                left_cards = [
-                    _render_stat_card(op, left_col_w, extra_h=i_stat),
-                    _render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal),
-                ]
-            else:
-                i_stat = inc // 4
-                i_tal = (inc - i_stat) // 2
-                i_base = inc - i_stat - i_tal
-                left_cards = [
-                    _render_stat_card(op, left_col_w, extra_h=i_stat),
-                    _render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal),
-                    _render_base_skill_card(op, left_col_w, assets, extra_h=i_base),
-                ]
-        elif delta < 0:
-            max_r_inc = 52 * max(len(op.skills), len(right_cards))
-            inc = min(-delta, max_r_inc)
-            if base_pos == "right":
-                i_sk = (inc * 2) // 3
-                i_base = inc - i_sk
+            diff = _col_height(right_cards) - _col_height(left_cards)
+            if diff > 0:
+                left_cards = [_track(_render_stat_card(op, left_col_w, extra_h=min(diff, 72)))]
+            elif diff < 0:
+                inc = min(-diff, 96)
                 right_cards = [
-                    _render_skills_card(op, right_col_w, assets, extra_h=i_sk),
-                    _render_base_skill_card(op, right_col_w, assets, extra_h=i_base),
+                    _track(_render_talent_card(op, right_col_w, talents=core_talents, extra_h=inc // 2)),
+                    _track(_render_base_skill_card(op, right_col_w, assets, extra_h=inc - inc // 2)),
                 ]
+        else:
+            left_col_w = LEFT_W
+            right_col_w = RIGHT_W
+            stat_c = _track(_render_stat_card(op, left_col_w))
+            tal_c = _track(_render_talent_card(op, left_col_w, talents=core_talents))
+            base_l = _track(_render_base_skill_card(op, left_col_w, assets))
+            sk_c = _track(_render_skills_card(op, right_col_w, assets))
+
+            # 比较三种「后勤技能」排布：
+            #   left   —— 留在左栏（经典 6★ 三技能，左右天然齐平）
+            #   bottom —— 抽为中部下方的全宽双列横卡（5★/4★ 双技能黄金解：[基础面板+天赋] 与 [双技能] 高度近乎一致）
+            #   right  —— 移入右栏（3★ 单技能，左栏远高于单技能右栏时补齐右栏）
+            lh_left = _col_height([stat_c, tal_c, base_l])
+            rh_left = _col_height([sk_c])
+            gap_left = abs(lh_left - rh_left)
+
+            lh_no_base = _col_height([stat_c, tal_c])
+            gap_bottom = abs(lh_no_base - rh_left)
+
+            base_pos = "left"
+            best_gap = gap_left
+            base_r: Optional[Image.Image] = None
+
+            if gap_left > 80:
+                candidates: List[Tuple[int, int, str]] = [(gap_left, 0, "left")]
+                # bottom 比 right 更少压缩正文宽，同等差值优先 bottom
+                if gap_bottom + 20 < gap_left:
+                    candidates.append((gap_bottom, 1, "bottom"))
+                if lh_left - rh_left > 140:
+                    base_r = _track(_render_base_skill_card(op, right_col_w, assets))
+                    gap_right = abs(lh_no_base - _col_height([sk_c, base_r]))
+                    if gap_right + 20 < gap_left:
+                        candidates.append((gap_right, 2, "right"))
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                best_gap, _pri, base_pos = candidates[0]
+
+            # 若三技能文本极长导致右栏仍大幅高于左栏，稍微加宽右栏（396 / 624）减少技能折行、同时拉高左栏
+            if base_pos == "left" and (rh_left - lh_left) > 140:
+                alt_lw = 396
+                alt_rw = INNER_W - alt_lw - COL_GAP
+                alt_stat = _track(_render_stat_card(op, alt_lw))
+                alt_tal = _track(_render_talent_card(op, alt_lw, talents=core_talents))
+                alt_base = _track(_render_base_skill_card(op, alt_lw, assets))
+                alt_sk = _track(_render_skills_card(op, alt_rw, assets))
+                alt_gap = abs(_col_height([alt_stat, alt_tal, alt_base]) - _col_height([alt_sk]))
+                if alt_gap + 24 < best_gap:
+                    left_col_w, right_col_w = alt_lw, alt_rw
+                    stat_c, tal_c, base_l, sk_c = alt_stat, alt_tal, alt_base, alt_sk
+
+            if base_pos == "left":
+                left_cards = [stat_c, tal_c, base_l]
+                right_cards = [sk_c]
+            elif base_pos == "right":
+                if base_r is None:
+                    base_r = _track(_render_base_skill_card(op, right_col_w, assets))
+                left_cards = [stat_c, tal_c]
+                right_cards = [sk_c, base_r]
             else:
-                right_cards = [_render_skills_card(op, right_col_w, assets, extra_h=inc)]
+                left_cards = [stat_c, tal_c]
+                right_cards = [sk_c]
+                base_wide_card = _track(_render_base_skill_card_wide(op, INNER_W, assets))
 
-    mid_left_h = _col_height(left_cards)
-    mid_right_h = _col_height(right_cards)
-    mid_h = max(mid_left_h, mid_right_h)
+            # 微差底边齐平（Bento 网格对齐：将 <= 52px/卡 的余量均匀融入较短栏的内部子块间距中）
+            cur_lh = _col_height(left_cards)
+            cur_rh = _col_height(right_cards)
+            delta = cur_rh - cur_lh
+            if delta > 0:
+                inc = min(delta, 48 * len(left_cards))
+                if base_pos != "left":
+                    i_stat = inc // 3
+                    i_tal = inc - i_stat
+                    left_cards = [
+                        _track(_render_stat_card(op, left_col_w, extra_h=i_stat)),
+                        _track(_render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal)),
+                    ]
+                else:
+                    i_stat = inc // 4
+                    i_tal = (inc - i_stat) // 2
+                    i_base = inc - i_stat - i_tal
+                    left_cards = [
+                        _track(_render_stat_card(op, left_col_w, extra_h=i_stat)),
+                        _track(_render_talent_card(op, left_col_w, talents=core_talents, extra_h=i_tal)),
+                        _track(_render_base_skill_card(op, left_col_w, assets, extra_h=i_base)),
+                    ]
+            elif delta < 0:
+                max_r_inc = 52 * max(len(op.skills), len(right_cards))
+                inc = min(-delta, max_r_inc)
+                if base_pos == "right":
+                    i_sk = (inc * 2) // 3
+                    i_base = inc - i_sk
+                    right_cards = [
+                        _track(_render_skills_card(op, right_col_w, assets, extra_h=i_sk)),
+                        _track(_render_base_skill_card(op, right_col_w, assets, extra_h=i_base)),
+                    ]
+                else:
+                    right_cards = [_track(_render_skills_card(op, right_col_w, assets, extra_h=inc))]
 
-    bottom_cards: List[Image.Image] = []
-    if base_wide_card is not None:
-        bottom_cards.append(base_wide_card)
-    spec_card = _render_special_talents_card(op, special_talents, INNER_W)
-    if spec_card is not None:
-        bottom_cards.append(spec_card)
-    mod_card = _render_modules_card(op, INNER_W, assets)
-    if mod_card is not None:
-        bottom_cards.append(mod_card)
-    mat_card = _render_materials_card(op, INNER_W, assets)
-    if mat_card is not None:
-        bottom_cards.append(mat_card)
-    bot_h = (
-        sum(c.height for c in bottom_cards) + CARD_GAP * max(0, len(bottom_cards) - 1)
-        if bottom_cards
-        else 0
-    )
+        mid_left_h = _col_height(left_cards)
+        mid_right_h = _col_height(right_cards)
+        mid_h = max(mid_left_h, mid_right_h)
 
-    footer_h = 40
-    total_h = min(
-        _MAX_CANVAS_H,
-        MARGIN
-        + hero.height
-        + CARD_GAP
-        + mid_h
-        + (CARD_GAP + bot_h if bot_h else 0)
-        + CARD_GAP
-        + footer_h
-        + MARGIN,
-    )
-    content_bottom = total_h - MARGIN - footer_h - CARD_GAP
+        bottom_cards: List[Image.Image] = []
+        if base_wide_card is not None:
+            bottom_cards.append(base_wide_card)
+        spec_card = _render_special_talents_card(op, special_talents, INNER_W)
+        if spec_card is not None:
+            bottom_cards.append(_track(spec_card))
+        mod_card = _render_modules_card(op, INNER_W, assets)
+        if mod_card is not None:
+            bottom_cards.append(_track(mod_card))
+        mat_card = _render_materials_card(op, INNER_W, assets)
+        if mat_card is not None:
+            bottom_cards.append(_track(mat_card))
+        bot_h = (
+            sum(c.height for c in bottom_cards) + CARD_GAP * max(0, len(bottom_cards) - 1)
+            if bottom_cards
+            else 0
+        )
 
-    canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
-    d = ImageDraw.Draw(canvas)
+        footer_h = 40
+        total_h = min(
+            _MAX_CANVAS_H,
+            MARGIN
+            + hero.height
+            + CARD_GAP
+            + mid_h
+            + (CARD_GAP + bot_h if bot_h else 0)
+            + CARD_GAP
+            + footer_h
+            + MARGIN,
+        )
+        content_bottom = total_h - MARGIN - footer_h - CARD_GAP
 
-    y = MARGIN
-    canvas.alpha_composite(hero, (MARGIN, y))
-    y += hero.height + CARD_GAP
+        canvas = _track(Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,)))
+        d = ImageDraw.Draw(canvas)
 
-    ly = y
-    for c in left_cards:
-        if ly < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ly))), (MARGIN, ly))
-        ly += c.height + CARD_GAP
-    ry = y
-    rx_col = MARGIN + left_col_w + COL_GAP
-    for c in right_cards:
-        if ry < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - ry))), (rx_col, ry))
-        ry += c.height + CARD_GAP
-    y += mid_h + CARD_GAP
+        y = MARGIN
+        canvas.alpha_composite(hero, (MARGIN, y))
+        y += hero.height + CARD_GAP
 
-    for c in bottom_cards:
-        if y < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
-        y += c.height + CARD_GAP
+        ly = y
+        for c in left_cards:
+            if ly < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - ly)))
+                canvas.alpha_composite(piece, (MARGIN, ly))
+                piece.close()
+            ly += c.height + CARD_GAP
+        ry = y
+        rx_col = MARGIN + left_col_w + COL_GAP
+        for c in right_cards:
+            if ry < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - ry)))
+                canvas.alpha_composite(piece, (rx_col, ry))
+                piece.close()
+            ry += c.height + CARD_GAP
+        y += mid_h + CARD_GAP
 
-    # 页脚条
-    fy = total_h - MARGIN - footer_h
-    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
-    ff = T.fonts().regular(12)
-    left_note = note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 数值以游戏内为准"
-    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(left_note, ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
-    if op.obtain:
-        obt = f"获得方式：{op.obtain}" + (f"（{op.obtain_time}）" if op.obtain_time else "")
-        d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(obt, ff, 440), font=ff, fill=T.TEXT_DIM, anchor="rm")
+        for c in bottom_cards:
+            if y < content_bottom:
+                piece = c.crop((0, 0, c.width, min(c.height, content_bottom - y)))
+                canvas.alpha_composite(piece, (MARGIN, y))
+                piece.close()
+            y += c.height + CARD_GAP
 
-    return canvas.convert("RGB")
+        # 页脚条
+        fy = total_h - MARGIN - footer_h
+        d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
+        ff = T.fonts().regular(12)
+        left_note = note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 数值以游戏内为准"
+        d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(left_note, ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+        if op.obtain:
+            obt = f"获得方式：{op.obtain}" + (f"（{op.obtain_time}）" if op.obtain_time else "")
+            d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(obt, ff, 440), font=ff, fill=T.TEXT_DIM, anchor="rm")
+
+        return canvas.convert("RGB")
+    finally:
+        _close_images(created)
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:
@@ -2035,14 +2091,18 @@ def render_skill_card(
         stages = [st for st in (sk.mastery_materials or []) if st]
 
         head_block_h = 36 if single else 56
-        detail_h = (
-            CARD_PAD
-            + head_block_h
-            + sum(r[-1] + 10 for r in rows_data)
-            + (prog_h + 6 if prog_h else 0)
-            + (24 + 94 + 6 if (not single and stages) else 0)
-            + CARD_PAD
-            - 6
+        detail_h = min(
+            _MAX_SUBCARD_H,
+            max(
+                60,
+                CARD_PAD
+                + head_block_h
+                + sum(r[-1] + 10 for r in rows_data)
+                + (prog_h + 6 if prog_h else 0)
+                + (24 + 94 + 6 if (not single and stages) else 0)
+                + CARD_PAD
+                - 6,
+            ),
         )
 
         detail_card = Image.new("RGBA", (INNER_W, detail_h), (0, 0, 0, 0))
@@ -2156,7 +2216,9 @@ def render_skill_card(
     ff = T.fonts().regular(12)
     d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 技能专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
     d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {sk0.name if single else f'全部 {len(selected)} 个技能'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
-    return canvas.convert("RGB")
+    out_rgb = canvas.convert("RGB")
+    _close_images([hero, canvas, *body_cards])
+    return out_rgb
 
 
 def render_module_card(
@@ -2247,7 +2309,7 @@ def render_module_card(
             ch += 28 + sum(len(tl) * 20 for tl in task_lines) + 14
         if mat_stages:
             ch += 28 + 94 + 8
-        ch += CARD_PAD
+        ch = min(_MAX_SUBCARD_H, max(60, ch + CARD_PAD))
 
         card = Image.new("RGBA", (INNER_W, ch), (0, 0, 0, 0))
         cd = ImageDraw.Draw(card)
@@ -2351,4 +2413,6 @@ def render_module_card(
     ff = T.fonts().regular(12)
     d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 模组专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
     d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {m0.name if single else f'共 {len(selected)} 套模组'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
-    return canvas.convert("RGB")
+    out_rgb = canvas.convert("RGB")
+    _close_images([hero, canvas, *mod_cards])
+    return out_rgb

@@ -14,6 +14,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -21,7 +22,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from . import net
 from .render import Assets
@@ -30,8 +31,25 @@ _LOG = logging.getLogger(__name__)
 # 单张远端/磁盘素材解码像素上限（32MP 足够覆盖 4096×4096 高清精二立绘，拦住 144MP+ 异常大图）
 _MAX_ASSET_PIXELS = 32_000_000
 _MAX_ASSET_DIM = 10_000
+# 限制 PNG 文本块解压内存上限（默认 64 MiB 过高，收紧到 4 MiB 防 PNG tEXt/zTXt 炸弹）
+try:
+    if getattr(PngImagePlugin, "MAX_TEXT_MEMORY", 64 * 1024 * 1024) > 4 * 1024 * 1024:
+        PngImagePlugin.MAX_TEXT_MEMORY = 4 * 1024 * 1024
+except Exception:
+    pass
 # 限制同时进入 PIL 像素解码的线程数，避免 14 路预取同时展开多张大图造成内存尖峰
 _DECODE_SEM = threading.BoundedSemaphore(3)
+_CANON_ASSET_NAME_RE = re.compile(r"^[0-9a-f]{40}\.(?:png|webp|jpg)$")
+_CANON_ASSET_TMP_RE = re.compile(r"^[0-9a-f]{40}\.(?:png|webp|jpg)\.tmp\.")
+
+
+def _safe_utf8(text: str) -> bytes:
+    """孤立 UTF-16 代理字符安全转 UTF-8，避免 hashlib/URL 编码抛 UnicodeEncodeError。"""
+    return str(text).encode("utf-8", errors="replace")
+
+
+def _safe_norm_path(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
 def _decode_image_bounded(src, mode: str) -> Image.Image:
@@ -65,10 +83,10 @@ BUILD_SKILL_DIRECT = TORAPPU + "/build_skill_icon/{icon}.png"
 
 def media_path(filename: str, width: Optional[int] = None) -> str:
     n = filename.replace(" ", "_")
-    digest = hashlib.md5(n.encode("utf-8"), usedforsecurity=False).hexdigest()
-    quoted = urllib.parse.quote(n, safe="")
-    if width:
-        return f"{MEDIA}/thumb/{digest[0]}/{digest[:2]}/{quoted}/{width}px-{quoted}"
+    digest = hashlib.md5(_safe_utf8(n), usedforsecurity=False).hexdigest()
+    quoted = urllib.parse.quote(_safe_utf8(n), safe="")
+    if width is not None and not isinstance(width, bool) and int(width) > 0:
+        return f"{MEDIA}/thumb/{digest[0]}/{digest[:2]}/{quoted}/{int(width)}px-{quoted}"
     return f"{MEDIA}/{digest[0]}/{digest[:2]}/{quoted}"
 
 
@@ -106,12 +124,20 @@ class AssetStore(Assets):
         self._mem: "OrderedDict[str, Image.Image]" = OrderedDict()
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
-        self._missing: Dict[str, float] = {}
+        self._missing: "OrderedDict[str, float]" = OrderedDict()
         self._touched_at: Dict[str, float] = {}
         self._inflight: Dict[str, threading.Event] = {}
         self._closed: bool = False
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ark-assets")
         self._disk_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ark-disk")
+
+    _MISSING_MAX = 2048
+
+    def _mark_missing_locked(self, key: str, now: float) -> None:
+        self._missing[key] = now
+        self._missing.move_to_end(key)
+        while len(self._missing) > self._MISSING_MAX:
+            self._missing.popitem(last=False)
 
     def submit(self, fn, *args, **kwargs):
         """线程安全地向内部图片预取池提交任务；store 已关闭或线程池已停机时返回 None 而不抛 RuntimeError。"""
@@ -168,15 +194,25 @@ class AssetStore(Assets):
     def _cache_file(self, key: str) -> Optional[str]:
         if not self.cache_dir:
             return None
-        safe = hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()
+        safe = hashlib.sha1(_safe_utf8(key), usedforsecurity=False).hexdigest()
         return os.path.join(self.cache_dir, safe[:2], safe + ".png")
 
     def _poster_file(self, filename: str) -> Optional[str]:
         if not self.cache_dir or not filename:
             return None
-        safe = hashlib.sha1(f"poster:{filename}".encode("utf-8"), usedforsecurity=False).hexdigest()
+        safe = hashlib.sha1(_safe_utf8(f"poster:{filename}"), usedforsecurity=False).hexdigest()
         ext = ".webp" if self._has_webp() else ".jpg"
         return os.path.join(self.cache_dir, "posters", safe + ext)
+
+    def _remove_corrupt_disk(self, path: str) -> None:
+        with self._io_lock:
+            if self._closed:
+                return
+            try:
+                if not os.path.islink(path):
+                    os.remove(path)
+            except OSError:
+                pass
 
     def _load_disk(self, key: str) -> Optional[Image.Image]:
         path = self._cache_file(key)
@@ -185,11 +221,10 @@ class AssetStore(Assets):
                 out = _decode_image_bounded(path, "RGBA")
                 self._touch_mtime(path)
                 return out
+            except (PermissionError, FileNotFoundError):
+                return None
             except Exception:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+                self._remove_corrupt_disk(path)
         return None
 
     def _save_disk(self, key: str, img: Image.Image) -> None:
@@ -198,70 +233,120 @@ class AssetStore(Assets):
         path = self._cache_file(key)
         if not path:
             return
+        img_copy: Optional[Image.Image] = None
         try:
+            img_copy = img.copy()
             buf = io.BytesIO()
-            img.save(buf, format="PNG", compress_level=1)
+            img_copy.save(buf, format="PNG", compress_level=1)
             payload = buf.getvalue()
         except Exception:
             return
+        finally:
+            if img_copy is not None:
+                try:
+                    img_copy.close()
+                except Exception:
+                    pass
         self._write_bytes_atomic(path, payload)
 
     def _save_disk_async(self, key: str, raw: bytes, img: Image.Image) -> None:
-        """在后台磁盘池异步落盘，避免 PNG 重编码与写盘卡住首卡渲染关键路径。"""
+        """在后台磁盘池异步落盘，拷贝独立 Image 副本避免与渲染/卸载线程竞争。"""
         if self._closed:
             return
         path = self._cache_file(key)
         if not path:
             return
         is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
-
-        def _write() -> None:
-            if self._closed:
-                return
-            if is_png:
-                self._write_bytes_atomic(path, raw)
-                return
+        img_copy: Optional[Image.Image] = None
+        if not is_png:
             try:
-                buf = io.BytesIO()
-                img.save(buf, format="PNG", compress_level=1)
-                payload = buf.getvalue()
+                img_copy = img.copy()
             except Exception:
                 return
-            self._write_bytes_atomic(path, payload)
+
+        def _write() -> None:
+            try:
+                if self._closed:
+                    return
+                if is_png:
+                    self._write_bytes_atomic(path, raw)
+                    return
+                if img_copy is None:
+                    return
+                try:
+                    buf = io.BytesIO()
+                    img_copy.save(buf, format="PNG", compress_level=1)
+                    payload = buf.getvalue()
+                except Exception:
+                    return
+                self._write_bytes_atomic(path, payload)
+            finally:
+                if img_copy is not None:
+                    try:
+                        img_copy.close()
+                    except Exception:
+                        pass
 
         with self._lock:
             if self._closed:
+                if img_copy is not None:
+                    try:
+                        img_copy.close()
+                    except Exception:
+                        pass
                 return
             try:
                 self._disk_pool.submit(_write)
             except RuntimeError:
-                pass
+                if img_copy is not None:
+                    try:
+                        img_copy.close()
+                    except Exception:
+                        pass
 
-    def _save_poster_disk(self, path: str, img: Image.Image) -> None:
+    def _save_poster_disk(self, path: str, img: Image.Image, *, close_img: bool = False) -> None:
+        try:
+            if self._closed or not path:
+                return
+            try:
+                buf = io.BytesIO()
+                if path.endswith(".webp"):
+                    img.save(buf, format="WEBP", quality=92, method=4)
+                else:
+                    img.save(buf, format="JPEG", quality=92, optimize=True)
+                payload = buf.getvalue()
+            except Exception:
+                return
+            self._write_bytes_atomic(path, payload)
+        finally:
+            if close_img:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+
+    def _save_poster_disk_async(self, path: str, img: Image.Image) -> None:
+        """后台异步编码并落盘高画质海报（持有独立副本），不阻塞首屏返回且零数据竞争。"""
         if self._closed or not path:
             return
         try:
-            buf = io.BytesIO()
-            if path.endswith(".webp"):
-                img.save(buf, format="WEBP", quality=92, method=4)
-            else:
-                img.save(buf, format="JPEG", quality=92, optimize=True)
-            payload = buf.getvalue()
+            img_copy = img.copy()
         except Exception:
-            return
-        self._write_bytes_atomic(path, payload)
-
-    def _save_poster_disk_async(self, path: str, img: Image.Image) -> None:
-        """后台异步编码并落盘高画质海报，不阻塞首屏返回。"""
-        if self._closed or not path:
             return
         with self._lock:
             if self._closed:
+                try:
+                    img_copy.close()
+                except Exception:
+                    pass
                 return
             try:
-                self._disk_pool.submit(self._save_poster_disk, path, img)
+                self._disk_pool.submit(self._save_poster_disk, path, img_copy, close_img=True)
             except RuntimeError:
-                pass
+                try:
+                    img_copy.close()
+                except Exception:
+                    pass
 
     def _write_bytes_atomic(self, path: str, payload: bytes) -> None:
         with self._io_lock:
@@ -377,7 +462,7 @@ class AssetStore(Assets):
                 if img is None:
                     with self._lock:
                         if not self._closed:
-                            self._missing[key] = time.time()
+                            self._mark_missing_locked(key, time.time())
                     return None
             if crop_alpha:
                 img = _crop_alpha(img)
@@ -424,10 +509,10 @@ class AssetStore(Assets):
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 900))
             urls.append(media_path(PORTRAIT_TEMPLATE.format(name=n, elite=elite), 1280))
         if char_id and has_e2 is not False:
-            cid_q = urllib.parse.quote(char_id, safe="")
+            cid_q = urllib.parse.quote(_safe_utf8(char_id), safe="")
             urls.append(f"{TORAPPU}/char_portrait/{cid_q}_2.png")
         elif char_id:
-            cid_q = urllib.parse.quote(char_id, safe="")
+            cid_q = urllib.parse.quote(_safe_utf8(char_id), safe="")
             urls.append(f"{TORAPPU}/char_portrait/{cid_q}_1.png")
         return self._get(key, urls, 900, crop_alpha=True)
 
@@ -439,7 +524,7 @@ class AssetStore(Assets):
         key = f"bust_e2:{n}"
         urls = [media_path(BUST_E2_TEMPLATE.format(name=n))]
         if char_id:
-            cid_q = urllib.parse.quote(char_id, safe="")
+            cid_q = urllib.parse.quote(_safe_utf8(char_id), safe="")
             urls.append(f"{TORAPPU}/char_portrait/{cid_q}_2.png")
         return self._get(key, urls, None)
 
@@ -468,16 +553,22 @@ class AssetStore(Assets):
         )
 
     def prefetch_enemy(self, enemy) -> None:
-        """并发预取敌人头像与可选剧情立绘（共享总超时，绝不串行累加）。"""
+        """并发预取敌人头像与可选剧情立绘（共享总超时，超时主动取消未完成任务）。"""
         if self._closed:
             return
         futs = []
         if getattr(enemy, "name", ""):
-            futs.append(self._pool.submit(self.enemy_avatar, enemy.name))
+            fut = self.submit(self.enemy_avatar, enemy.name)
+            if fut is not None:
+                futs.append(fut)
         if getattr(enemy, "portrait_file", ""):
-            futs.append(self._pool.submit(self.thumb, enemy.portrait_file, 640))
+            fut = self.submit(self.thumb, enemy.portrait_file, 640)
+            if fut is not None:
+                futs.append(fut)
         if futs:
-            _futures_wait(futs, timeout=14.0)
+            _done, not_done = _futures_wait(futs, timeout=14.0)
+            for f in not_done:
+                f.cancel()
 
     def icon(self, kind: str, name: str) -> Optional[Image.Image]:
         if not name:
@@ -491,7 +582,7 @@ class AssetStore(Assets):
         elif kind == "skill":
             urls = [media_path(SKILL_TEMPLATE.format(name=name), 110)]
         elif kind == "build_skill":
-            urls = [BUILD_SKILL_DIRECT.format(icon=urllib.parse.quote(name.strip(), safe=""))]
+            urls = [BUILD_SKILL_DIRECT.format(icon=urllib.parse.quote(_safe_utf8(name.strip()), safe=""))]
         elif kind == "branch":
             urls = [media_path(BRANCH_TEMPLATE.format(name=name), 110)]
         elif kind == "module_id":
@@ -501,7 +592,7 @@ class AssetStore(Assets):
             if not clean_id:
                 return None
             key = f"module_id:{clean_id}"
-            urls = [MODULE_DIRECT.format(icon=urllib.parse.quote(clean_id, safe=""))]
+            urls = [MODULE_DIRECT.format(icon=urllib.parse.quote(_safe_utf8(clean_id), safe=""))]
         elif kind == "module":
             urls = [
                 media_path(MODULE_TEMPLATE.format(name=name), 120),
@@ -525,16 +616,18 @@ class AssetStore(Assets):
         allow_network: bool = True,
     ) -> Optional[Image.Image]:
         """按 wiki 文件名取图（优先指定宽度缩略图，回退原图再回退 240px）。"""
-        if not filename:
+        name = self._normalize_filename(filename)
+        if not name:
             return None
-        name = filename.strip()
-        low = name.lower()
-        if low.startswith("文件:"):
-            name = name[3:].strip()
-        elif low.startswith("file:"):
-            name = name[5:].strip()
-        key = f"thumb:{width}:{name}"
-        urls = [media_path(name, width), media_path(name), media_path(name, 240)]
+        try:
+            w = 360 if isinstance(width, bool) else int(width)
+        except (TypeError, ValueError):
+            w = 360
+        if w <= 0:
+            w = 360
+        w = min(4096, w)
+        key = f"thumb:{w}:{name}"
+        urls = [media_path(name, w), media_path(name), media_path(name, 240)]
         return self._get(key, urls, None, allow_network=allow_network)
 
     @staticmethod
@@ -619,12 +712,11 @@ class AssetStore(Assets):
                 try:
                     img = _decode_image_bounded(path, "RGB")
                     self._touch_mtime(path)
+                except (PermissionError, FileNotFoundError):
+                    img = None
                 except Exception:
                     img = None
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
+                    self._remove_corrupt_disk(path)
 
             if img is None:
                 if not allow_network:
@@ -658,7 +750,7 @@ class AssetStore(Assets):
                 if img is None:
                     with self._lock:
                         if not self._closed:
-                            self._missing[key] = time.time()
+                            self._mark_missing_locked(key, time.time())
                     return None
 
             px = img.width * img.height
@@ -697,8 +789,34 @@ class AssetStore(Assets):
         max_assets_mb: int = 300,
     ) -> Dict[str, int]:
         """清理过期海报、长期未访问图片与遗留临时文件，并按图片资源总容量上限（``max_assets_mb``，仅计 ``posters/`` 与 ``00~ff`` 图片分桶；JSON 数据缓存由 ``prts.prune_cache`` / ``calendar.prune_cache`` 独立管理）做 LRU 兜底。"""
-        if not self.cache_dir or not os.path.isdir(self.cache_dir):
+        if not self.cache_dir or os.path.islink(self.cache_dir) or not os.path.isdir(self.cache_dir):
             return {"removed_files": 0, "freed_bytes": 0, "remaining_files": 0, "remaining_bytes": 0}
+
+        try:
+            real_root = _safe_norm_path(self.cache_dir)
+        except OSError:
+            return {"removed_files": 0, "freed_bytes": 0, "remaining_files": 0, "remaining_bytes": 0}
+
+        def _inside_root(target: str) -> bool:
+            try:
+                real_t = _safe_norm_path(target)
+                return os.path.commonpath([real_root, real_t]) == real_root
+            except (OSError, ValueError):
+                return False
+
+        def _safe_unlink(target: str) -> bool:
+            if not _inside_root(target):
+                return False
+            with self._io_lock:
+                if self._closed:
+                    return False
+                try:
+                    if os.path.islink(target):
+                        return False
+                    os.remove(target)
+                    return True
+                except OSError:
+                    return False
 
         now = time.time()
         poster_cutoff = now - max(1, int(poster_ttl_days)) * 86400
@@ -711,7 +829,7 @@ class AssetStore(Assets):
             norm = self._normalize_filename(str(raw_name or ""))
             p = self._poster_file(norm) if norm else None
             if p:
-                protected_paths.add(os.path.abspath(p))
+                protected_paths.add(_safe_norm_path(p))
 
         removed_files = 0
         freed_bytes = 0
@@ -720,51 +838,52 @@ class AssetStore(Assets):
 
         def _scan_dir(folder: str, cutoff: float) -> None:
             nonlocal removed_files, freed_bytes
-            if not os.path.isdir(folder):
+            if os.path.islink(folder) or not os.path.isdir(folder) or not _inside_root(folder):
                 return
             try:
                 entries = list(os.scandir(folder))
             except OSError:
                 return
             for entry in entries:
-                if not entry.is_file():
-                    continue
-                abs_p = os.path.abspath(entry.path)
                 try:
-                    st = entry.stat()
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                # 清理残留临时文件
-                if ".tmp." in entry.name:
-                    if st.st_mtime < tmp_cutoff:
-                        try:
-                            os.remove(abs_p)
-                            removed_files += 1
-                            freed_bytes += st.st_size
-                        except OSError:
-                            pass
+                abs_p = os.path.abspath(entry.path)
+                if not _inside_root(abs_p):
                     continue
-                is_prot = abs_p in protected_paths
+                low_name = entry.name.lower()
+                # 仅操作规范 SHA-1 缓存文件或对应的 .tmp. 临时文件，绝不越界删除用户文件
+                if _CANON_ASSET_TMP_RE.match(low_name):
+                    if st.st_mtime < tmp_cutoff and _safe_unlink(abs_p):
+                        removed_files += 1
+                        freed_bytes += st.st_size
+                    continue
+                if not _CANON_ASSET_NAME_RE.match(low_name):
+                    continue
+                is_prot = _safe_norm_path(abs_p) in protected_paths
                 if not is_prot and st.st_mtime < cutoff:
-                    try:
-                        os.remove(abs_p)
+                    if _safe_unlink(abs_p):
                         removed_files += 1
                         freed_bytes += st.st_size
                         continue
-                    except OSError:
-                        pass
                 survivors.append((st.st_mtime, st.st_size, abs_p, is_prot))
 
         # 1) 独立海报目录：按 poster_ttl_days（默认 30 天）自动淘汰已过季的活动/卡池海报
         _scan_dir(os.path.join(self.cache_dir, "posters"), poster_cutoff)
 
-        # 2) 常规图片分桶目录（严格仅扫描两位十六进制目录 00~ff，绝不碰 prts/calendar 等数据目录）
+        # 2) 常规图片分桶目录（严格仅扫描非符号链接的两位十六进制目录 00~ff，绝不碰 prts/calendar 等数据目录）
         try:
             top_entries = list(os.scandir(self.cache_dir))
         except OSError:
             top_entries = []
         for entry in top_entries:
-            if not entry.is_dir():
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
                 continue
             name = entry.name
             if len(name) == 2 and all(ch in "0123456789abcdefABCDEF" for ch in name):
@@ -780,14 +899,11 @@ class AssetStore(Assets):
             for _mt, size, abs_p, _prot in evictable:
                 if total_bytes <= target_bytes:
                     break
-                try:
-                    os.remove(abs_p)
+                if _safe_unlink(abs_p):
                     removed_files += 1
                     freed_bytes += size
                     total_bytes -= size
                     remaining_files -= 1
-                except OSError:
-                    pass
 
         return {
             "removed_files": removed_files,
@@ -1003,18 +1119,34 @@ class AssetStore(Assets):
 
 _ASSET_CACHE: Dict[str, AssetStore] = {}
 _STORE_LOCK = threading.Lock()
+_STORES_CLOSED = False
+
+
+def _store_key(cache_dir: str | os.PathLike | None = None) -> str:
+    if not cache_dir:
+        return "__default__"
+    return _safe_norm_path(os.fspath(cache_dir))
 
 
 def peek_store(cache_dir: str | None = None) -> Optional[AssetStore]:
     """只读查看已注册的 AssetStore，绝不按需新建或复活已关闭实例。"""
-    key = os.path.abspath(cache_dir) if cache_dir else "__default__"
+    key = _store_key(cache_dir)
     with _STORE_LOCK:
         return _ASSET_CACHE.get(key)
 
 
-def get_store(cache_dir: str | None = None) -> AssetStore:
-    key = os.path.abspath(cache_dir) if cache_dir else "__default__"
+def reopen_stores() -> None:
+    """允许在插件加载/重载后重新按需创建 AssetStore。"""
+    global _STORES_CLOSED
     with _STORE_LOCK:
+        _STORES_CLOSED = False
+
+
+def get_store(cache_dir: str | None = None) -> AssetStore:
+    key = _store_key(cache_dir)
+    with _STORE_LOCK:
+        if _STORES_CLOSED:
+            raise RuntimeError("AssetStore 资源池已关闭，拒绝在卸载阶段重建")
         store = _ASSET_CACHE.get(key)
         if store is None or store._closed:
             store = AssetStore(cache_dir)
@@ -1023,8 +1155,10 @@ def get_store(cache_dir: str | None = None) -> AssetStore:
 
 
 def close_all_stores() -> None:
-    """释放全部已缓存的 AssetStore 线程池与内存位图（供插件卸载或热重载前调用）。"""
+    """释放全部已缓存的 AssetStore 线程池与内存位图，并置关闭哨兵防止卸载竞态复活。"""
+    global _STORES_CLOSED
     with _STORE_LOCK:
+        _STORES_CLOSED = True
         stores = list(_ASSET_CACHE.values())
         _ASSET_CACHE.clear()
     for store in stores:

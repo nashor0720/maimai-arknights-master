@@ -149,7 +149,8 @@ def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, A
     for r in out:
         r.target_rel = (r.target_eff / base) if base > 0 else 0.0
         r.stage_rel = (r.stage_eff / stage_base) if (r.stage_eff and stage_base > 0) else None
-    return out[:limit]
+    lim = max(0, _safe_int(limit, 8))
+    return out[:lim]
 
 
 # --------------------------------------------------------------------- 辅助
@@ -187,7 +188,8 @@ def _roundify(img: Image.Image, radius: int) -> Image.Image:
 
 def _bar(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int, ratio: float, color: Color) -> None:
     d.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=(230, 234, 242))
-    fill_w = max(h, int(w * max(0.0, min(1.0, ratio))))
+    r_val = float(ratio) if (not isinstance(ratio, bool) and isinstance(ratio, (int, float)) and math.isfinite(ratio)) else 0.0
+    fill_w = max(h, int(w * max(0.0, min(1.0, r_val))))
     d.rounded_rectangle((x, y, x + fill_w, y + h), radius=h // 2, fill=color)
 
 
@@ -220,15 +222,24 @@ def _render_hero(item_name: str, rarity: int, value_ap: float, accent: Color, as
 
     # 左侧透明材料图标（完整保留 alpha，无黑边）
     text_x = 28
-    icon = assets.icon("item", item_name) if assets is not None and item_name else None
+    icon = None
+    if assets is not None and item_name:
+        try:
+            icon = assets.icon("item", item_name)
+        except Exception:
+            icon = None
     if icon is not None:
         box = 82
         src = icon.convert("RGBA")
-        scale = min(box / max(1, src.width), box / max(1, src.height))
-        fitted = src.resize((max(1, int(src.width * scale)), max(1, int(src.height * scale))), Image.LANCZOS)
+        try:
+            scale = min(box / max(1, src.width), box / max(1, src.height))
+            fitted = src.resize((max(1, int(src.width * scale)), max(1, int(src.height * scale))), Image.LANCZOS)
+        finally:
+            src.close()
         ix = 26 + (box - fitted.width) // 2
         iy = (h - fitted.height) // 2 + 2
         hero.alpha_composite(fitted, (ix, iy))
+        fitted.close()
         text_x = 26 + box + 18
 
     f_title = T.fonts().title(32)
@@ -247,7 +258,8 @@ def _render_hero(item_name: str, rarity: int, value_ap: float, accent: Color, as
     )
     d.text((INNER_W - 24 - sw / 2, 39), src_txt, font=f_badge, fill=accent, anchor="mm")
 
-    stars = "★" * rarity if rarity else ""
+    safe_rarity = max(0, min(6, _safe_int(rarity, 0)))
+    stars = "★" * safe_rarity if safe_rarity else ""
     stars_w = (T.fonts().bold(16).getlength(stars) + 12) if stars else 0
     title_max_w = max(160.0, INNER_W - 24 - sw - 16 - text_x - stars_w)
     title_disp = ellipsize(item_name or "材料刷取推荐", f_title, title_max_w)
@@ -280,8 +292,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
     f_note = lib.get(13, 400)
     f_badge = lib.get(11, 700)
 
-    accent = RARITY_ACCENT.get(rarity, GOOD)
-    hero = _render_hero(item_name, rarity, value_ap, accent, assets)
+    safe_rarity = max(0, min(6, _safe_int(rarity, 0)))
+    value_ap = _safe_float(value_ap, 0.0)
+    accent = RARITY_ACCENT.get(safe_rarity, GOOD)
+    hero = _render_hero(item_name, safe_rarity, value_ap, accent, assets)
 
     verdict_h = 114
     footer_h = 40
@@ -401,7 +415,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
             if row.bonus >= 0.15:
                 d.text((x_total, ty + 16), f"{row.stage_rel * 100:.0f}%", font=f_num, fill=tcol, anchor="lm")
                 badge = "副产物好"
-                bw = d.textlength(badge, font=f_badge) + 12
+                bw = f_badge.getlength(badge) + 12
                 d.rounded_rectangle((x_total, ty + 31, x_total + bw, ty + 47), radius=5, fill=T.BLUE)
                 d.text((x_total + bw / 2, ty + 39), badge, font=f_badge, fill=(255, 255, 255), anchor="mm")
             else:
@@ -423,7 +437,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
     d.text((MARGIN + 16, y + footer_h / 2), left_txt, font=ff, fill=T.TEXT_DIM, anchor="lm")
     d.text((WIDTH - MARGIN - 16, y + footer_h / 2), right_txt, font=ff, fill=T.TEXT_DIM, anchor="rm")
 
-    return canvas.convert("RGB")
+    hero.close()
+    out_rgb = canvas.convert("RGB")
+    canvas.close()
+    return out_rgb
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:

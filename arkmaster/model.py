@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -147,11 +148,15 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
     """解析 PRTS 干员页面 wikitext。"""
     src = wt.strip_comments(wikitext)
     op = Operator(name=page_name)
-    op.source_url = f"https://prts.wiki/w/{page_name}"
+    op.source_url = (
+        f"https://prts.wiki/w/{urllib.parse.quote(page_name.replace(' ', '_'), safe='/:')}"
+        if page_name
+        else ""
+    )
 
     # ---- 干员信息 CharinfoV2 ----
     found_charinfo = False
-    for name, body, _s, _e in wt.find_templates(src, {"CharinfoV2", "干员信息"}):
+    for _name, body, _s, _e in wt.find_templates(src, {"CharinfoV2", "干员信息"}):
         found_charinfo = True
         _n, p, _pos = wt.parse_template(body)
         op.name = wt.strip_markup(p.get("干员名", "")) or op.name
@@ -231,7 +236,7 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
     # ---- 技能 ----
     skill_icon_names: List[str] = []
     # 技能图标名来自渲染后的 classname，无法在 wikitext 里取到，用“技能_<技能名>”
-    for name, body, _s, _e in wt.find_templates(src, SKILL_TEMPLATE_NAMES):
+    for _name, body, _s, _e in wt.find_templates(src, SKILL_TEMPLATE_NAMES):
         _n, p, _pos = wt.parse_template(body)
         sname = wt.strip_markup(p.get("技能名", ""))
         if not sname:
@@ -253,17 +258,18 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
         op.skills.append(skill)
         skill_icon_names.append(sname)
 
-    # 技能开放等级：wikitext 中是 '''技能1（精英0开放）''' 这样的粗体行
-    opens = re.findall(r"'''技能\d+（精英(\d)开放）'''", src)
-    for idx, elite_lv in enumerate(opens):
-        if idx < len(op.skills):
+    # 技能开放等级：wikitext 中是 '''技能1（精英0开放）''' 这样的粗体行，按明确槽位序号回填避免缺行错位
+    opens = re.findall(r"'''技能(\d+)（精英(\d)开放）'''", src)
+    for slot_str, elite_lv in opens:
+        idx = int(slot_str) - 1
+        if 0 <= idx < len(op.skills):
             op.skills[idx].level = int(elite_lv)
 
     # ---- 后勤技能 ----
     for _name, body, _s, _e in wt.find_templates(src, {"后勤技能"}):
         _n, p, _pos = wt.parse_template(body)
-        for g in (1, 2):
-            for s in (1, 2):
+        for g in (1, 2, 3):
+            for s in (1, 2, 3):
                 bname = wt.strip_markup(p.get(f"后勤技能{g}-{s}", ""))
                 if not bname:
                     continue
@@ -302,7 +308,11 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
             op.skills[idx].mastery_materials = stages
 
     # ---- 模组 ----
-    for sub_title, sub_body in wt.subsections(wt.section(src, "模组", 2), 3):
+    mod_sec = wt.section(src, "模组", 2)
+    mod_subs = wt.subsections(mod_sec, 3) if mod_sec else []
+    if mod_sec and not mod_subs:
+        mod_subs = [("", mod_sec)]
+    for sub_title, sub_body in mod_subs:
         for _name, body, _s, _e in wt.find_templates(sub_body, {"模组"}):
             _n, p, _pos = wt.parse_template(body)
             mod = Module(
@@ -432,10 +442,14 @@ def parse_enemy(wikitext: str, page_name: str = "") -> Enemy:
     """解析 PRTS 敌人页面 wikitext（{{敌人信息/common2}} + {{敌人信息/levelcontent}}）。"""
     src = wt.strip_comments(wikitext)
     enemy = Enemy(name=page_name)
-    enemy.source_url = f"https://prts.wiki/w/{page_name}"
+    enemy.source_url = (
+        f"https://prts.wiki/w/{urllib.parse.quote(page_name.replace(' ', '_'), safe='/:')}"
+        if page_name
+        else ""
+    )
 
     # 页面顶部可选剧情立绘（如 Avg avg npc 025 1.png）
-    head_part = src.split("==级别", 1)[0]
+    head_part = re.split(r"==[ \t]*级别", src, maxsplit=1)[0]
     m_img = _AVG_IMG_RE.search(head_part)
     if m_img:
         enemy.portrait_file = m_img.group(1).strip()

@@ -81,48 +81,70 @@ class Yituliu:
         *,
         deadline: Optional[float] = None,
         require_key: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], bool]:
-        """同 key 并发去重：返回 ``(有效行列表, 是否命中旧缓存降级)``。"""
+    ) -> Tuple[List[Dict[str, Any]], bool, float]:
+        """同 key 并发去重：传递 (val, stale, ts, err)，避免失败惊群并支持 cache_dir=None 内存复用。"""
         if not refresh:
-            hit = self._valid_rows(self._read(name), require_key=require_key)
-            if hit is not None:
-                return hit, False
-        wait_ev: Optional[threading.Event] = None
-        owner_ev: Optional[threading.Event] = None
+            raw_hit, hit_ts = self._read_with_ts(name)
+            hit = self._valid_rows(raw_hit, require_key=require_key)
+            if hit is not None and hit_ts is not None:
+                return hit, False, hit_ts
+        wait_slot: Optional[Dict[str, Any]] = None
+        owner_slot: Optional[Dict[str, Any]] = None
         with self._lock:
             existing = self._inflight.get(name)
             if existing is not None:
-                wait_ev = existing
+                wait_slot = existing
             else:
-                owner_ev = threading.Event()
-                self._inflight[name] = owner_ev
-        if wait_ev is not None:
+                owner_slot = {"ev": threading.Event(), "val": None, "stale": False, "ts": None, "err": None}
+                self._inflight[name] = owner_slot
+        if wait_slot is not None:
             wait_s = 30.0
             if deadline is not None:
                 wait_s = max(0.2, min(wait_s, deadline - time.monotonic()))
-            wait_ev.wait(timeout=wait_s)
-            hit = self._valid_rows(self._read(name), require_key=require_key)
-            if hit is not None:
-                return hit, False
-            stale = self._valid_rows(self._read(name, allow_stale=True), require_key=require_key)
+            signaled = wait_slot["ev"].wait(timeout=wait_s)
+            if signaled:
+                if wait_slot["val"] is not None:
+                    if wait_slot["stale"]:
+                        self._mark_stale()
+                    return wait_slot["val"], bool(wait_slot["stale"]), float(wait_slot["ts"] or time.time())
+                if wait_slot["err"] is not None:
+                    raise wait_slot["err"]
+            raw_hit, hit_ts = self._read_with_ts(name)
+            hit = self._valid_rows(raw_hit, require_key=require_key)
+            if hit is not None and hit_ts is not None:
+                return hit, False, hit_ts
+            raw_stale, stale_ts = self._read_with_ts(name, allow_stale=True)
+            stale = self._valid_rows(raw_stale, require_key=require_key)
             if stale is not None:
                 self._mark_stale()
-                return stale, True
+                return stale, True, float(stale_ts or self._stale_mem_ts())
             if deadline is not None and time.monotonic() >= deadline - 0.5:
                 raise TimeoutError(f"一图流 {name} 等待单飞超时")
             return fetcher()
         try:
             if not refresh:
-                hit = self._valid_rows(self._read(name), require_key=require_key)
-                if hit is not None:
-                    return hit, False
-            return fetcher()
+                raw_hit, hit_ts = self._read_with_ts(name)
+                hit = self._valid_rows(raw_hit, require_key=require_key)
+                if hit is not None and hit_ts is not None:
+                    owner_slot["val"] = hit
+                    owner_slot["stale"] = False
+                    owner_slot["ts"] = hit_ts
+                    return hit, False, hit_ts
+            rows, used_stale, ts = fetcher()
+            owner_slot["val"] = rows
+            owner_slot["stale"] = used_stale
+            owner_slot["ts"] = ts
+            return rows, used_stale, ts
+        except Exception as exc:
+            if owner_slot is not None:
+                owner_slot["err"] = exc
+            raise
         finally:
             with self._lock:
-                if self._inflight.get(name) is owner_ev:
+                if self._inflight.get(name) is owner_slot:
                     self._inflight.pop(name, None)
-            if owner_ev is not None:
-                owner_ev.set()
+            if owner_slot is not None:
+                owner_slot["ev"].set()
 
     # ------------------------------------------------------------ 缓存
     def _path(self, name: str) -> Optional[str]:
@@ -130,30 +152,45 @@ class Yituliu:
             return None
         return os.path.join(self.cache_dir, f"yituliu_{name}.json")
 
-    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
+    def _read_with_ts(self, name: str, allow_stale: bool = False) -> Tuple[Optional[Any], Optional[float]]:
         path = self._path(name)
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if allow_stale or time.time() - blob.get("ts", 0) <= self.ttl:
+                if not isinstance(blob, dict):
+                    return None, None
+                raw_ts = blob.get("ts")
+                if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                    return None, None
+                ts = float(raw_ts)
+                if not math.isfinite(ts):
+                    return None, None
+                now = time.time()
+                if allow_stale or (ts <= now + 300.0 and now - ts <= self.ttl):
                     data = blob.get("data")
                     # 兼容早期版本把整个响应体缓存下来的情况
                     if isinstance(data, dict) and "data" in data:
                         data = data.get("data")
-                    return data
+                    return data, ts
             except Exception:
                 pass
-        return None
+        return None, None
 
-    def _write(self, name: str, data: Any) -> None:
+    def _read(self, name: str, allow_stale: bool = False) -> Optional[Any]:
+        data, _ts = self._read_with_ts(name, allow_stale=allow_stale)
+        return data
+
+    def _write(self, name: str, data: Any) -> float:
+        ts = time.time()
         path = self._path(name)
         if not path:
-            return
+            return ts
         try:
-            net.atomic_write_text(path, json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False))
+            net.atomic_write_text(path, json.dumps({"ts": ts, "data": data}, ensure_ascii=False))
         except Exception as exc:
             _LOG.warning("一图流缓存写入失败（%s）：%s", name, exc)
+        return ts
 
     # ------------------------------------------------------------ 关卡
     def stages(
@@ -166,10 +203,10 @@ class Yituliu:
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._stages is not None and now - self._stages_ts <= self.ttl:
+                if self._stages is not None and self._stages_ts <= now + 300.0 and now - self._stages_ts <= self.ttl:
                     return self._stages
 
-        def _fetch_stages() -> Tuple[List[Dict[str, Any]], bool]:
+        def _fetch_stages() -> Tuple[List[Dict[str, Any]], bool, float]:
             eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
                 payload = net.fetch_json(
@@ -188,22 +225,22 @@ class Yituliu:
                 rows = self._valid_rows(res)
                 if rows is None:
                     raise RuntimeError("一图流关卡接口返回空或非列表结构")
-                self._write("stages", rows)
-                return rows, False
+                ts = self._write("stages", rows)
+                return rows, False, ts
             except Exception as exc:
                 stale = self._valid_rows(self._read("stages", allow_stale=True))
                 if stale is None:
                     raise
                 self._mark_stale()
                 _LOG.warning("一图流关卡表拉取失败，降级使用旧缓存：%s", exc)
-                return stale, True
+                return stale, True, self._stale_mem_ts()
 
-        rows, used_stale = self._single_flight_fetch(
+        rows, used_stale, ts = self._single_flight_fetch(
             "stages", _fetch_stages, refresh=refresh, deadline=deadline
         )
         with self._lock:
             self._stages = rows
-            self._stages_ts = self._stale_mem_ts() if used_stale else time.time()
+            self._stages_ts = self._stale_mem_ts() if used_stale else ts
             return self._stages
 
     def zone_names(self) -> Dict[str, str]:
@@ -239,12 +276,13 @@ class Yituliu:
                 if (
                     self._values is not None
                     and self._values_sample == sample_size
+                    and self._values_ts <= now + 300.0
                     and now - self._values_ts <= self.ttl
                 ):
                     return self._values
         name = f"values_{sample_size}"
 
-        def _fetch_values() -> Tuple[List[Dict[str, Any]], bool]:
+        def _fetch_values() -> Tuple[List[Dict[str, Any]], bool, float]:
             eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
                 payload = net.fetch_json(
@@ -261,17 +299,17 @@ class Yituliu:
                 rows = self._valid_rows(res, require_key="itemName")
                 if rows is None:
                     raise RuntimeError("一图流材料价值接口返回空或异常结构")
-                self._write(name, rows)
-                return rows, False
+                ts = self._write(name, rows)
+                return rows, False, ts
             except Exception as exc:
                 stale = self._valid_rows(self._read(name, allow_stale=True), require_key="itemName")
                 if stale is None:
                     raise
                 self._mark_stale()
                 _LOG.warning("一图流材料估值拉取失败，降级使用旧缓存：%s", exc)
-                return stale, True
+                return stale, True, self._stale_mem_ts()
 
-        data, used_stale = self._single_flight_fetch(
+        data, used_stale, ts = self._single_flight_fetch(
             name, _fetch_values, refresh=refresh, deadline=deadline, require_key="itemName"
         )
         idx: Dict[str, Dict[str, Any]] = {}
@@ -289,7 +327,7 @@ class Yituliu:
             }
         with self._lock:
             self._values = idx
-            self._values_ts = self._stale_mem_ts() if used_stale else time.time()
+            self._values_ts = self._stale_mem_ts() if used_stale else ts
             self._values_sample = sample_size
         return idx
 
@@ -304,7 +342,7 @@ class Yituliu:
             return {"removed_files": 0, "freed_bytes": 0}
         now = time.time()
         cutoff = now - max(1, int(max_age_days)) * 86400.0
-        keep_name = f"yituliu_values_{int(keep_sample_size)}.json" if keep_sample_size else ""
+        keep_name = f"yituliu_values_{max(50, int(keep_sample_size))}.json" if keep_sample_size else ""
         removed = 0
         freed = 0
         try:
@@ -378,12 +416,15 @@ class Yituliu:
         total = 0.0
         for name, _iid, rate in drops:
             v = vals.get(name)
-            if not v or rate <= 0:
+            r = _safe_float(rate, 0.0)
+            if not v or r <= 0:
                 continue
-            total += self._ap_val(v) * rate
-        if ap_cost <= 0:
+            total += self._ap_val(v) * r
+        ap_f = _safe_float(ap_cost, 0.0)
+        if ap_f <= 0 or not math.isfinite(total):
             return 0.0
-        return total / ap_cost
+        eff = total / ap_f
+        return eff if math.isfinite(eff) else 0.0
 
     def efficiency_rank(
         self,
@@ -398,19 +439,26 @@ class Yituliu:
         vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
         out: List[Dict[str, Any]] = []
         for stage_id, ap, drops in stage_drops:
+            ap_f = _safe_float(ap, 0.0)
+            if ap_f <= 0:
+                continue
             total = 0.0
             for name, rate in drops:
                 v = vals.get(name)
-                if not v:
+                r = _safe_float(rate, 0.0)
+                if not v or r <= 0:
                     continue
-                total += self._ap_val(v) * rate
-            if ap <= 0 or total <= 0:
+                total += self._ap_val(v) * r
+            if not math.isfinite(total) or total <= 0:
+                continue
+            eff = total / ap_f
+            if not math.isfinite(eff) or eff <= 0:
                 continue
             out.append({
                 "stage_id": stage_id,
                 "ap_cost": ap,
                 "value": total,
-                "efficiency": total / ap,
+                "efficiency": eff,
             })
         out.sort(key=lambda r: -r["efficiency"])
-        return out[:limit]
+        return out[: max(0, int(limit))]

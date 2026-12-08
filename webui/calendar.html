@@ -1699,6 +1699,25 @@ body {
   background: #131926;
 }
 
+.modal-poster-wrap.is-loading {
+  min-height: 140px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-img.is-empty {
+  display: none;
+}
+
+.banner-spotlight:focus-visible,
+.banner-card:focus-visible,
+.act-spotlight:focus-visible,
+.act-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .modal-hd-badge {
   position: absolute;
   right: 10px;
@@ -2022,22 +2041,32 @@ body {
   var activeTriggerEl = null;
   var dismissedSyncFin = 0;
   var lastSyncFin = 0;
-  var hdCardCache = {};
+  var hdCardCache = Object.create(null);
   var hdCardOrder = [];
   var hdCardBytes = 0;
-  var hdModalCache = {};
+  var hdModalCache = Object.create(null);
   var hdModalOrder = [];
   var hdModalBytes = 0;
   var HD_CARD_MAX_ITEMS = 24;
   var HD_CARD_MAX_BYTES = 12 * 1024 * 1024;
   var HD_MODAL_MAX_ITEMS = 8;
   var HD_MODAL_MAX_BYTES = 6 * 1024 * 1024;
-  var hdFailed = {};
+  var HD_MAX_VIEW_UPGRADES = 48;
+  var hdFailed = Object.create(null);
+  var hdUpgradedInView = Object.create(null);
+  var hdViewUpgradeCount = 0;
   var hdQueueBusy = false;
   var hdQueueTimer = null;
+  var modalHdRetryTimer = null;
+  var vpObserver = null;
   var activeModalFile = "";
   var showAllDaily = false;
   var calReqSeq = 0;
+  var pollSeq = 0;
+  var refreshActionSeq = 0;
+  var syncActionSeq = 0;
+  var refreshActionPending = false;
+  var syncActionPending = false;
   var pendingReload = false;
   var pendingReloadTimer = null;
   var silentFailCount = 0;
@@ -2052,6 +2081,9 @@ body {
   var lastRenderTab = "";
   var lastRenderDaily = false;
   var SAFE_IMG_RE = /^(?:data:image\/(?:webp|png|jpeg|gif);base64,[A-Za-z0-9+/=\s]+|blob:[^\s"'<>]+)$/i;
+  function isSafeKey(key) {
+    return typeof key === "string" && key.length > 0 && key !== "__proto__" && key !== "constructor" && key !== "prototype";
+  }
 
   function hasOwn(obj, key) {
     return !!(obj && Object.prototype.hasOwnProperty.call(obj, key));
@@ -2165,7 +2197,7 @@ body {
 
   function putHdCache(kind, key, url) {
     url = safeImgUrl(url);
-    if (!key || !url) return;
+    if (!isSafeKey(key) || !url) return;
     var cache = kind === "modal" ? hdModalCache : hdCardCache;
     var order = kind === "modal" ? hdModalOrder : hdCardOrder;
     var maxItems = kind === "modal" ? HD_MODAL_MAX_ITEMS : HD_CARD_MAX_ITEMS;
@@ -2365,7 +2397,8 @@ body {
     el.innerHTML = results.map(function (r) {
       var mark = r.status === "ok" ? "✓" : (r.status === "warn" ? "⚠" : "✗");
       var sec = r.elapsed != null ? (" " + r.elapsed + "s") : "";
-      var extra = r.detail ? (" · " + r.detail) : "";
+      var detailTxt = r.detail || r.error || "";
+      var extra = detailTxt ? (" · " + detailTxt) : "";
       return '<span class="pd-chip ' + esc(r.status || "") + '">' + mark + " " + esc(r.label || "") + esc(sec) + esc(extra) + "</span>";
     }).join("");
   }
@@ -2486,7 +2519,7 @@ body {
       : '<div class="banner-poster-fallback" data-poster-box="' + esc(fn) + '" data-poster-cls="banner-poster-img"><div class="fb-series">' + esc(series) + '</div><div class="fb-name">' + esc(item.calendar_name || item.name || "寻访卡池") + "</div></div>";
 
     var progHtml = "";
-    if (status === "current" && typeof item.progress === "number") {
+    if (status === "current" && typeof item.progress === "number" && isFinite(item.progress)) {
       var pct = Math.max(0, Math.min(100, item.progress));
       progHtml = '<div class="prog-row">' +
         '<div class="prog-track"><div class="prog-fill ' + (urgent ? "urgent" : "gold") + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
@@ -2522,7 +2555,7 @@ body {
 
     var baseCls = opts.spotlight ? "banner-spotlight" : "banner-card";
     var spanCls = opts.spanCls ? (" " + opts.spanCls) : "";
-    return '<article class="' + baseCls + (status === "ended" ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '">' +
+    return '<article class="' + baseCls + (status === "ended" ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '" role="button" tabindex="0">' +
       '<div class="banner-poster-box">' +
         posterHtml +
         '<div class="banner-poster-overlay"></div>' +
@@ -2620,7 +2653,7 @@ body {
     var cdCls = opts.perm
       ? (opts.permMode === "recent" ? "cd-current" : "cd-upcoming")
       : (urgent ? "cd-urgent" : ("cd-" + status));
-    var pct = (!opts.perm && typeof item.progress === "number") ? Math.max(0, Math.min(100, item.progress)) : null;
+    var pct = (!opts.perm && typeof item.progress === "number" && isFinite(item.progress)) ? Math.max(0, Math.min(100, item.progress)) : null;
 
     var fn = String(item.image || "").trim();
     var modalHit = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
@@ -2652,7 +2685,7 @@ body {
       if (snippet) extraHtml = '<div class="act-snippet">' + esc(snippet) + "</div>";
     }
 
-    return '<article class="act-spotlight" data-modal-idx="' + idx + '">' +
+    return '<article class="act-spotlight" data-modal-idx="' + idx + '" role="button" tabindex="0">' +
       '<div class="act-spotlight-media">' +
         media +
         '<div class="act-media-badges">' +
@@ -2713,7 +2746,7 @@ body {
       }
     } else {
       metaHtml = '<div class="act-span">' + esc(item.span || "") + "</div>";
-      if (status === "current" && typeof item.progress === "number") {
+      if (status === "current" && typeof item.progress === "number" && isFinite(item.progress)) {
         var pct = Math.max(0, Math.min(100, item.progress));
         metaHtml += '<div class="prog-row">' +
           '<div class="prog-track"><div class="prog-fill' + (urgent ? " urgent" : "") + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
@@ -2723,7 +2756,7 @@ body {
     }
 
     var spanCls = opts.spanCls ? (" " + opts.spanCls) : "";
-    return '<article class="act-card' + (status === "ended" && !opts.perm ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '">' +
+    return '<article class="act-card' + (status === "ended" && !opts.perm ? " is-ended" : "") + spanCls + '" data-modal-idx="' + idx + '" role="button" tabindex="0">' +
       '<div class="act-media">' +
         media +
         '<div class="act-media-badges">' +
@@ -2852,6 +2885,8 @@ body {
     lastRenderTab = currentTab;
     lastRenderDaily = showAllDaily;
     modalItems = [];
+    hdUpgradedInView = Object.create(null);
+    hdViewUpgradeCount = 0;
 
     if (state.loading && !curActs.length && !curBans.length) {
       document.getElementById("content").innerHTML =
@@ -2982,10 +3017,17 @@ body {
     }
 
     container.querySelectorAll("[data-modal-idx]").forEach(function (el) {
-      el.addEventListener("click", function () {
+      var openCard = function () {
         var idx = parseInt(el.getAttribute("data-modal-idx"), 10);
         if (!isNaN(idx) && modalItems[idx]) {
           openModal(modalItems[idx], el);
+        }
+      };
+      el.addEventListener("click", openCard);
+      el.addEventListener("keydown", function (e) {
+        if (e && (e.key === "Enter" || e.key === " ")) {
+          if (e.preventDefault) e.preventDefault();
+          openCard();
         }
       });
     });
@@ -3080,11 +3122,11 @@ body {
       var bModal = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
       var bCard = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
       var bSrc = bModal || bCard || safeImgUrl(item.banner_img);
-      if (bSrc) {
-        var bNeedHd = !!(fn && !bModal && window.maibot);
+      var bNeedHd = !!(fn && !bModal && window.maibot && !window.__ARK_PREVIEW_DATA__);
+      if (bSrc || bNeedHd) {
         parts.push(
-          '<div class="modal-poster-wrap">' +
-            '<img class="modal-img" id="modalPosterImg" src="' + esc(bSrc) + '" alt="" />' +
+          '<div class="modal-poster-wrap' + (bSrc ? "" : " is-loading") + '" id="modalPosterWrap">' +
+            '<img class="modal-img' + (bSrc ? "" : " is-empty") + '" id="modalPosterImg"' + (bSrc ? (' src="' + esc(bSrc) + '"') : "") + ' alt="" />' +
             (bNeedHd ? '<span class="modal-hd-badge" id="modalHdBadge">加载原画…</span>' : "") +
           "</div>"
         );
@@ -3099,7 +3141,7 @@ body {
         "</div>"
       );
 
-      if (status === "current" && typeof item.progress === "number") {
+      if (status === "current" && typeof item.progress === "number" && isFinite(item.progress)) {
         var pct = Math.max(0, Math.min(100, item.progress));
         parts.push(
           '<div class="prog-row">' +
@@ -3126,11 +3168,11 @@ body {
       var aModal = fn ? safeImgUrl(getOwn(hdModalCache, fn)) : "";
       var aCard = fn ? safeImgUrl(getOwn(hdCardCache, fn)) : "";
       var aSrc = aModal || aCard || safeImgUrl(item.thumb);
-      if (aSrc) {
-        var aNeedHd = !!(fn && !aModal && window.maibot);
+      var aNeedHd = !!(fn && !aModal && window.maibot && !window.__ARK_PREVIEW_DATA__);
+      if (aSrc || aNeedHd) {
         parts.push(
-          '<div class="modal-poster-wrap">' +
-            '<img class="modal-img" id="modalPosterImg" src="' + esc(aSrc) + '" alt="" />' +
+          '<div class="modal-poster-wrap' + (aSrc ? "" : " is-loading") + '" id="modalPosterWrap">' +
+            '<img class="modal-img' + (aSrc ? "" : " is-empty") + '" id="modalPosterImg"' + (aSrc ? (' src="' + esc(aSrc) + '"') : "") + ' alt="" />' +
             (aNeedHd ? '<span class="modal-hd-badge" id="modalHdBadge">加载原画…</span>' : "") +
           "</div>"
         );
@@ -3145,7 +3187,7 @@ body {
         "</div>"
       );
 
-      if (!entry.perm && actStatus === "current" && typeof item.progress === "number") {
+      if (!entry.perm && actStatus === "current" && typeof item.progress === "number" && isFinite(item.progress)) {
         var apct = Math.max(0, Math.min(100, item.progress));
         parts.push(
           '<div class="prog-row">' +
@@ -3191,6 +3233,10 @@ body {
         wrap.setAttribute("aria-hidden", "false");
       }
     }
+    if (modalHdRetryTimer) {
+      clearTimeout(modalHdRetryTimer);
+      modalHdRetryTimer = null;
+    }
     var restoreEl = activeTriggerEl;
     activeTriggerEl = null;
     activeModalFile = "";
@@ -3203,12 +3249,12 @@ body {
   function collectPosterFiles() {
     if (!state) return [];
     var ordered = [];
-    var seen = {};
+    var seen = Object.create(null);
     function pushList(list) {
       if (!list) return;
       for (var i = 0; i < list.length; i++) {
         var fn = String((list[i] && list[i].image) || "").trim();
-        if (fn && !hasOwn(seen, fn)) {
+        if (isSafeKey(fn) && !hasOwn(seen, fn)) {
           seen[fn] = true;
           ordered.push(fn);
         }
@@ -3256,16 +3302,34 @@ body {
   }
 
   function markHdFailed(fn) {
-    if (!fn) return;
+    if (!isSafeKey(fn)) return;
     var prev = getOwn(hdFailed, fn);
     var count = (prev && prev.count ? prev.count : 0) + 1;
     var waitMs = HD_RETRY_BACKOFF[Math.min(count - 1, HD_RETRY_BACKOFF.length - 1)];
     hdFailed[fn] = { count: count, nextAt: Date.now() + waitMs };
   }
 
+  function isPosterUpgradedInDom(fn) {
+    if (!isSafeKey(fn) || !document || typeof document.querySelectorAll !== "function") return false;
+    var boxes = document.querySelectorAll("[data-poster-box]");
+    for (var b = 0; b < boxes.length; b++) {
+      if (boxes[b].getAttribute("data-poster-box") === fn) return false;
+    }
+    var imgs = document.querySelectorAll("img[data-poster-file]");
+    var matched = false;
+    for (var i = 0; i < imgs.length; i++) {
+      if (imgs[i].getAttribute("data-poster-file") === fn) {
+        matched = true;
+        var tier = parseInt(imgs[i].getAttribute("data-poster-tier") || "0", 10) || 0;
+        if (tier < 1) return false;
+      }
+    }
+    return matched;
+  }
+
   function applyPosterToDom(fn, url, tier) {
     url = safeImgUrl(url);
-    if (!fn || !url) return;
+    if (!isSafeKey(fn) || !url) return;
     var nextTier = typeof tier === "number" ? tier : 1;
     document.querySelectorAll("img[data-poster-file]").forEach(function (img) {
       if (img.getAttribute("data-poster-file") === fn) {
@@ -3293,7 +3357,7 @@ body {
   }
 
   function scheduleHdUpgrade(delayMs) {
-    if (window.__ARK_PREVIEW_DATA__ || !window.maibot) return;
+    if (window.__ARK_PREVIEW_DATA__ || !window.maibot || pluginDisabled) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (hdQueueTimer) {
       clearTimeout(hdQueueTimer);
@@ -3304,8 +3368,9 @@ body {
 
   function runHdUpgradeStep() {
     hdQueueTimer = null;
-    if (hdQueueBusy || !state || !window.maibot) return;
+    if (hdQueueBusy || !state || !window.maibot || pluginDisabled) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (hdViewUpgradeCount >= HD_MAX_VIEW_UPGRADES) return;
     // 正在刷新/全量同步或已有请求在途时礼让，确保绝不超过宿主 2 并发限额
     if (inflight >= 1 || loadingCal || refreshRunning || syncRunning) {
       scheduleHdUpgrade(450);
@@ -3317,7 +3382,10 @@ body {
     var minRetryWait = Infinity;
     for (var i = 0; i < all.length; i++) {
       var fn = all[i];
-      if (hasOwn(hdCardCache, fn) || hasOwn(hdModalCache, fn)) continue;
+      if (!isSafeKey(fn)) continue;
+      if (hasOwn(hdCardCache, fn) || hasOwn(hdModalCache, fn) || hasOwn(hdUpgradedInView, fn) || isPosterUpgradedInDom(fn)) {
+        continue;
+      }
       var failInfo = getOwn(hdFailed, fn);
       if (failInfo) {
         if (failInfo.count >= HD_MAX_RETRY) continue;
@@ -3339,14 +3407,26 @@ body {
     hdQueueBusy = true;
     var nextDelay = 80;
     callHost("query", "media", { files: todo.join("\n"), mode: "card" }).then(function (res) {
+      if (res && (res.disabled || res.enabled === false)) {
+        pluginDisabled = true;
+        refreshRunning = false;
+        syncRunning = false;
+        updateActionButtons();
+        setError((res.error || "明日方舟插件当前已停用") + "，可在插件管理面板重新启用。");
+        return;
+      }
       var items = (res && res.items) || {};
       var got = 0;
       for (var k in items) {
-        if (hasOwn(items, k)) {
+        if (isSafeKey(k) && hasOwn(items, k)) {
           var cleanUrl = safeImgUrl(items[k]);
           if (cleanUrl) {
             delete hdFailed[k];
             got += 1;
+            if (!hasOwn(hdUpgradedInView, k)) {
+              hdUpgradedInView[k] = true;
+              hdViewUpgradeCount += 1;
+            }
             // 弹窗已拿到 1560px 原图时只升不降，绝不用 1040px card 图覆盖
             if (hasOwn(hdModalCache, k)) continue;
             putHdCache("card", k, cleanUrl);
@@ -3355,10 +3435,12 @@ body {
         }
       }
       var miss = (res && res.missing) || [];
-      var marked = {};
+      var marked = Object.create(null);
       for (var j = 0; j < miss.length; j++) {
-        markHdFailed(miss[j]);
-        marked[miss[j]] = true;
+        if (isSafeKey(miss[j])) {
+          markHdFailed(miss[j]);
+          marked[miss[j]] = true;
+        }
       }
       if (!got) {
         for (var m = 0; m < todo.length; m++) {
@@ -3378,46 +3460,69 @@ body {
       }
     }).then(function () {
       hdQueueBusy = false;
-      scheduleHdUpgrade(nextDelay);
+      if (!pluginDisabled) {
+        scheduleHdUpgrade(nextDelay);
+      }
     });
+  }
+
+  function finalizeModalPosterUi(fn) {
+    if (activeModalFile !== fn) return;
+    var badge = document.getElementById("modalHdBadge");
+    if (badge && badge.classList) badge.classList.add("done");
+    var img = document.getElementById("modalPosterImg");
+    var pWrap = document.getElementById("modalPosterWrap");
+    if (img && img.classList && img.classList.contains("is-empty") && pWrap && pWrap.style) {
+      pWrap.style.display = "none";
+    }
   }
 
   function upgradeModalPoster(fn, attempt) {
     attempt = attempt || 0;
-    if (!fn || hasOwn(hdModalCache, fn) || !window.maibot) return;
+    if (!isSafeKey(fn) || hasOwn(hdModalCache, fn) || !window.maibot || pluginDisabled) return;
     if (inflight >= 2) {
       if (attempt >= MODAL_HD_MAX_RETRY) {
-        if (activeModalFile === fn) {
-          var limitBadge = document.getElementById("modalHdBadge");
-          if (limitBadge) limitBadge.classList.add("done");
-        }
+        finalizeModalPosterUi(fn);
         return;
       }
-      setTimeout(function () {
-        if (activeModalFile === fn) upgradeModalPoster(fn, attempt + 1);
+      if (modalHdRetryTimer) clearTimeout(modalHdRetryTimer);
+      modalHdRetryTimer = setTimeout(function () {
+        modalHdRetryTimer = null;
+        if (activeModalFile === fn && !pluginDisabled) upgradeModalPoster(fn, attempt + 1);
       }, 260);
       return;
     }
     callHost("query", "media", { files: fn, mode: "modal" }).then(function (res) {
+      if (res && (res.disabled || res.enabled === false)) {
+        pluginDisabled = true;
+        refreshRunning = false;
+        syncRunning = false;
+        updateActionButtons();
+        setError((res.error || "明日方舟插件当前已停用") + "，可在插件管理面板重新启用。");
+        return;
+      }
       var rawUrl = (res && res.items && hasOwn(res.items, fn)) ? res.items[fn] : "";
       var url = safeImgUrl(rawUrl);
       if (url) {
         delete hdFailed[fn];
+        hdUpgradedInView[fn] = true;
         putHdCache("modal", fn, url);
         putHdCache("card", fn, url);
         applyPosterToDom(fn, url, 2);
         if (activeModalFile === fn) {
           var img = document.getElementById("modalPosterImg");
-          if (img) img.src = url;
+          if (img) {
+            img.src = url;
+            if (img.classList) img.classList.remove("is-empty");
+          }
+          var pWrap = document.getElementById("modalPosterWrap");
+          if (pWrap && pWrap.classList) pWrap.classList.remove("is-loading");
         }
       }
     }).catch(function () {
       // 保留当前清晰度，静默忽略
     }).then(function () {
-      if (activeModalFile === fn) {
-        var badge = document.getElementById("modalHdBadge");
-        if (badge) badge.classList.add("done");
-      }
+      finalizeModalPosterUi(fn);
     });
   }
 
@@ -3499,40 +3604,56 @@ body {
       document.getElementById("lastSyncText").textContent = "全量同步：" + status.last_sync_ago;
     }
 
+    var ignoreRef = refreshActionPending || (typeof opts.pollSeq === "number" && opts.pollSeq < refreshActionSeq);
+    var ignoreSyn = syncActionPending || (typeof opts.pollSeq === "number" && opts.pollSeq < syncActionSeq);
+
     var wasRef = refreshRunning;
     var wasSyn = syncRunning;
     var ref = status.refresh || {};
     var syn = status.sync || {};
-    refreshRunning = !!ref.running;
-    syncRunning = !!syn.running;
+    if (!ignoreRef) {
+      refreshRunning = !!ref.running;
+    }
+    if (!ignoreSyn) {
+      syncRunning = !!syn.running;
+    }
     updateActionButtons();
 
+    var drawerStatus = status;
+    if ((ignoreRef && refreshRunning && !ref.running) || (ignoreSyn && syncRunning && !syn.running)) {
+      drawerStatus = {
+        refresh: (ignoreRef && refreshRunning) ? { running: true } : ref,
+        sync: (ignoreSyn && syncRunning)
+          ? { running: true, step: syn.step || 0, total: syn.total || 11, label: syn.label || "正在启动全量数据同步…", results: syn.results || [] }
+          : syn
+      };
+    }
     if (refreshRunning || syncRunning || wasRef || wasSyn || opts.showResult) {
-      renderProgressDrawer(status);
+      renderProgressDrawer(drawerStatus);
     }
 
     // 后台刷新或同步刚刚完成 → 清空海报失败退避并拉取最新日历（若本次正由 loadCalendar 拿到新快照则不再二次重拉）
-    if (wasRef && !refreshRunning) {
+    if (!ignoreRef && wasRef && !refreshRunning) {
       pollStep = 0;
       if (ref.state === "error") {
         showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
       } else {
         showToast("版本日历已强制刷新（" + (ref.elapsed || 0) + "s）", "");
-        hdFailed = {};
+        hdFailed = Object.create(null);
         if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
-    if (wasSyn && !syncRunning) {
+    if (!ignoreSyn && wasSyn && !syncRunning) {
       pollStep = 0;
       if (syn.state === "error") {
         showToast("全量同步失败：" + (syn.error || "请稍后再试"), "error");
       } else if (syn.state === "warn") {
         showToast("全量同步完成，部分数据源存在警告", "warn");
-        hdFailed = {};
+        hdFailed = Object.create(null);
         if (!opts.fromLoadCalendar) loadCalendar(true);
       } else {
         showToast("全部数据源已同步完成（" + (syn.elapsed || 0) + "s）", "");
-        hdFailed = {};
+        hdFailed = Object.create(null);
         if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
@@ -3555,8 +3676,9 @@ body {
         return;
       }
       pollStep = Math.min(pollStep + 1, POLL_DELAYS.length - 1);
+      var myPollSeq = ++pollSeq;
       callHost("query", "sync_status", {}).then(function (status) {
-        applyStatus(status);
+        applyStatus(status, { pollSeq: myPollSeq });
       }).catch(function () {
         if (refreshRunning || syncRunning) schedulePoll();
       });
@@ -3583,6 +3705,7 @@ body {
     updateActionButtons();
 
     var reqSeq = ++calReqSeq;
+    var myCalPollSeq = ++pollSeq;
     var prevUpdated = (state && state.updated) ? String(state.updated) : "";
     callHost("query", "cal", {}).then(function (data) {
       if (reqSeq !== calReqSeq) return;
@@ -3605,7 +3728,7 @@ body {
           refresh: (data && data.refresh_status) || { running: true },
           sync: (data && data.sync_status) || {},
           last_sync_ago: data && data.last_sync_ago
-        });
+        }, { pollSeq: myCalPollSeq });
         if (!refreshRunning) {
           refreshRunning = true;
           updateActionButtons();
@@ -3621,7 +3744,7 @@ body {
           refresh: (data && data.refresh_status) || {},
           sync: (data && data.sync_status) || {},
           last_sync_ago: data && data.last_sync_ago
-        });
+        }, { pollSeq: myCalPollSeq });
         if (!silent) {
           showToast("版本日历更新超时，已保留当前快照", "warn");
         } else if (silentFailCount >= 2) {
@@ -3634,7 +3757,7 @@ body {
       state = data;
       // 仅在非静默拉取或快照版本变更时清零失败退避，避免 60s 例行轮询架空重试上限
       if (data && !data.loading && !isDegraded && (!silent || (nextUpdated && nextUpdated !== prevUpdated))) {
-        hdFailed = {};
+        hdFailed = Object.create(null);
       }
       render({ skipIfUnchanged: !!silent });
       if (isDegraded && !silent) {
@@ -3644,7 +3767,7 @@ body {
         refresh: (data && data.refresh_status) || {},
         sync: (data && data.sync_status) || {},
         last_sync_ago: data && data.last_sync_ago
-      }, { fromLoadCalendar: !!(data && !data.loading && !isDegraded) });
+      }, { fromLoadCalendar: !!(data && !data.loading && !isDegraded), pollSeq: myCalPollSeq });
       if (data && data.loading && !refreshRunning) {
         refreshRunning = true;
         updateActionButtons();
@@ -3677,11 +3800,15 @@ body {
     }
     setError("");
     pollStep = 0;
+    var myActionSeq = ++pollSeq;
+    refreshActionSeq = myActionSeq;
+    refreshActionPending = true;
     refreshRunning = true;
     updateActionButtons();
     renderProgressDrawer({ refresh: { running: true }, sync: {} });
 
     callHost("action", "refresh", {}).then(function (res) {
+      refreshActionPending = false;
       if (res && res.disabled) {
         pluginDisabled = true;
         refreshRunning = false;
@@ -3710,7 +3837,7 @@ body {
         calReqSeq += 1;
         silentFailCount = 0;
         state = res.data;
-        hdFailed = {};
+        hdFailed = Object.create(null);
         render();
         document.getElementById("progressDrawer").classList.remove("open");
         var el = res.status && res.status.refresh && res.status.refresh.elapsed;
@@ -3724,10 +3851,11 @@ body {
         showToast("强制刷新失败：" + (res.error || "请稍后再试"), "error");
       } else {
         // 已转后台执行，避免 10 秒超时，由 sync_status 轮询接管
-        applyStatus((res && res.status) || { refresh: { running: true }, sync: {} });
+        applyStatus((res && res.status) || { refresh: { running: true }, sync: {} }, { pollSeq: myActionSeq });
         schedulePoll();
       }
     }).catch(function (err) {
+      refreshActionPending = false;
       refreshRunning = false;
       updateActionButtons();
       document.getElementById("progressDrawer").classList.remove("open");
@@ -3743,6 +3871,9 @@ body {
     }
     setError("");
     pollStep = 0;
+    var myActionSeq = ++pollSeq;
+    syncActionSeq = myActionSeq;
+    syncActionPending = true;
     syncRunning = true;
     updateActionButtons();
     renderProgressDrawer({
@@ -3751,6 +3882,7 @@ body {
     });
 
     callHost("action", "sync", {}).then(function (res) {
+      syncActionPending = false;
       if (res && res.disabled) {
         pluginDisabled = true;
         syncRunning = false;
@@ -3772,7 +3904,7 @@ body {
       applyStatus((res && res.status) || {
         refresh: {},
         sync: { running: true, step: 0, total: 11, label: "后台同步中…", results: [] }
-      });
+      }, { pollSeq: myActionSeq });
       if (res && res.started === false) {
         showToast("后台已有数据同步正在进行，已自动接入进度", "warn");
       } else {
@@ -3780,6 +3912,7 @@ body {
       }
       schedulePoll();
     }).catch(function (err) {
+      syncActionPending = false;
       syncRunning = false;
       updateActionButtons();
       document.getElementById("progressDrawer").classList.remove("open");
@@ -3897,9 +4030,20 @@ body {
 
   // 宿主发送主题切换 / 滚动 viewport 消息或窗口尺寸变化时实时同步
   // 注意：MaiBot 以 sandbox="allow-scripts allow-forms" srcDoc 嵌入（iframe origin 为 "null"），
-  // 因此以 ev.source === window.parent 做来源校验并对视口尺寸做安全钳制。
+  // 因此在 iframe 模式以 ev.source === window.parent 校验来源，独立打开模式仅放行同窗口或同源消息。
   window.addEventListener("message", function (ev) {
-    if (window.parent && window.parent !== window && ev && ev.source !== window.parent) return;
+    if (window.parent && window.parent !== window) {
+      if (!ev || ev.source !== window.parent) return;
+    } else {
+      var sameOrigin = !!(
+        ev &&
+        ev.origin &&
+        ev.origin !== "null" &&
+        window.location &&
+        ev.origin === window.location.origin
+      );
+      if (!ev || (ev.source !== window && !sameOrigin)) return;
+    }
     var msg = ev && ev.data;
     if (!msg || typeof msg !== "object") return;
     if (
@@ -3956,7 +4100,7 @@ body {
   // 监听属性变更以在弹窗打开期间跟随外层页面滚动实时居中
   if (typeof MutationObserver === "function" && document.documentElement) {
     try {
-      var vpObserver = new MutationObserver(function () {
+      vpObserver = new MutationObserver(function () {
         var rootStyle = document.documentElement && document.documentElement.style;
         var cssH = rootStyle ? parseFloat(rootStyle.getPropertyValue("--maibot-viewport-height")) : NaN;
         if (!isNaN(cssH) && cssH > 80) {
@@ -3982,6 +4126,12 @@ body {
     clearInterval(autoRefreshTimer);
     if (pollTimer) clearTimeout(pollTimer);
     if (hdQueueTimer) clearTimeout(hdQueueTimer);
+    if (toastTimer) clearTimeout(toastTimer);
+    if (pendingReloadTimer) clearTimeout(pendingReloadTimer);
+    if (modalHdRetryTimer) clearTimeout(modalHdRetryTimer);
+    if (vpObserver && typeof vpObserver.disconnect === "function") {
+      try { vpObserver.disconnect(); } catch (_discErr) {}
+    }
   });
 })();
 </script>

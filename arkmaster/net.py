@@ -6,7 +6,6 @@ PRTS 的 Tengine 会对缺少浏览器头或缺少 Referer 的请求返回 403�
 
 from __future__ import annotations
 
-import gzip
 import io
 import json
 import threading
@@ -33,6 +32,8 @@ _ALLOWED_HOST_SUFFIXES = (
     "prts.wiki",
     "penguin-stats.cn",
     "yituliu.cn",
+    "bilibili.com",
+    "hdslb.com",
 )
 _DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
@@ -109,6 +110,8 @@ REFERERS = {
     "torappu.prts.wiki": "https://prts.wiki/",
     "yituliu.cn": "https://ark.yituliu.cn/",
     "penguin-stats.cn": "https://penguin-stats.cn/",
+    "bilibili.com": "https://www.bilibili.com/",
+    "hdslb.com": "https://www.bilibili.com/",
 }
 
 
@@ -121,22 +124,30 @@ class HttpError(RuntimeError):
 
 
 def _validate_url(url: str) -> str:
-    """强制校验 HTTPS 协议与上游域名白名单，阻断 file://、内网地址及跨站开放重定向。"""
+    """强制校验 HTTPS 协议、端口、凭据与上游域名白名单，阻断 file://、内网地址及跨站开放重定向。"""
     raw = str(url or "").strip()
     parsed = urllib.parse.urlparse(raw)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if scheme != "https" or not host:
         raise HttpError(raw, 403, b"disallowed url scheme")
+    if parsed.username is not None or parsed.password is not None:
+        raise HttpError(raw, 403, b"disallowed url userinfo")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise HttpError(raw, 403, b"disallowed url port") from None
+    if port not in (None, 443):
+        raise HttpError(raw, 403, b"disallowed url port")
     if not any(host == sfx or host.endswith("." + sfx) for sfx in _ALLOWED_HOST_SUFFIXES):
         raise HttpError(raw, 403, b"disallowed host")
     return raw
 
 
 def _referer_for(url: str) -> str:
-    host = urllib.parse.urlparse(url).netloc
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower().rstrip(".")
     for key, ref in REFERERS.items():
-        if host.endswith(key):
+        if host == key or host.endswith("." + key):
             return ref
     return "https://prts.wiki/"
 
@@ -208,7 +219,7 @@ def _read_resp_bounded(
             # 兼容单测最小桩对象（无参 read()）
             chunk = resp.read()
             if len(chunk) > max_bytes:
-                raise HttpError(url, 413, b"response body too large")
+                raise HttpError(url, 413, b"response body too large") from None
             return chunk
         if not chunk:
             break
@@ -359,44 +370,74 @@ def _httpx_fetch_once(
                             raise HttpError(cur_url, 413, b"response content-length too large")
                     except ValueError:
                         pass
-                enc = (resp.headers.get("Content-Encoding") or resp.headers.get("content-encoding") or "").strip().lower()
-                if enc in ("", "identity", "gzip", "x-gzip", "deflate") and hasattr(resp, "iter_raw"):
+                enc_hdr = (resp.headers.get("Content-Encoding") or resp.headers.get("content-encoding") or "").strip().lower()
+                encs = [e.strip() for e in enc_hdr.split(",") if e.strip() and e.strip() != "identity"]
+                if hasattr(resp, "iter_raw"):
+                    if len(encs) <= 1 and (not encs or encs[0] in ("gzip", "x-gzip", "deflate")):
+                        enc = encs[0] if encs else ""
+                        raw_total = 0
+                        out_total = 0
+                        parts = []
+                        decomp = (
+                            zlib.decompressobj(16 + zlib.MAX_WBITS)
+                            if enc in ("gzip", "x-gzip")
+                            else (zlib.decompressobj(zlib.MAX_WBITS) if enc == "deflate" else None)
+                        )
+                        first_deflate_chunk = enc == "deflate"
+                        for chunk in resp.iter_raw(chunk_size=_CHUNK_SIZE):
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise HttpError(cur_url, 408, b"http request deadline exceeded")
+                            if not chunk:
+                                continue
+                            raw_total += len(chunk)
+                            if raw_total > max_bytes:
+                                raise HttpError(cur_url, 413, b"response body too large")
+                            if decomp is None:
+                                parts.append(chunk)
+                            else:
+                                rem_out = max_decompressed_bytes - out_total
+                                try:
+                                    piece = decomp.decompress(chunk, rem_out + 1)
+                                except zlib.error:
+                                    if first_deflate_chunk:
+                                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                        piece = decomp.decompress(chunk, rem_out + 1)
+                                    else:
+                                        raise
+                                first_deflate_chunk = False
+                                out_total += len(piece)
+                                if out_total > max_decompressed_bytes or decomp.unconsumed_tail:
+                                    raise HttpError(cur_url, 413, b"decompressed response too large")
+                                if piece:
+                                    parts.append(piece)
+                        if decomp is not None and raw_total > 0:
+                            rem_out = max_decompressed_bytes - out_total
+                            tail = decomp.flush(rem_out + 1)
+                            out_total += len(tail)
+                            if out_total > max_decompressed_bytes:
+                                raise HttpError(cur_url, 413, b"decompressed response too large")
+                            if tail:
+                                parts.append(tail)
+                            if not decomp.eof:
+                                raise RuntimeError(f"truncated {enc} stream")
+                        return status, b"".join(parts)
+                    # 多层或非预期编码：先严格按线缆上限读 raw 字节，仅允许 <=2 层 gzip/deflate，拒绝未知编码
+                    if len(encs) > 2 or any(e not in ("gzip", "x-gzip", "deflate") for e in encs):
+                        raise HttpError(cur_url, 415, b"unsupported content-encoding")
+                    raw_parts = []
                     raw_total = 0
-                    out_total = 0
-                    parts = []
-                    decomp = (
-                        zlib.decompressobj(16 + zlib.MAX_WBITS)
-                        if enc in ("gzip", "x-gzip")
-                        else (zlib.decompressobj(zlib.MAX_WBITS) if enc == "deflate" else None)
-                    )
                     for chunk in resp.iter_raw(chunk_size=_CHUNK_SIZE):
                         if deadline is not None and time.monotonic() >= deadline:
                             raise HttpError(cur_url, 408, b"http request deadline exceeded")
-                        if not chunk:
-                            continue
                         raw_total += len(chunk)
                         if raw_total > max_bytes:
                             raise HttpError(cur_url, 413, b"response body too large")
-                        if decomp is None:
-                            parts.append(chunk)
-                        else:
-                            rem_out = max_decompressed_bytes - out_total
-                            piece = decomp.decompress(chunk, rem_out + 1)
-                            out_total += len(piece)
-                            if out_total > max_decompressed_bytes or decomp.unconsumed_tail:
-                                raise HttpError(cur_url, 413, b"decompressed response too large")
-                            if piece:
-                                parts.append(piece)
-                    if decomp is not None:
-                        rem_out = max_decompressed_bytes - out_total
-                        tail = decomp.flush(rem_out + 1)
-                        out_total += len(tail)
-                        if out_total > max_decompressed_bytes:
-                            raise HttpError(cur_url, 413, b"decompressed response too large")
-                        if tail:
-                            parts.append(tail)
-                    return status, b"".join(parts)
-                limit = max_decompressed_bytes if enc else max_bytes
+                        raw_parts.append(chunk)
+                    raw_data = b"".join(raw_parts)
+                    for e in reversed(encs):
+                        raw_data = _decompress_bounded(raw_data, e, max_decompressed_bytes, url=cur_url)
+                    return status, raw_data
+                limit = max_decompressed_bytes if encs else max_bytes
                 parts = []
                 total = 0
                 for chunk in resp.iter_bytes(chunk_size=_CHUNK_SIZE):
@@ -459,7 +500,8 @@ def fetch(
     - ``deadline``：单调时钟（``time.monotonic()``）总截止时间。
     - ``max_bytes`` / ``max_decompressed_bytes``：线缆响应体与解压后字节上限，超限抛 ``HttpError(413)``。
     """
-    _validate_url(url)
+    url = _validate_url(url)
+    url, _frag = urllib.parse.urldefrag(url)
     if params:
         sep = "&" if urllib.parse.urlparse(url).query else "?"
         url = url + sep + urllib.parse.urlencode(params, safe=":/")
@@ -544,7 +586,7 @@ def fetch(
         except urllib.error.HTTPError as exc:
             payload = b""
             try:
-                payload = exc.read()[:2000]
+                payload = exc.read(2000)
             except Exception:
                 pass
             if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:

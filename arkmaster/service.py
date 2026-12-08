@@ -23,12 +23,13 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .assets import AssetStore, get_store, peek_store
 
 _LOG = logging.getLogger(__name__)
+from .bilibili import BilibiliClient, BiliVideo, format_guide_caption, match_guide_video
 from .calendar import Calendar
 from .calendar_render import render_calendar
 from .calendar_render import to_png_bytes as calendar_png_bytes
@@ -37,6 +38,8 @@ from .drop_render import to_png_bytes as drop_png_bytes
 from .drops import Penguin
 from .enemy_render import render_enemy
 from .enemy_render import to_png_bytes as enemy_png_bytes
+from .guide_render import render_guide
+from .guide_render import to_png_bytes as guide_png_bytes
 from .prts import Prts, PrtsError
 from .recruit import Recruit
 from .render import render_module_card, render_operator, render_skill_card, to_png_bytes
@@ -69,12 +72,15 @@ def _webui_data_url(
     mime = "image/webp" if _WEBP_SUPPORTED else "image/jpeg"
     prefix = f"data:{mime};base64,"
     for width, quality in attempts:
+        small = None
+        rgb = None
         try:
             if img.width > width:
                 h = max(1, int(round(img.height * width / img.width)))
                 small = img.resize((width, h), resamp)
             else:
-                small = img
+                # 永远持有独立副本再调用 save()，防止与 AssetStore 后台编码或其他线程竞争 encoderinfo
+                small = img.copy()
             buf = BytesIO()
             rgb = small if small.mode == "RGB" else small.convert("RGB")
             if fmt == "WEBP":
@@ -84,6 +90,17 @@ def _webui_data_url(
             data = base64.b64encode(buf.getvalue()).decode("ascii")
         except Exception:
             continue
+        finally:
+            if rgb is not None and rgb is not small:
+                try:
+                    rgb.close()
+                except Exception:
+                    pass
+            if small is not None:
+                try:
+                    small.close()
+                except Exception:
+                    pass
         if len(data) + len(prefix) <= max_chars:
             return prefix + data
     return ""
@@ -120,6 +137,7 @@ class ArkService:
         self._yituliu: Optional[Yituliu] = None
         self._recruit: Optional[Recruit] = None
         self._calendar: Optional[Calendar] = None
+        self._bilibili: Optional[BilibiliClient] = None
         self._stage_cache: Optional[List[Dict[str, Any]]] = None
         self._stage_cache_ts: float = 0.0
         self._stage_inflight: Optional[Dict[str, Any]] = None
@@ -190,6 +208,7 @@ class ArkService:
             self._yituliu = None
             self._recruit = None
             self._calendar = None
+            self._bilibili = None
             self._stage_gen += 1
             self._stage_cache = None
             self._stage_cache_ts = 0.0
@@ -210,32 +229,48 @@ class ArkService:
     # ------------------------------------------------------------ 懒加载
     @property
     def penguin(self) -> Penguin:
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新初始化企鹅物流客户端")
         if self._penguin is None:
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("ArkService 已关闭，禁止重新初始化企鹅物流客户端")
                 if self._penguin is None:
                     self._penguin = Penguin(self.config.cache_dir, ttl=self.config.drops_ttl)
         return self._penguin
 
     @property
     def yituliu(self) -> Yituliu:
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新初始化一图流客户端")
         if self._yituliu is None:
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("ArkService 已关闭，禁止重新初始化一图流客户端")
                 if self._yituliu is None:
                     self._yituliu = Yituliu(self.config.cache_dir, ttl=self.config.yituliu_ttl)
         return self._yituliu
 
     @property
     def recruit(self) -> Recruit:
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新初始化公招计算器")
         if self._recruit is None:
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("ArkService 已关闭，禁止重新初始化公招计算器")
                 if self._recruit is None:
                     self._recruit = Recruit(self.prts)
         return self._recruit
 
     @property
     def calendar(self) -> Calendar:
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新初始化版本日历")
         if self._calendar is None:
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("ArkService 已关闭，禁止重新初始化版本日历")
                 if self._calendar is None:
                     self._calendar = Calendar(
                         self.prts,
@@ -246,6 +281,114 @@ class ArkService:
                         phase_upcoming_days=self.config.phase_upcoming_days,
                     )
         return self._calendar
+
+    @property
+    def bilibili(self) -> BilibiliClient:
+        if self._closed:
+            raise RuntimeError("ArkService 已关闭，禁止重新初始化 B 站客户端")
+        if self._bilibili is None:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("ArkService 已关闭，禁止重新初始化 B 站客户端")
+                if self._bilibili is None:
+                    self._bilibili = BilibiliClient(os.path.join(self.config.cache_dir, "bili"))
+        return self._bilibili
+
+    # ------------------------------------------------------------ B 站攻略视频
+    def guide_fetch_up(
+        self,
+        mid: int,
+        *,
+        count: int = 15,
+        refresh: bool = False,
+    ) -> List[BiliVideo]:
+        """拉取单个 B 站 UP 主的最新投稿列表。"""
+        return self.bilibili.user_videos(mid, count=count, refresh=refresh)
+
+    def guide_latest(
+        self,
+        mids: Sequence[int],
+        *,
+        include_keywords: Sequence[str],
+        exclude_keywords: Sequence[str],
+        count_per_up: int = 15,
+        refresh: bool = False,
+    ) -> Tuple[List[BiliVideo], List[str]]:
+        """跨多位 UP 主检索最新命中的摆完挂机攻略视频（按发布时间降序），同时返回单 UP 报错摘要。"""
+        hits: List[BiliVideo] = []
+        errors: List[str] = []
+        seen_bvid: set[str] = set()
+        for mid in mids:
+            try:
+                videos = self.guide_fetch_up(mid, count=count_per_up, refresh=refresh)
+            except Exception as exc:
+                _LOG.warning("拉取 B 站 UP 投稿失败（UID %s）：%s", mid, exc)
+                errors.append(self._safe_error_summary(exc))
+                continue
+            for v in videos:
+                if v.bvid in seen_bvid:
+                    continue
+                if match_guide_video(
+                    v,
+                    include_keywords=include_keywords,
+                    exclude_keywords=exclude_keywords,
+                ):
+                    seen_bvid.add(v.bvid)
+                    hits.append(v)
+        hits.sort(key=lambda v: v.pubtime, reverse=True)
+        return hits, errors
+
+    def guide_card(
+        self,
+        video: BiliVideo,
+        *,
+        event_label: str = "",
+        mode_tag: str = "罗德岛战术情报 · 摆完挂机攻略速递",
+        max_width: int = 1080,
+        extra_videos: Sequence[BiliVideo] = (),
+    ) -> Tuple[bytes, str]:
+        """并发拉取视频封面与 UP 头像，渲染罗德岛战术风攻略视频卡片 PNG 并生成随图文案。"""
+        cover_img = None
+        avatar_img = None
+        urls = [u for u in (video.cover, video.author_face) if u]
+        if urls:
+            # 共享单次 10s 总预算并发拉取封面与头像，避免串行等待 10+8=18s；复用有界 _webui_pool 或兜底短池
+            fut_cov = self._webui_submit(self.bilibili.fetch_image, video.cover, timeout=8.0) if video.cover else None
+            fut_av = self._webui_submit(self.bilibili.fetch_image, video.author_face, timeout=6.0) if video.author_face else None
+            futs = [f for f in (fut_cov, fut_av) if f is not None]
+            if futs:
+                _done, not_done = _futures_wait(futs, timeout=10.0)
+                for f in not_done:
+                    f.cancel()
+                if fut_cov is not None and fut_cov.done() and not fut_cov.cancelled():
+                    try:
+                        cover_img = fut_cov.result(timeout=0)
+                    except Exception:
+                        cover_img = None
+                if fut_av is not None and fut_av.done() and not fut_av.cancelled():
+                    try:
+                        avatar_img = fut_av.result(timeout=0)
+                    except Exception:
+                        avatar_img = None
+        img = None
+        try:
+            img = render_guide(
+                video,
+                cover_img=cover_img,
+                avatar_img=avatar_img,
+                event_label=event_label,
+                mode_tag=mode_tag,
+            )
+            png = guide_png_bytes(img, max_width=max_width)
+        finally:
+            for tmp_im in (cover_img, avatar_img, img):
+                if tmp_im is not None:
+                    try:
+                        tmp_im.close()
+                    except Exception:
+                        pass
+        caption = format_guide_caption(video, event_label=event_label, extra_videos=extra_videos)
+        return png, caption
 
     # ------------------------------------------------------------ 干员
     @staticmethod
@@ -311,7 +454,10 @@ class ArkService:
         except Exception:
             pass
         img = render_operator(op, assets=self.store)
-        return to_png_bytes(img, max_width)
+        try:
+            return to_png_bytes(img, max_width)
+        finally:
+            img.close()
 
     def operator_card(self, query: str, elite: int = 2, max_width: int = 0) -> bytes:
         op = self.prts.operator(query)
@@ -367,7 +513,10 @@ class ArkService:
         except Exception:
             pass
         img = render_enemy(em, assets=self.store)
-        return enemy_png_bytes(img, max_width), self._format_enemy_summary(em)
+        try:
+            return enemy_png_bytes(img, max_width), self._format_enemy_summary(em)
+        finally:
+            img.close()
 
     # ------------------------------------------------------------ 技能卡 / 模组卡
     @staticmethod
@@ -495,6 +644,10 @@ class ArkService:
         except Exception:
             pass
         img = render_skill_card(op, skill_index=skill_idx, assets=self.store)
+        try:
+            png = self._resize_png(img, max_width)
+        finally:
+            img.close()
         if skill_idx is not None:
             sk = op.skills[skill_idx]
             top = sk.levels.get("M3") or sk.levels.get("7") or (list(sk.levels.values())[-1] if sk.levels else None)
@@ -504,7 +657,7 @@ class ArkService:
         else:
             names = "、".join(f"技能{i + 1}「{s.name}」" for i, s in enumerate(op.skills))
             summary = f"{op.name} · 全部技能（{names}）"
-        return self._resize_png(img, max_width), summary
+        return png, summary
 
     def skill_summary(self, op_query: str = "", selector: str = "") -> str:
         """技能纯文本摘要（卡片渲染失败/缺字体时降级用）。"""
@@ -581,6 +734,10 @@ class ArkService:
         except Exception:
             pass
         img = render_module_card(op, module_index=mod_idx, assets=self.store)
+        try:
+            png = self._resize_png(img, max_width)
+        finally:
+            img.close()
         valid_mods = [
             m for m in (op.modules or [])
             if m.stage_stats and any(any(v for v in s.values()) for s in m.stage_stats)
@@ -590,7 +747,7 @@ class ArkService:
             summary = f"{op.name} · 模组「{m.name}」（{m.type_label}）"
         else:
             summary = f"{op.name} · 模组档案（共 {len(valid_mods)} 套）"
-        return self._resize_png(img, max_width), summary
+        return png, summary
 
     def module_summary(self, op_query: str = "", selector: str = "") -> str:
         """模组纯文本摘要（卡片渲染失败/缺字体时降级用）。"""
@@ -658,8 +815,11 @@ class ArkService:
 
         skills_map: Dict[str, str] = {}
         mods_map: Dict[str, str] = {}
+        max_file_bytes = 2 * 1024 * 1024
         for fp in files:
             try:
+                if fp.stat().st_size > max_file_bytes:
+                    continue
                 blob = _json.loads(fp.read_text(encoding="utf-8"))
                 data = blob.get("data")
                 if not isinstance(data, str) or "{{CharinfoV2" not in data:
@@ -886,10 +1046,14 @@ class ArkService:
         if not rows:
             return None, f"企鹅物流里没有「{item}」的掉率数据（样本 ≥{used_min_times}）。"
         info = self._resolve_item_value_info(name) if value_ap else {}
-        try:
-            raw_rarity = int(info.get("rarity") or 0)
-        except (TypeError, ValueError):
+        raw_r_obj = info.get("rarity")
+        if isinstance(raw_r_obj, bool) or raw_r_obj is None:
             raw_rarity = 0
+        else:
+            try:
+                raw_rarity = max(0, min(6, int(raw_r_obj)))
+            except (TypeError, ValueError):
+                raw_rarity = 0
         try:
             raw_val = float(info.get("itemValue") or 0.0)
             if not math.isfinite(raw_val):
@@ -906,13 +1070,17 @@ class ArkService:
             include_event=include_event,
             assets=self.store,
         )
+        try:
+            png = drop_png_bytes(img, max_width)
+        finally:
+            img.close()
         top = rows[0]
         tail = f"{top.zone}·{top.code}" if top.zone else top.code
         summary = (
             f"「{name}」综合效率第一：{tail}　理智 {top.ap_cost}"
             f"　掉率 {top.per_run * 100:.1f}%/次（约 {top.ap_per_unit:.1f} 理智一个）"
         )
-        return drop_png_bytes(img, max_width), summary
+        return png, summary
 
     def _zone_map(self) -> Dict[str, str]:
         try:
@@ -975,7 +1143,8 @@ class ArkService:
                     else:
                         continue
             try:
-                assert owner_slot is not None
+                if owner_slot is None:
+                    raise RuntimeError("stage_values owner_slot 未初始化")
                 computed = self.stage_values()
                 owner_slot["val"] = computed
                 owner_slot["ok"] = True
@@ -1406,9 +1575,20 @@ class ArkService:
                 trim_targets.append((row, "thumb"))
             for row in reversed(enriched_acts["upcoming"]):
                 trim_targets.append((row, "thumb"))
+            for row in reversed(enriched_bans["upcoming"]):
+                trim_targets.append((row, "banner_img"))
+            for row in reversed(enriched_acts["current"]):
+                trim_targets.append((row, "thumb"))
+            for row in reversed(enriched_bans["current"]):
+                trim_targets.append((row, "banner_img"))
             for row, key in trim_targets:
                 if row.get(key):
                     row[key] = ""
+                    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= max_json_bytes:
+                        break
+            if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > max_json_bytes and avatars:
+                for op_k in list(avatars.keys()):
+                    avatars.pop(op_k, None)
                     if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= max_json_bytes:
                         break
         return result
@@ -1557,18 +1737,25 @@ class ArkService:
         res_cal = self.calendar.prune_cache(max_age_days=cal_age_days)
         res_prts = self.prts.prune_cache(max_age_days=30)
         res_ytl = self.yituliu.prune_cache(keep_sample_size=self.config.sample_size, max_age_days=14)
+        bili_dir = os.path.join(self.config.cache_dir, "bili")
+        if self._bilibili is not None or os.path.isdir(bili_dir):
+            res_bili = self.bilibili.prune_cache(max_age_days=eff_poster_days)
+        else:
+            res_bili = {"removed_files": 0, "freed_bytes": 0}
 
         removed = (
             int(res_assets.get("removed_files", 0))
             + int(res_cal.get("removed_files", 0))
             + int(res_prts.get("removed_files", 0))
             + int(res_ytl.get("removed_files", 0))
+            + int(res_bili.get("removed_files", 0))
         )
         freed = (
             int(res_assets.get("freed_bytes", 0))
             + int(res_cal.get("freed_bytes", 0))
             + int(res_prts.get("freed_bytes", 0))
             + int(res_ytl.get("freed_bytes", 0))
+            + int(res_bili.get("freed_bytes", 0))
         )
         return {
             "removed_files": removed,
@@ -1578,6 +1765,7 @@ class ArkService:
             "calendar": res_cal,
             "prts": res_prts,
             "yituliu": res_ytl,
+            "bilibili": res_bili,
         }
 
     def calendar_summary(self, snapshot: Optional[Dict[str, Any]] = None) -> str:
@@ -1686,7 +1874,10 @@ class ArkService:
                     return c_bytes, summary
         self._calendar_assets(snap)
         img = render_calendar(snap, assets=self.store)
-        png = calendar_png_bytes(img, max_width)
+        try:
+            png = calendar_png_bytes(img, max_width)
+        finally:
+            img.close()
         if fp and png:
             with self._lock:
                 self._cal_card_cache = (fp, time.time(), png)
@@ -1708,7 +1899,8 @@ class ArkService:
 
     @staticmethod
     def _safe_error_summary(exc: Exception) -> str:
-        """面向 WebUI 展示的脱敏报错文案（不透出本地磁盘路径或完整上游 URL）。"""
+        """面向 WebUI / 群聊展示的脱敏报错文案（不透出本地磁盘路径、代理或完整上游 URL）。"""
+        from .bilibili import BiliError as _BiliError
         from .net import HttpError as _HttpError
 
         if isinstance(exc, _HttpError):
@@ -1719,6 +1911,9 @@ class ArkService:
             if exc.status == 403:
                 return "请求被拒绝或地址非法"
             return f"上游服务返回 HTTP {exc.status}"
+        if isinstance(exc, _BiliError):
+            msg = str(exc).split("http", 1)[0].strip()
+            return (msg or "B站接口暂时不可用")[:80]
         if isinstance(exc, TimeoutError):
             return "数据源响应超时"
         if isinstance(exc, OSError):
@@ -1821,7 +2016,12 @@ class ArkService:
                 )
                 if (src_name and _source_stale(src_name) > stale_before) or cal_stale:
                     line = f"⚠ {label}（网络异常，沿用旧缓存 · {elapsed:.1f}s）"
-                    rec: Dict[str, Any] = {"label": label, "status": "warn", "elapsed": round(elapsed, 1)}
+                    rec: Dict[str, Any] = {
+                        "label": label,
+                        "status": "warn",
+                        "elapsed": round(elapsed, 1),
+                        "detail": "网络异常，沿用旧缓存",
+                    }
                 else:
                     line = f"✓ {label}（{elapsed:.1f}s{extra}）"
                     rec = {"label": label, "status": "ok", "elapsed": round(elapsed, 1)}
@@ -1876,7 +2076,12 @@ class ArkService:
             with prog_lock:
                 if order_idx not in step_records:
                     step_lines[order_idx] = f"⚠ {label}（同步预算超时，已降级保留旧缓存）"
-                    step_records[order_idx] = {"label": label, "status": "warn", "elapsed": round(float(self._SYNC_TOTAL_BUDGET), 1)}
+                    step_records[order_idx] = {
+                        "label": label,
+                        "status": "warn",
+                        "elapsed": round(float(self._SYNC_TOTAL_BUDGET), 1),
+                        "detail": "同步预算超时，已降级保留旧缓存",
+                    }
                     done_count[0] += 1
 
         _exec_one(len(parallel_steps), "清理过期缓存资源", "", _cleanup_step)

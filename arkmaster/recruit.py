@@ -15,13 +15,22 @@
 from __future__ import annotations
 
 import itertools
+import logging
+import math
 import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .prts import Prts
+from .prts import Prts, PrtsError
+
+_LOG = logging.getLogger(__name__)
+_ATTR_RE = re.compile(
+    r"^[ \t]*[a-zA-Z-]+[ \t]*=[ \t]*(?:\"[^\"]*\"|'[^']*'|[^\s|=]+)"
+    r"(?:[ \t]+[a-zA-Z-]+[ \t]*=[ \t]*(?:\"[^\"]*\"|'[^']*'|[^\s|=]+))*[ \t]*\|"
+)
+_HEADING_RE = re.compile(r"(?m)^=+[ \t]*([^\r\n=]+?)[ \t]*=+[ \t]*$")
 
 # 公开招募的全部标签（用于校验用户输入 / 生成组合）
 TAGS: Tuple[str, ...] = (
@@ -58,17 +67,26 @@ TAG_ALIASES: Dict[str, str] = {
 }
 
 
+_TAGS_BY_LEN_DESC: Tuple[str, ...] = tuple(sorted(TAGS, key=len, reverse=True))
+
+
 def normalize_tag(raw: str) -> Optional[str]:
-    t = raw.strip()
+    t = (raw or "").strip()
     if not t:
         return None
     if t in TAGS:
         return t
     if t in TAG_ALIASES:
         return TAG_ALIASES[t]
-    for tag in TAGS:  # 前缀/子串兜底："近战位干员" -> 近战位
-        if t in tag or tag in t:
+    # 1) 输入包含完整标准标签（如 "高级资深干员标签" / "支援机械干员"）：按长度降序，杜绝短标签抢先降级长标签
+    for tag in _TAGS_BY_LEN_DESC:
+        if tag in t:
             return tag
+    # 2) 标准标签包含输入（简写兜底）：要求 ≥2 字且仅在唯一命中时返回，多候选视为歧义拒绝
+    if len(t) >= 2:
+        hits = [tag for tag in TAGS if t in tag]
+        if len(hits) == 1:
+            return hits[0]
     return None
 
 
@@ -124,6 +142,7 @@ class Recruit:
         self._pool: Optional[Dict[str, RecruitOp]] = None
         self._pool_ts: float = 0.0
         self._lock = threading.Lock()
+        self._build_lock = threading.Lock()
 
     # ---------- 解析 ----------
     @staticmethod
@@ -132,25 +151,35 @@ class Recruit:
         return [p.split("\n|}")[0] for p in parts[1:]]
 
     @staticmethod
-    def _cells(table: str) -> List[str]:
-        cells: List[str] = []
-        attr_re = re.compile(r"^\s*(?:[a-zA-Z-]+\s*=\s*(?:\"[^\"]*\"|[^\s|]*)\s*)+\|")
+    def _rows(table: str) -> List[List[str]]:
+        """按行拆出表格单元格，单行 colspan/表头差异不会导致后续整张表错位。"""
+        rows: List[List[str]] = []
         for chunk in re.split(r"\n\|-+[^\n]*\n", table):
+            row_cells: List[str] = []
             for line in chunk.splitlines():
                 s = line.strip()
                 if not s.startswith("|") or s.startswith("|}") or s.startswith("|+"):
                     continue
                 for part in s[1:].split("||"):
-                    cleaned = attr_re.sub("", part.strip()).strip()
-                    cells.append(cleaned)
-        return cells
+                    cleaned = _ATTR_RE.sub("", part.strip()).strip()
+                    row_cells.append(cleaned)
+            if row_cells:
+                rows.append(row_cells)
+        return rows
+
+    @classmethod
+    def _cells(cls, table: str) -> List[str]:
+        out: List[str] = []
+        for row in cls._rows(table):
+            out.extend(row)
+        return out
 
     @staticmethod
     def _infer_table_rarity(table: str, prefix: str) -> int:
         """从表前最近小节标题或表内星级标记推断该矩阵表对应的干员稀有度。"""
         # 截断上一张表的结尾，避免前表末尾的「高级资深干员」等字样跨表污染当前表
         chunk = (prefix or "").rsplit("|}", 1)[-1]
-        headings = list(re.finditer(r"(?m)^=+\s*([^\n=]+?)\s*=+\s*$", chunk))
+        headings = list(_HEADING_RE.finditer(chunk))
         search_area = chunk[headings[-1].start() :] if headings else chunk[-260:]
         star_pats = (
             (6, ("6★", "六星", "6星", "高级资深干员")),
@@ -192,16 +221,12 @@ class Recruit:
             if "该干员所有TAG" not in table:
                 continue
             table_rarity = self._infer_table_rarity(table, parts[idx - 1])
-            group: List[str] = []
-            for cell in self._cells(table):
-                if cell.startswith("!"):
+            for row in self._rows(table):
+                data_cells = [c for c in row if not c.startswith("!")]
+                if len(data_cells) < 3:
                     continue
-                group.append(cell)
-                if len(group) < 3:
-                    continue
-                name_m = AVATAR_RE.search(group[0])
-                locked_raw, tags_raw = group[1], group[2]
-                group = []
+                name_m = AVATAR_RE.search(data_cells[0])
+                locked_raw, tags_raw = data_cells[1], data_cells[2]
                 if not name_m:
                     continue
                 tags = [t.strip() for t in re.split(r"[，,、/]", tags_raw) if t.strip()]
@@ -233,74 +258,112 @@ class Recruit:
         now = time.time()
         if not refresh:
             with self._lock:
-                if self._pool is not None and now - self._pool_ts <= ttl:
+                if (
+                    self._pool is not None
+                    and math.isfinite(self._pool_ts)
+                    and self._pool_ts <= now + 300.0
+                    and now - self._pool_ts <= ttl
+                ):
                     return self._pool
-        text = self.prts.wikitext("公开招募", refresh=refresh)
-        matrix, page_names = self._parse_page(text)
+        with self._build_lock:
+            now = time.time()
+            if not refresh:
+                with self._lock:
+                    if (
+                        self._pool is not None
+                        and math.isfinite(self._pool_ts)
+                        and self._pool_ts <= now + 300.0
+                        and now - self._pool_ts <= ttl
+                    ):
+                        return self._pool
+            text = self.prts.wikitext("公开招募", refresh=refresh)
+            matrix, page_names = self._parse_page(text)
 
-        # 优先从 PRTS char_obtain 表读取官方精确公招池（覆盖全部 1★~6★ 公招干员，剔除联动/赠送/仅寻访干员）
-        obtain_names: set = set()
-        if hasattr(self.prts, "recruit_pool_names"):
+            # 优先从 PRTS char_obtain 表读取官方精确公招池（覆盖全部 1★~6★ 公招干员，剔除联动/赠送/仅寻访干员）
+            obtain_names: set = set()
+            obtain_failed = False
+            if hasattr(self.prts, "recruit_pool_names"):
+                try:
+                    obtain_names = self.prts.recruit_pool_names(refresh=refresh)
+                except Exception as exc:
+                    obtain_failed = True
+                    _LOG.warning("公招 char_obtain 池拉取失败，将缩短缓存有效期并在 5 分钟后重试：%s", exc)
+                    obtain_names = set()
+
+            pool: Dict[str, RecruitOp] = {}
+            rows: List[Dict[str, str]] = []
+            chars_err: Optional[Exception] = None
             try:
-                obtain_names = self.prts.recruit_pool_names(refresh=refresh)
-            except Exception:
-                obtain_names = set()
+                rows = list(self.prts.all_chars() or [])
+            except Exception as exc:
+                chars_err = exc
+                rows = []
 
-        pool: Dict[str, RecruitOp] = {}
-        try:
-            rows = self.prts.all_chars()
-        except Exception:
-            rows = []
+            if not rows:
+                # 绝不能把只有 5★/6★ 矩阵的残缺池按满 TTL 缓存（否则所有普通标签都误报必出 5★）
+                with self._lock:
+                    if self._pool is not None:
+                        _LOG.warning("公招重建时 all_chars 失败或为空，沿用旧公招池：%s", chars_err)
+                        self._pool_ts = time.time() - max(0.0, ttl - 300.0)
+                        return self._pool
+                if chars_err is not None:
+                    raise PrtsError(f"无法获取干员名表以构建公开招募池：{chars_err}") from chars_err
+                raise PrtsError("干员名表为空，拒绝缓存残缺公开招募池")
 
-        for row in rows:
-            cn = (row.get("cn") or "").strip()
-            if not cn:
-                continue
-            try:
-                rarity = int(row.get("rarity") or 0) + 1
-            except (TypeError, ValueError):
-                rarity = 0
-            if obtain_names:
-                if cn not in obtain_names and cn not in page_names:
+            for row in rows:
+                cn = (row.get("cn") or "").strip()
+                if not cn:
                     continue
-                # 1★~3★ 严格以 char_obtain 公招池为准，防止混入联动小车（U-Official/虎狼丸等）或仅寻访三星（卡缇等）
-                if rarity <= 3 and cn not in obtain_names:
-                    continue
-            else:
-                # 离线兜底：1★ 与 4★+ 必须在「公开招募」页面出现过
-                if (rarity == 1 or rarity >= 4) and cn not in page_names:
-                    continue
+                raw_r = row.get("rarity")
+                if raw_r is None or str(raw_r).strip() == "":
+                    rarity = 0
+                else:
+                    try:
+                        rarity = int(raw_r) + 1
+                    except (TypeError, ValueError):
+                        rarity = 0
+                if obtain_names:
+                    if cn not in obtain_names and cn not in page_names:
+                        continue
+                    # 1★~3★ 严格以 char_obtain 公招池为准，防止混入联动小车（U-Official/虎狼丸等）或仅寻访三星（卡缇等）
+                    if rarity <= 3 and cn not in obtain_names:
+                        continue
+                else:
+                    # 离线兜底：1★ 与 4★+ 必须在「公开招募」页面出现过
+                    if (rarity == 1 or rarity >= 4) and cn not in page_names:
+                        continue
 
-            # 完整拼接 TAG：职业 + 站位（近战位/远程位） + 词缀标签
-            tags: List[str] = []
-            raw_tags = [row.get("profession", ""), row.get("position", "")] + (row.get("tag") or "").split()
-            if cn in matrix and matrix[cn].tags:
-                raw_tags.extend(matrix[cn].tags)
-            for tag in raw_tags:
-                tag = tag.strip()
-                if tag and tag not in tags:
-                    tags.append(tag)
+                # 完整拼接 TAG：职业 + 站位（近战位/远程位） + 词缀标签
+                tags: List[str] = []
+                raw_tags = [row.get("profession", ""), row.get("position", "")] + (row.get("tag") or "").split()
+                if cn in matrix and matrix[cn].tags:
+                    raw_tags.extend(matrix[cn].tags)
+                for raw_tag in raw_tags:
+                    clean_tag = raw_tag.strip()
+                    if clean_tag and clean_tag not in tags:
+                        tags.append(clean_tag)
 
-            op = RecruitOp(
-                name=cn,
-                tags=tags,
-                rarity=rarity,
-                profession=row.get("profession", ""),
-                position=row.get("position", ""),
-                char_id=row.get("charId", ""),
-            )
-            if cn in matrix:
-                op.locked = matrix[cn].locked
-            pool[cn] = op
+                op = RecruitOp(
+                    name=cn,
+                    tags=tags,
+                    rarity=rarity,
+                    profession=row.get("profession", ""),
+                    position=row.get("position", ""),
+                    char_id=row.get("charId", ""),
+                )
+                if cn in matrix:
+                    op.locked = matrix[cn].locked
+                pool[cn] = op
 
-        # 页面提到但 chara 里没有的（极少数），用页面数据补齐
-        for name, op in matrix.items():
-            pool.setdefault(name, op)
+            # 页面提到但 chara 里没有的（极少数），用页面数据补齐
+            for name, op in matrix.items():
+                pool.setdefault(name, op)
 
-        with self._lock:
-            self._pool = pool
-            self._pool_ts = time.time()
-        return pool
+            ts_store = time.time() - max(0.0, ttl - 300.0) if obtain_failed else time.time()
+            with self._lock:
+                self._pool = pool
+                self._pool_ts = ts_store
+            return pool
 
     def known_tags(self, query: str) -> List[str]:
         found = set()
@@ -393,16 +456,21 @@ class Recruit:
     def best_for(
         self, tags: Sequence[str], top: int = 3
     ) -> List[Tuple[Tuple[str, ...], List[RecruitOp]]]:
-        """补全标签：给定不足 3 个标签时，推荐还能保住最高稀有度的组合。"""
+        """补全标签：给定不足 3 个标签时，枚举 1~3 标签组合推荐能保住最高稀有度且最简洁的组合。"""
         sel = {t for t in tags if t in TAGS}
         simple = [t for t in TAGS if t not in RARITY_GATE and t not in sel]
-        scored: List[Tuple[int, Tuple[str, ...], List[RecruitOp]]] = []
-        for extra in itertools.combinations(simple, max(0, 3 - len(sel))):
-            combo = tuple(sorted(sel) + list(extra))
-            matches = self.match(combo)
-            if not matches:
-                continue
-            low = min((op.rarity for op in matches if op.rarity), default=0)
-            scored.append((low, combo, matches))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [(combo, matches) for _, combo, matches in scored[:top]]
+        scored: List[Tuple[int, int, Tuple[str, ...], List[RecruitOp]]] = []
+        min_extra = 0 if sel else 1
+        max_extra = max(0, 3 - len(sel))
+        for k in range(min_extra, max_extra + 1):
+            for extra in itertools.combinations(simple, k):
+                combo = tuple(sorted(sel) + list(extra))
+                if not combo:
+                    continue
+                matches = self.match(combo)
+                if not matches:
+                    continue
+                low = min((op.rarity for op in matches if op.rarity), default=0)
+                scored.append((low, len(combo), combo, matches))
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+        return [(combo, matches) for _, _, combo, matches in scored[: max(0, int(top))]]

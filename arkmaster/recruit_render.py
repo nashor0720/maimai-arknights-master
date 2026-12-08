@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import itertools
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -16,6 +17,12 @@ from PIL import Image, ImageChops, ImageDraw
 from . import theme as T
 from .recruit import ROBOT, SENIOR, TOP_SENIOR, Recruit, RecruitOp
 from .textutil import ellipsize
+
+_INLINE_WS_RE = re.compile(r"[\r\n\t]+")
+
+
+def _clean_inline(val: object) -> str:
+    return _INLINE_WS_RE.sub(" ", str(val or "")).strip()
 
 WIDTH = 1080
 MARGIN = 22
@@ -107,7 +114,8 @@ def build_combos(recruit: Recruit, tags: Sequence[str], limit: int = 12) -> List
             matches.sort(key=lambda o: (-o.rarity, o.name))
             combos.append(Combo(tuple(picked), matches))
     combos.sort(key=lambda c: (-_combo_tier(c), -c.best, len(c.matches), -len(c.tags)))
-    return combos[:limit]
+    lim = max(0, int(limit))
+    return combos[:lim]
 
 
 # --------------------------------------------------------------------- 辅助
@@ -144,9 +152,12 @@ def _chips(
 ) -> int:
     """画一排标签块，返回占用高度。"""
     cx, cy = x, y
-    for tag in tags:
+    for raw_tag in tags:
+        tag = _clean_inline(raw_tag)
+        if not tag:
+            continue
         disp = ellipsize(tag, font, max(24.0, max_w - pad * 2))
-        w = min(float(max_w), draw.textlength(disp, font=font) + pad * 2)
+        w = min(float(max_w), font.getlength(disp) + pad * 2)
         if cx + w > x + max_w and cx > x:
             cx = x
             cy += h + gap
@@ -190,10 +201,14 @@ def _card_header(d: ImageDraw.ImageDraw, x: int, y: int, title: str, accent: Col
 
 
 def _render_hero(tags: Sequence[str], accent: Color) -> Image.Image:
-    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    # 限制顶栏标签渲染上限，防止异常超长标签列表把顶栏撑爆画布
+    tags_shown = [_clean_inline(t) for t in tags if _clean_inline(t)][:24]
+    probe_img = Image.new("RGB", (8, 8))
+    probe = ImageDraw.Draw(probe_img)
     f_chip = T.fonts().bold(16)
-    chips_h = _chips(probe, tags, f_chip, 0, 0, INNER_W - 56, h=38, gap=10, pad=16, dark_surface=True) if tags else 38
-    h = 98 + chips_h + 22
+    chips_h = _chips(probe, tags_shown, f_chip, 0, 0, INNER_W - 56, h=38, gap=10, pad=16, dark_surface=True) if tags_shown else 38
+    probe_img.close()
+    h = min(420, 98 + chips_h + 22)
 
     hero = Image.new("RGBA", (INNER_W, h), HERO_BG + (255,))
     d = ImageDraw.Draw(hero)
@@ -205,6 +220,7 @@ def _render_hero(tags: Sequence[str], accent: Color) -> Image.Image:
         dd.line((offset, h, offset + h, 0), fill=(255, 255, 255, 9), width=1)
     dd.text((INNER_W - 24, 16), "RECRUITMENT", font=T.fonts().title(64), fill=(255, 255, 255, 14), anchor="ra")
     hero.alpha_composite(deco, (0, 0))
+    deco.close()
 
     d.text((28, 22), "公开招募 · 标签组合分析", font=T.fonts().title(30), fill=HERO_TEXT, anchor="la")
     d.text((28, 62), "以下为截图识别出的已选标签及全部 ≤3 标签组合可达干员", font=T.fonts().regular(13), fill=HERO_SUB, anchor="la")
@@ -215,10 +231,12 @@ def _render_hero(tags: Sequence[str], accent: Color) -> Image.Image:
     d.rounded_rectangle((INNER_W - 24 - cw, 24, INNER_W - 24, 50), radius=13, fill=HERO_PANEL, outline=HERO_BORDER, width=1)
     d.text((INNER_W - 24 - cw / 2, 37), cnt, font=f_badge, fill=accent, anchor="mm")
 
-    if tags:
-        _chips(d, tags, f_chip, 28, 94, INNER_W - 56, h=38, gap=10, pad=16, dark_surface=True)
+    if tags_shown:
+        _chips(d, tags_shown, f_chip, 28, 94, INNER_W - 56, h=38, gap=10, pad=16, dark_surface=True)
 
-    return _roundify(hero, RADIUS)
+    out = _roundify(hero, RADIUS)
+    hero.close()
+    return out
 
 
 def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
@@ -242,14 +260,16 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     gauge_w = 104
     ops_col_w = inner_w - chip_col_w - gauge_w
 
-    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    probe_img = Image.new("RGB", (8, 8))
+    probe = ImageDraw.Draw(probe_img)
 
     def ops_layout(matches: Sequence[RecruitOp]) -> List[List[RecruitOp]]:
         rows: List[List[RecruitOp]] = []
         cur: List[RecruitOp] = []
         used = 0.0
         for op in matches:
-            w = 34 + 6 + probe.textlength(op.name, font=f_name) + 16
+            op_name = _clean_inline(op.name)
+            w = 34 + 6 + f_name.getlength(op_name) + 16
             if cur and used + w > ops_col_w:
                 rows.append(cur)
                 cur, used = [], 0.0
@@ -306,18 +326,26 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         120,
         _MAX_CANVAS_H - (MARGIN * 2 + hero.height + verdict_h + footer_h + CARD_GAP * 3 + CARD_PAD * 2 + 34 + table_head),
     )
-    combos_vis: List[Combo] = []
+    combos_vis: List[Tuple[Combo, int, int]] = []  # (combo, rh, max_op_lines)
     rows_h = 0
     for c in combos:
         rh_c = row_height(c)
         if combos_vis and rows_h + rh_c > max_rows_budget:
             break
-        combos_vis.append(c)
+        if rh_c > max_rows_budget:
+            # 单个组合候选极多时裁剪可见干员行数，防止溢出覆盖页脚或把页脚挤出画布
+            max_lines_fit = max(1, (max_rows_budget - 14) // 42)
+            rh_c = min(rh_c, max_rows_budget)
+            combos_vis.append((c, rh_c, max_lines_fit))
+            rows_h += rh_c
+            break
+        combos_vis.append((c, rh_c, 0))
         rows_h += rh_c
-    combos = combos_vis
-    rows_h = rows_h if combos else 48
+    probe_img.close()
+    rows_h = rows_h if combos_vis else 48
     table_card_h = CARD_PAD + 34 + table_head + rows_h + CARD_PAD
     total = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + verdict_h + CARD_GAP + table_card_h + CARD_GAP + footer_h + MARGIN)
+    table_card_h = min(table_card_h, max(120, total - MARGIN * 2 - hero.height - verdict_h - footer_h - CARD_GAP * 3))
 
     canvas = Image.new("RGBA", (WIDTH, total), PAGE_BG + (255,))
     d = ImageDraw.Draw(canvas)
@@ -371,11 +399,14 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     ty += table_head
 
     av_memo: Dict[str, Optional[Image.Image]] = {}
-    for idx, combo in enumerate(combos):
-        rh = row_height(combo)
+    table_bottom_limit = y + table_card_h - CARD_PAD
+    for idx, (combo, rh, max_op_lines) in enumerate(combos_vis):
+        if ty >= table_bottom_limit:
+            break
+        rh_draw = min(rh, max(42, table_bottom_limit - ty))
         if combo.must:
             row_bg = GOLD_ROW_BG if combo.guarantee >= 5 else HI_ROW_BG
-            d.rounded_rectangle((hx - 6, ty - 2, WIDTH - MARGIN - CARD_PAD + 6, ty + rh - 6), radius=10, fill=row_bg)
+            d.rounded_rectangle((hx - 6, ty - 2, WIDTH - MARGIN - CARD_PAD + 6, ty + rh_draw - 6), radius=10, fill=row_bg)
 
         _chips(d, combo.tags, f_chip_s, hx, ty + 6, chip_col_w - 14,
                h=CHIP_H, gap=CHIP_GAP, pad=CHIP_PAD)
@@ -385,12 +416,12 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
         d.text((gx, ty + 20), f"{combo.guarantee}★", font=lib.get(20, 700), fill=gc, anchor="lm")
         if combo.is_robot:
             badge = "3:50"
-            bw = d.textlength(badge, font=f_badge) + 12
+            bw = f_badge.getlength(badge) + 12
             d.rounded_rectangle((gx + 38, ty + 10, gx + 38 + bw, ty + 30), radius=6, fill=(24, 136, 152))
             d.text((gx + 38 + bw / 2, ty + 20), badge, font=f_badge, fill=(255, 255, 255), anchor="mm")
         elif combo.guarantee >= 4 or combo.has_high:
             badge = "必出" if combo.guarantee >= 4 else f"有{combo.best}★"
-            bw = d.textlength(badge, font=f_badge) + 12
+            bw = f_badge.getlength(badge) + 12
             if combo.guarantee >= 4:
                 fill = gc
                 tx = (255, 255, 255)
@@ -402,45 +433,70 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
 
         ox = hx + chip_col_w + gauge_w
         op_y = ty + 3
-        for line in ops_layout(combo.matches):
+        op_rows = ops_layout(combo.matches)
+        if max_op_lines > 0:
+            op_rows = op_rows[:max_op_lines]
+        for line in op_rows:
+            if op_y + 34 > table_bottom_limit:
+                break
             cx = ox
             for op in line:
                 col = _rarity_color(op.rarity)
-                if op.name not in av_memo:
+                op_name = _clean_inline(op.name)
+                if op_name not in av_memo:
                     av = None
                     if assets is not None and hasattr(assets, "avatar"):
                         try:
-                            av = assets.avatar(op.name)
+                            av = assets.avatar(op_name)
                         except Exception:
                             av = None
-                    av_memo[op.name] = (
-                        _roundify(av.convert("RGBA").resize((34, 34), Image.LANCZOS), 8)
-                        if av is not None
-                        else None
-                    )
-                thumb = av_memo[op.name]
+                    if av is not None:
+                        try:
+                            av_rgba = av.convert("RGBA")
+                            try:
+                                av_res = av_rgba.resize((34, 34), Image.LANCZOS)
+                            finally:
+                                av_rgba.close()
+                            try:
+                                av_memo[op_name] = _roundify(av_res, 8)
+                            finally:
+                                av_res.close()
+                        except Exception:
+                            av_memo[op_name] = None
+                    else:
+                        av_memo[op_name] = None
+                thumb = av_memo[op_name]
                 if thumb is not None:
                     canvas.alpha_composite(thumb, (int(cx), int(op_y)))
                     d.rounded_rectangle((cx, op_y, cx + 33, op_y + 33), radius=8, outline=col, width=1)
                 else:
                     d.rounded_rectangle((cx, op_y, cx + 34, op_y + 34), radius=8, fill=col)
-                d.text((cx + 40, op_y + 17), op.name, font=f_name, fill=col, anchor="lm")
-                cx += 34 + 6 + d.textlength(op.name, font=f_name) + 16
+                d.text((cx + 40, op_y + 17), op_name, font=f_name, fill=col, anchor="lm")
+                cx += 34 + 6 + f_name.getlength(op_name) + 16
             op_y += 42
 
-        ty += rh
-        if idx < len(combos) - 1:
+        ty += rh_draw
+        if idx < len(combos_vis) - 1 and ty < table_bottom_limit:
             d.line((hx, ty - 4, WIDTH - MARGIN - CARD_PAD, ty - 4), fill=T.DIVIDER, width=1)
 
-    y += table_card_h + CARD_GAP
+    for th in av_memo.values():
+        if th is not None:
+            try:
+                th.close()
+            except Exception:
+                pass
 
-    # ---- 统一页脚条
-    d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + footer_h), radius=10, fill=(228, 232, 240))
+    # ---- 统一页脚条（固定锚定画布底部，绝不越界）
+    fy = total - MARGIN - footer_h
+    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
     ff = lib.get(12, 400)
-    left_txt = note or "识别自聊天中的公开招募截图  ·  数据来源：PRTS 明日方舟 Wiki（prts.wiki）"
-    d.text((MARGIN + 16, y + footer_h / 2), ellipsize(left_txt, ff, INNER_W - 32), font=ff, fill=T.TEXT_DIM, anchor="lm")
+    left_txt = _clean_inline(note) or "识别自聊天中的公开招募截图  ·  数据来源：PRTS 明日方舟 Wiki（prts.wiki）"
+    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(left_txt, ff, INNER_W - 32), font=ff, fill=T.TEXT_DIM, anchor="lm")
 
-    return canvas.convert("RGB")
+    hero.close()
+    out_rgb = canvas.convert("RGB")
+    canvas.close()
+    return out_rgb
 
 
 def to_png_bytes(img: Image.Image, max_width: int = 0) -> bytes:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Iterable, List, Sequence, Tuple
+from typing import List, Sequence, Tuple
 
 from PIL import ImageDraw, ImageFont
 
@@ -62,7 +63,7 @@ def wrap_runs(
     measure: bool = True,
 ) -> List[Line]:
     """按像素宽度贪心折行，返回若干行 runs。"""
-    if measure and max_width <= 0:
+    if measure and (not math.isfinite(max_width) or max_width <= 0):
         try:
             max_width = max(16.0, float(font.getlength("中")))
         except Exception:
@@ -145,7 +146,7 @@ def wrap_plain(
 def ellipsize(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> str:
     if not text:
         return ""
-    if max_width <= 0:
+    if not math.isfinite(max_width) or max_width <= 0:
         return "…"
     if font.getlength(text) <= max_width:
         return text
@@ -186,14 +187,18 @@ def split_note_lines(text: str) -> List[Tuple[str, bool]]:
 
 
 def clean_desc(text: str) -> str:
-    """统一空白，去掉零宽字符，并兜底清理残留的 wiki 换行/链接/模板标记。"""
+    """统一空白，去掉零宽字符，并多层兜底清理残留的 wiki 换行/链接/模板标记。"""
     text = (text or "").replace("\u200b", "").replace("\xa0", " ")
     if "<br" in text.lower():
         text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
-    if "[[" in text:
-        text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
-    if "{{" in text:
-        text = re.sub(r"\{\{[^{}]*\}\}", "", text)
+    for _ in range(4):
+        prev = text
+        if "[[" in text:
+            text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
+        if "{{" in text:
+            text = re.sub(r"\{\{[^{}]*\}\}", "", text)
+        if text == prev:
+            break
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

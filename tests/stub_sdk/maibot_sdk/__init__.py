@@ -20,13 +20,17 @@ __version__ = "0.0.0-stub"
 
 
 def Field(default: Any = None, description: str = "", **kwargs: Any) -> Any:
-    """模拟 pydantic 的 Field，返回一个 dataclass field。"""
+    """模拟 pydantic 的 Field，返回一个 dataclass field（保留 ge/le/gt/lt/长度校验元数据）。"""
     factory = kwargs.pop("default_factory", None)
     # 真 SDK 里 json_schema_extra 是 pydantic 的关键字，dataclass 不认，塞进 metadata
     extra = kwargs.pop("json_schema_extra", None) or {}
-    meta = {"description": description, "json_schema_extra": extra}
-    for noisy in ("title", "ge", "le", "gt", "lt", "min_length", "max_length"):
-        kwargs.pop(noisy, None)
+    constraints: Dict[str, Any] = {}
+    for cname in ("ge", "le", "gt", "lt", "min_length", "max_length"):
+        val = kwargs.pop(cname, None)
+        if val is not None:
+            constraints[cname] = val
+    kwargs.pop("title", None)
+    meta = {"description": description, "json_schema_extra": extra, "constraints": constraints}
     if factory is not None:
         return dataclasses.field(default_factory=factory, metadata=meta, **kwargs)
     if isinstance(default, (list, dict, set)):  # dataclass 不允可变默认值，转成工厂
@@ -35,7 +39,32 @@ def Field(default: Any = None, description: str = "", **kwargs: Any) -> Any:
 
 
 class PluginConfigBase:
-    """配置节点基类；子类用 dataclass 装饰即可获得默认值。"""
+    """配置节点基类；子类用 dataclass 装饰即可获得默认值与边界校验。"""
+
+    def __post_init__(self) -> None:
+        if not dataclasses.is_dataclass(self):
+            return
+        for f in dataclasses.fields(self):
+            constraints = (f.metadata or {}).get("constraints") or {}
+            if not constraints:
+                continue
+            val = getattr(self, f.name)
+            if val is None:
+                continue
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if "ge" in constraints and val < constraints["ge"]:
+                    raise ValueError(f"{f.name} must be >= {constraints['ge']}, got {val}")
+                if "le" in constraints and val > constraints["le"]:
+                    raise ValueError(f"{f.name} must be <= {constraints['le']}, got {val}")
+                if "gt" in constraints and val <= constraints["gt"]:
+                    raise ValueError(f"{f.name} must be > {constraints['gt']}, got {val}")
+                if "lt" in constraints and val >= constraints["lt"]:
+                    raise ValueError(f"{f.name} must be < {constraints['lt']}, got {val}")
+            if isinstance(val, (str, list, dict, set, tuple)):
+                if "min_length" in constraints and len(val) < constraints["min_length"]:
+                    raise ValueError(f"{f.name} len must be >= {constraints['min_length']}, got {len(val)}")
+                if "max_length" in constraints and len(val) > constraints["max_length"]:
+                    raise ValueError(f"{f.name} len must be <= {constraints['max_length']}, got {len(val)}")
 
 
 def _materialize(cls: type) -> type:

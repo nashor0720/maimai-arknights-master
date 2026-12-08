@@ -8,6 +8,7 @@
 /tests/sync_state.json
 /tests/group_sessions.json
 /tests/broadcast_state.json
+/tests/guide_state.json
 __pycache__/
 *.py[cod]
 .pytest_cache/
