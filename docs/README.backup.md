@@ -1,6 +1,9 @@
+> [!NOTE]
+> 本文件为 v2.6.11 时期的旧版 README 备份，仅供参考；最新文档请见 [README.md](../README.md)。
+
 <div align="center">
 
-<img src="assets/icon.png" width="116" height="116" alt="憧憬成为明日方舟糕手" style="border-radius: 24px;" />
+<img src="../assets/icon.png" width="116" height="116" alt="憧憬成为明日方舟糕手" style="border-radius: 24px;" />
 
 # 憧憬成为明日方舟糕手
 
@@ -10,9 +13,9 @@
 [![Release](https://img.shields.io/github/v/release/nashor0720/maimai-arknights-master?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=3a7ad6)](https://github.com/nashor0720/maimai-arknights-master/releases/latest)
 [![MaiBot](https://img.shields.io/badge/MaiBot-1.4.9%20~%201.4.99-6c5ce7?style=flat-square)](https://github.com/Mai-with-u/MaiBot)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-2ea44f?style=flat-square)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/nashor0720/maimai-arknights-master?style=flat-square&label=%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE)](LICENSE)
+[![License](https://img.shields.io/github/license/nashor0720/maimai-arknights-master?style=flat-square&label=%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE)](../LICENSE)
 
-[**功能特性**](#功能特性) · [**安装部署**](#安装与部署) · [**指令与触发**](#指令与触发指南) · [**配置说明**](#配置面板说明) · [**常见问题**](#常见问题) · [**更新日志**](CHANGELOG.md) · [**下载发布包**](https://github.com/nashor0720/maimai-arknights-master/releases/latest) · [**问题反馈**](https://github.com/nashor0720/maimai-arknights-master/issues)
+[**功能特性**](#功能特性) · [**安装部署**](#安装与部署) · [**指令与触发**](#指令与触发指南) · [**配置说明**](#配置面板说明) · [**常见问题**](#常见问题) · [**更新日志**](../CHANGELOG.md) · [**下载发布包**](https://github.com/nashor0720/maimai-arknights-master/releases/latest) · [**问题反馈**](https://github.com/nashor0720/maimai-arknights-master/issues)
 
 </div>
 
@@ -43,7 +46,7 @@
    python -m pip install pillow numpy
    ```
    > 可选增强依赖：`httpx`（HTTP Keep-Alive 连接池）、`scipy`（FFT 对焦进一步提速）与 `qrcode`（B 站攻略卡片右下角直达二维码），缺失时会自动无缝回退标准库 `urllib`、`numpy.fft` 与纯文字链接提示。
-3. **重启 MaiBot** 并在插件管理面板中启用插件。首次加载时会自动生成默认 `config.toml`（仓库内附带 [config.example.toml](config.example.toml) 供参考），在 WebUI 配置面板中修改参数后可热生效。
+3. **重启 MaiBot** 并在插件管理面板中启用插件。首次加载时会自动生成默认 `config.toml`（仓库内附带 [config.example.toml](../config.example.toml) 供参考），在 WebUI 配置面板中修改参数后可热生效。
 
 ---
 
@@ -136,7 +139,7 @@ python tools\package.py --install        # 打包并覆盖安装至本机 MaiBot
 
 ## 快捷链接与问题反馈
 
-- **版本更新日志**：查阅各版本完整改动 → [**CHANGELOG.md**](CHANGELOG.md)
+- **版本更新日志**：查阅各版本完整改动 → [**CHANGELOG.md**](../CHANGELOG.md)
 - **历史版本与安装包下载**：前往 → [**GitHub Releases**](https://github.com/nashor0720/maimai-arknights-master/releases)
 - **Bug 反馈与功能建议**：遇到卡片渲染异常、词条漏判或有新点子，欢迎提交 → [**GitHub Issues**](https://github.com/nashor0720/maimai-arknights-master/issues/new)
 - **参与贡献**：欢迎提交 [**Pull Requests**](https://github.com/nashor0720/maimai-arknights-master/pulls)
@@ -152,6 +155,6 @@ python tools\package.py --install        # 打包并覆盖安装至本机 MaiBot
 | 材料理智估值 | [明日方舟一图流](https://ark.yituliu.cn/) |
 | 活动摆完挂机攻略视频元数据 | [哔哩哔哩 (Bilibili)](https://www.bilibili.com/) |
 
-- **开源协议**：本插件源代码基于 [**MIT License**](LICENSE) 开源（仅涵盖插件源码；上述第三方 Wiki/统计数据遵循各自原始许可，如 PRTS Wiki 为 CC BY-NC-SA 4.0）。
+- **开源协议**：本插件源代码基于 [**MIT License**](../LICENSE) 开源（仅涵盖插件源码；上述第三方 Wiki/统计数据遵循各自原始许可，如 PRTS Wiki 为 CC BY-NC-SA 4.0）。
 - **日志与隐私说明**：默认不记录完整聊天内容，常规黑白名单拦截、关键词命中与群播报日志均对 QQ 号与群号做中间打码脱敏且不输出完整会话标识；仅在手动开启 `[basic].log_queries` 时输出详细查询调试日志。
 - **非官方与版权声明**：本项目为社区维护的非官方非营利性同人辅助工具，与上海鹰角网络科技有限公司无任何隶属或合作关系。《明日方舟》游戏内相关名称、角色立绘、图标及设定文本等素材版权均归 **上海鹰角网络科技有限公司（Hypergryph）** 所有，严禁用于任何商业用途。
