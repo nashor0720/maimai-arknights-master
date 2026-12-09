@@ -70,8 +70,8 @@
 ### 干员档案卡
 
 <p align="center">
-  <img src="docs/preview/operator.png" width="720" alt="干员档案卡：阿米娅" />
-  <br/><sub><code>/ark 阿米娅</code></sub>
+  <img src="docs/preview/operator.png" width="720" alt="干员档案卡：铃兰" />
+  <br/><sub><code>/ark 铃兰</code></sub>
 </p>
 
 ### 技能与模组专卡
@@ -79,12 +79,12 @@
 <table>
 <tr>
 <td width="50%" align="center" valign="top">
-<img src="docs/preview/skill.png" alt="技能专卡" /><br/>
-<sub><code>/ark 技能 阿米娅 3</code></sub>
+<img src="docs/preview/skill.png" alt="技能专卡：铃兰 狐火渺然" /><br/>
+<sub><code>/ark 技能 铃兰 3</code></sub>
 </td>
 <td width="50%" align="center" valign="top">
-<img src="docs/preview/module.png" alt="模组专卡" /><br/>
-<sub><code>/ark 模组 阿米娅</code></sub>
+<img src="docs/preview/module.png" alt="模组专卡：铃兰 怀中御守" /><br/>
+<sub><code>/ark 模组 铃兰 x</code></sub>
 </td>
 </tr>
 </table>
