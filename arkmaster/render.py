@@ -1579,6 +1579,19 @@ def _render_modules_card(op, width: int, assets: Assets) -> Optional[Image.Image
     return img
 
 
+def _class_change_unlock_items(op) -> List[Tuple[str, str]]:
+    """构造阿米娅升变形态的极简解锁条件列表：[(标签, 条件文本), ...]。"""
+    stage_text = (
+        getattr(op, "obtain_detail", "")
+        or getattr(op, "obtain", "")
+        or "推进对应主线关卡"
+    ).strip()
+    return [
+        ("前置", "术师阿米娅达到精英阶段 2"),
+        ("关卡", stage_text),
+    ]
+
+
 def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Image]:
     elite_rows = [
         (lab, op.elite_materials.get(k) or [])
@@ -1586,11 +1599,39 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
         if op.elite_materials.get(k)
     ]
     skill_cols = [s for s in op.skills if s.mastery_materials]
-    if not elite_rows and not skill_cols:
+    is_class_change = bool(not elite_rows and getattr(op, "is_class_change", False))
+    if not elite_rows and not skill_cols and not is_class_change:
         return None
 
     accent = _accent_for(op)
     inner = width - CARD_PAD * 2
+
+    # 极端情况：仅升变态且无技能专精消耗，单栏紧凑展示升变解锁条件
+    if not skill_cols and is_class_change:
+        items = _class_change_unlock_items(op)
+        ft_val = T.fonts().medium(13)
+        fb = T.fonts().bold(11)
+        half = (inner - 16) // 2
+        row_lines = [wrap_plain(val, ft_val, half - 76) or [val] for _tag, val in items]
+        box_h = max(46, max(len(ls) for ls in row_lines) * 20 + 24)
+        total_h = CARD_PAD + 36 + box_h + CARD_PAD
+        img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
+        y = CARD_PAD
+        y += _card_header(d, CARD_PAD, y, "养成材料", accent, "升变解锁条件")
+        badge_colors = (accent, T.BLUE)
+        for idx, ((tag, _val), lines) in enumerate(zip(items, row_lines, strict=True)):
+            bx = CARD_PAD + idx * (half + 16)
+            d.rounded_rectangle((bx, y, bx + half, y + box_h), radius=10, fill=SUB_BG, outline=CARD_BORDER, width=1)
+            badge_y = y + (box_h - 22) // 2
+            d.rounded_rectangle((bx + 12, badge_y, bx + 54, badge_y + 22), radius=6, fill=badge_colors[idx % len(badge_colors)])
+            d.text((bx + 33, badge_y + 11), tag, font=fb, fill=(255, 255, 255), anchor="mm")
+            text_h = len(lines) * 20
+            ty = y + (box_h - text_h) // 2
+            for li, line in enumerate(lines):
+                d.text((bx + 64, ty + li * 20 + 10), line, font=ft_val, fill=T.TEXT_STRONG, anchor="lm")
+        return img
 
     # 无技能专精消耗（如 3★ 干员仅精一，或仅精一+精二）：横向排布消除右侧大片留白
     if not skill_cols:
@@ -1634,9 +1675,26 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
             h_sum += max(48, rows * 50 + 2)
         return h_sum
 
-    elite_h = len(elite_rows) * 58 + 26 if elite_rows else 0
+    cc_items: List[Tuple[str, List[str]]] = []
+    cc_lh = 20
+    cc_box_h = 0
+    if is_class_change:
+        f_cc_val = T.fonts().medium(13)
+        cc_text_w = left_w - 28 - 42 - 12
+        for tag, val in _class_change_unlock_items(op):
+            lines = wrap_plain(val, f_cc_val, cc_text_w) or [val]
+            cc_items.append((tag, lines))
+        rows_h = sum(max(24, len(ls) * cc_lh + 4) for _tag, ls in cc_items)
+        cc_box_h = 28 + rows_h + max(0, len(cc_items) - 1) * 18
+
+    has_left_panel = bool(elite_rows or is_class_change)
+    left_h = (
+        len(elite_rows) * 58 + 26
+        if elite_rows
+        else (26 + cc_box_h if is_class_change else 0)
+    )
     skill_h = max((_skill_col_h(s) for s in skill_cols), default=60)
-    body_h = max(elite_h, skill_h, 60)
+    body_h = max(left_h, skill_h, 60)
     total_h = min(_MAX_SUBCARD_H, max(60, CARD_PAD + 36 + body_h + CARD_PAD))
 
     img = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
@@ -1644,18 +1702,52 @@ def _render_materials_card(op, width: int, assets: Assets) -> Optional[Image.Ima
     d.rounded_rectangle((0, 0, width - 1, total_h - 1), radius=CARD_RADIUS, fill=CARD_BG, outline=CARD_BORDER, width=1)
 
     y = CARD_PAD
-    y += _card_header(d, CARD_PAD, y, "养成材料", accent, "精英化与技能专精消耗")
+    header_sub = "升变解锁条件与技能专精消耗" if is_class_change else "精英化与技能专精消耗"
+    y += _card_header(d, CARD_PAD, y, "养成材料", accent, header_sub)
 
     if elite_rows:
-        ey = y + max(0, (body_h - elite_h) // 2)
+        ey = y + max(0, (body_h - left_h) // 2)
         d.text((CARD_PAD, ey), "精英化", font=T.fonts().bold(14), fill=T.TEXT_DIM, anchor="la")
         ey += 24
         for lab, mats in elite_rows:
             d.text((CARD_PAD, ey + 22), lab, font=T.fonts().medium(13), fill=T.TEXT_FAINT, anchor="lm")
             _draw_mat_icons(img, d, CARD_PAD + 44, ey, [(m.name, m.qty) for m in mats], assets, size=46, gap=7, per_row=6)
             ey += 58
+    elif is_class_change:
+        ey = y + max(0, (body_h - left_h) // 2)
+        d.text((CARD_PAD, ey), "升变解锁条件", font=T.fonts().bold(14), fill=T.TEXT_DIM, anchor="la")
+        ey += 26
+        d.rounded_rectangle(
+            (CARD_PAD, ey, CARD_PAD + left_w, ey + cc_box_h),
+            radius=10,
+            fill=SUB_BG,
+            outline=CARD_BORDER,
+            width=1,
+        )
+        f_cc_tag = T.fonts().bold(11)
+        f_cc_val = T.fonts().medium(13)
+        badge_colors = (accent, T.BLUE)
+        cy = ey + 14
+        for idx, (tag, lines) in enumerate(cc_items):
+            row_h = max(24, len(lines) * cc_lh + 4)
+            badge_y = cy + (row_h - 22) // 2
+            d.rounded_rectangle(
+                (CARD_PAD + 14, badge_y, CARD_PAD + 56, badge_y + 22),
+                radius=6,
+                fill=badge_colors[idx % len(badge_colors)],
+            )
+            d.text((CARD_PAD + 35, badge_y + 11), tag, font=f_cc_tag, fill=(255, 255, 255), anchor="mm")
+            text_h = len(lines) * cc_lh
+            ty = cy + (row_h - text_h) // 2
+            for li, line in enumerate(lines):
+                d.text((CARD_PAD + 68, ty + li * cc_lh + cc_lh / 2), line, font=f_cc_val, fill=T.TEXT_STRONG, anchor="lm")
+            cy += row_h
+            if idx < len(cc_items) - 1:
+                div_y = cy + 9
+                d.line((CARD_PAD + 14, div_y, CARD_PAD + left_w - 14, div_y), fill=T.DIVIDER, width=1)
+                cy += 18
 
-    if elite_rows:
+    if has_left_panel:
         d.line((right_x - 10, y + 4, right_x - 10, total_h - CARD_PAD), fill=T.DIVIDER, width=1)
     else:
         right_x = CARD_PAD

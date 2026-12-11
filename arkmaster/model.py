@@ -110,6 +110,8 @@ class Operator:
     team: str = ""
     obtain: str = ""
     obtain_time: str = ""
+    obtain_detail: str = ""
+    is_class_change: bool = False
     redeploy: str = ""
     cost: str = ""
     block: str = ""
@@ -156,6 +158,7 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
 
     # ---- 干员信息 CharinfoV2 ----
     found_charinfo = False
+    has_class_change_flag = False
     for _name, body, _s, _e in wt.find_templates(src, {"CharinfoV2", "干员信息"}):
         found_charinfo = True
         _n, p, _pos = wt.parse_template(body)
@@ -163,6 +166,7 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
         op.name_en = wt.strip_markup(p.get("干员外文名", ""))
         op.name_jp = wt.strip_markup(p.get("干员名jp", ""))
         op.char_id = wt.strip_markup(p.get("干员id", ""))
+        has_class_change_flag = bool(wt.strip_markup(p.get("升变", "")))
         op.rarity = max(0, min(5, wt.parse_int(p.get("稀有度", "5"), 5)))
         op.profession = wt.strip_markup(p.get("职业", ""))
         op.branch = wt.strip_markup(p.get("分支", ""))
@@ -185,6 +189,8 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
         _n, p, _pos = wt.parse_template(body)
         op.obtain = wt.strip_markup(p.get("获得方式", ""))
         op.obtain_time = wt.strip_markup(p.get("上线时间", ""))
+        raw_override = re.sub(r"\s+", " ", wt.strip_markup(p.get("覆盖", ""))).strip()
+        op.obtain_detail = re.sub(r"([\u4e00-\u9fff])([A-Za-z0-9])", r"\1 \2", raw_override)
         break
 
     # ---- 属性 ----
@@ -290,6 +296,10 @@ def parse_operator(wikitext: str, page_name: str = "") -> Operator:
             if p.get(key):
                 op.elite_materials[key] = [Material(n, q) for n, q in wt.parse_materials(p[key])]
         break
+
+    # 阿米娅升变形态（近卫 / 医疗等）：带 {{异格干员/升变}} 且无独立精英化材料（术师本体含精一/精二材料不受影响）
+    has_class_change_tpl = bool(wt.find_templates(src, {"异格干员/升变"}))
+    op.is_class_change = bool((has_class_change_tpl or has_class_change_flag) and not op.elite_materials)
 
     for _name, body, _s, _e in wt.find_templates(src, {"技能升级材料"}):
         _n, p, _pos = wt.parse_template(body)

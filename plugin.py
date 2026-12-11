@@ -88,7 +88,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.11"
+CONFIG_VERSION = "2.6.12"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -106,13 +106,23 @@ _SESSION_RE = re.compile(
 _GROUP_CHATS = {"group", "guild", "channel", "discuss"}
 # 常见干员简称：不算整齐的名字也常被拿来提问
 _SHORT_NAMES = ("小羊", "桃子", "狗子", "老玛", "银老板", "陈sir", "黑丝羊")
-# 自然语言触发大卡片必须带「明确查询数值或卡片」的强意图（宁可少发，绝不多发）。
-# 宽泛的「怎么样」「强不强」「介绍一下」「帮我看看」一律不触发，交还宿主。
-_INTENT_DATA_WORDS = (
-    "数值", "面板", "属性", "白值", "数据卡", "干员卡", "敌人卡", "卡片", "资料卡",
+# 自然语言触发大卡片及细分卡片必须带「明确查询数值或卡片」的强意图（宁可少发，绝不多发）。
+# 宽泛的「怎么样」「强不强」「是什么」「介绍一下」「帮我看看」一律不触发，交还宿主。
+_INTENT_CORE_DATA_WORDS = (
+    "数值", "面板", "属性", "白值", "数据卡", "卡片", "资料卡",
     "满级属性", "满级面板", "信赖加成", "精英化材料", "专精材料", "练度材料",
     "攻击间隔", "阻挡数", "部署费用", "再部署", "生命上限", "法抗",
-    "基建技能", "后勤技能",
+)
+_INTENT_DATA_WORDS = _INTENT_CORE_DATA_WORDS + (
+    "干员卡", "敌人卡", "基建技能", "后勤技能",
+)
+_INTENT_SKILL_WORDS = (
+    "技能卡", "技能数据", "技能数值", "技能面板",
+    "专精数值", "专三数值", "技力消耗", "初始技力",
+)
+_INTENT_MODULE_WORDS = (
+    "模组卡", "模组数据", "模组数值", "模组面板", "模组属性",
+    "模组材料", "模组任务", "升级材料", "解锁任务",
 )
 # 敌人卡片专用机制触发词（例如「爱国者的机制是什么」「霜星机制」「塔露拉抗性」）
 _INTENT_ENEMY_MECHANIC_WORDS = (
@@ -148,11 +158,6 @@ _SKILL_SLOT_RE = re.compile(r"(?:第?\s*([123一二三])\s*技能|技能\s*([123
 _MODULE_SEL_RE = re.compile(
     r"(?:([123一二三])\s*模(?:组|(?![式型拟板样糊仿块具]))|(?<![A-Za-z0-9])(特限|alpha|delta|Δ|δ|α|[xXyYdDaA])\s*模(?:组|(?![式型拟板样糊仿块具]))|(模组))"
 )
-# 明确的技能/模组查询词（用于直接问技能名/模组名，例如「爆裂黎明是什么」「爆裂黎明数值」）
-_SPECIFIC_QUERY_WORDS = (
-    "是什么", "啥效果", "什么效果", "效果", "数值", "数据", "专三", "专精",
-    "技力", "消耗", "持续", "查一下", "查下", "看看", "看一下", "看下", "卡片",
-)
 # 从整句里抠干员名时要去掉的语气/动词（长的排前面，避免「看看」被拆成「看」）
 _NAME_NOISE = (
     "帮我看看", "帮我看", "我想知道", "请问一下", "请问", "麻烦", "看一下", "看下", "看看",
@@ -175,6 +180,22 @@ def _has_data_intent(text: str) -> bool:
     """是否明确表达了「查干员数值/面板/卡片」意图（严格模式：宁可少发，不要多发）。"""
     raw = str(text or "")
     return any(word in raw for word in _INTENT_DATA_WORDS)
+
+
+def _has_skill_intent(text: str) -> bool:
+    """是否明确表达了「查技能数值/专精材料/技能卡」的强意图（对齐干员卡严格标准）。"""
+    raw = str(text or "")
+    return any(word in raw for word in _INTENT_CORE_DATA_WORDS) or any(
+        word in raw for word in _INTENT_SKILL_WORDS
+    )
+
+
+def _has_module_intent(text: str) -> bool:
+    """是否明确表达了「查模组数值/属性/材料/模组卡」的强意图（对齐干员卡严格标准）。"""
+    raw = str(text or "")
+    return any(word in raw for word in _INTENT_CORE_DATA_WORDS) or any(
+        word in raw for word in _INTENT_MODULE_WORDS
+    )
 
 
 def _contains_name(raw: str, name: str) -> bool:
@@ -4597,7 +4618,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             "",
             "▸ 免前缀直发触发",
             "  · 直接发送「公开招募」游戏截图，自动识别标签并计算高星保底组合",
-            "  · 聊天直问「逻各斯面板」「令y模」「奎隆机制」「去哪里刷糖」自动出卡",
+            "  · 聊天直问「逻各斯面板」「令y模数值」「奎隆机制」「去哪里刷糖」自动出卡",
             "",
             "▸ 运行与管理",
             f"  {prefix} 状态  查看会话权限与服务自检 ｜ {prefix} 帮助  展开本指南",
@@ -4831,70 +4852,51 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return "", False
 
     def _parse_skill_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
-        """识别技能查询：如「逻各斯2技能是什么」「银灰s3」「爆裂黎明」「爆裂黎明是什么」。"""
+        """识别技能查询（自然语言对齐干员卡强意图规则；前缀指令 ``allow_bare=True`` 允许快捷写法与裸技能名）。"""
+        if not allow_bare and not _has_skill_intent(raw):
+            return None
         if not self._op_names:
             self._maybe_cache_names_sync()
-        # 1) 已知干员名 + 技能序号（1/2/3技能、s1/s2/s3）
+        # 1) 已知干员名 + 技能序号（1/2/3技能、s1/s2/s3）或笼统「技能」（排除基建/后勤技能）
         name, known = self._extract_operator_name(raw)
         slot_m = _SKILL_SLOT_RE.search(raw)
         if name and known and slot_m:
             sel = next(g for g in slot_m.groups() if g)
-            # 自然语言必须带问句/查询词，或者整句就是紧凑的「干员名+X技能」
-            compact = len(raw) <= len(name) + 8
-            if allow_bare or compact or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？", "吗", "呢")):
-                return {"op": name, "selector": sel, "quiet": True}
-        # 1b) 已知干员名 + 笼统问「技能」（如「逻各斯的技能是什么」「逻各斯技能」）→ 展示全部技能
+            return {"op": name, "selector": sel, "quiet": True}
         if name and known and "技能" in raw and not any(w in raw for w in ("基建技能", "后勤技能")):
-            exact_bare = raw in (f"{name}技能", f"{name}的技能")
-            if allow_bare or exact_bare or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？")):
-                return {"op": name, "selector": "", "quiet": True}
-        # 2) 本地已缓存技能名精确/包含命中（例如直接发「爆裂黎明」或「爆裂黎明是什么」）
-        skill_map = self._skill_names
-        best_sk = ""
-        for sk_name in skill_map:
-            if sk_name in raw and len(sk_name) > len(best_sk):
-                best_sk = sk_name
-        if best_sk:
-            if allow_bare or raw == best_sk or len(raw) <= len(best_sk) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
+            return {"op": name, "selector": "", "quiet": True}
+        # 2) 仅带 /ark 前缀时允许通过本地已缓存技能名反查（免前缀自然语言严禁裸技能名触发）
+        if allow_bare and not known:
+            skill_map = self._skill_names
+            best_sk = ""
+            for sk_name in skill_map:
+                if sk_name in raw and len(sk_name) > len(best_sk):
+                    best_sk = sk_name
+            if best_sk and (raw == best_sk or len(raw) <= len(best_sk) + 6):
                 return {"op": skill_map[best_sk], "selector": best_sk, "quiet": True}
-        # 3) 未在本地索引但明确在问某个技能名（如「爆裂黎明技能是什么」「查一下爆裂黎明专三数值」）
-        if (
-            not known
-            and not any(w in raw for w in _INTENT_ENEMY_MECHANIC_WORDS)
-            and any(w in raw for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果"))
-        ):
-            cleaned = raw
-            for w in ("技能是什么", "是什么技能", "技能数值", "技能效果", "专三数值", "专三效果", "是什么", "技能", "数值", "效果", "专三", "查一下", "看看", "的"):
-                cleaned = cleaned.replace(w, "")
-            cleaned = re.sub(r"[\s，。！？、,.!?：:；;\"'“”‘’()（）【】\[\]]+", "", cleaned)
-            if 2 <= len(cleaned) <= 10:
-                return {"op": "", "selector": cleaned, "quiet": True}
         return None
 
     def _parse_module_natural(self, raw: str, *, allow_bare: bool = False) -> Optional[Dict[str, Any]]:
-        """识别模组查询：如「逻各斯y模」「逻各斯2模是什么」「小羊1模」「某某特限模」「语义范式百科」。"""
+        """识别模组查询（自然语言对齐干员卡强意图规则；前缀指令 ``allow_bare=True`` 允许快捷写法与裸模组名）。"""
+        if not allow_bare and not _has_module_intent(raw):
+            return None
         if not self._op_names:
             self._maybe_cache_names_sync()
         # 1) 已知干员名 + 模组定位（1模/2模/x模/y模/Δ模/特限模/模组）
         name, known = self._extract_operator_name(raw)
         mod_m = _MODULE_SEL_RE.search(raw)
         if name and known and mod_m:
-            g1, g2, g3 = mod_m.groups()
+            g1, g2, _g3 = mod_m.groups()
             sel = g1 or g2 or ""
-            # 如果只说了「模组」未指定哪一个，需要有明确查询意图或精准句「干员名(的)模组」才触发
-            if not sel and not allow_bare:
-                exact_bare = raw in (f"{name}模组", f"{name}的模组")
-                if not (exact_bare or any(w in raw for w in _SPECIFIC_QUERY_WORDS) or any(m in raw for m in ("?", "？"))):
-                    return None
             return {"op": name, "selector": sel, "quiet": True}
-        # 2) 本地已缓存模组名命中（如直接发「语义范式百科」「来自河谷的笔盒」）
-        module_map = self._module_names
-        best_mod = ""
-        for mod_name in module_map:
-            if mod_name in raw and len(mod_name) > len(best_mod):
-                best_mod = mod_name
-        if best_mod:
-            if allow_bare or raw == best_mod or len(raw) <= len(best_mod) + 6 or any(w in raw for w in _SPECIFIC_QUERY_WORDS):
+        # 2) 仅带 /ark 前缀时允许通过本地已缓存模组名反查（免前缀自然语言严禁裸模组名触发）
+        if allow_bare and not known:
+            module_map = self._module_names
+            best_mod = ""
+            for mod_name in module_map:
+                if mod_name in raw and len(mod_name) > len(best_mod):
+                    best_mod = mod_name
+            if best_mod and (raw == best_mod or len(raw) <= len(best_mod) + 6):
                 return {"op": module_map[best_mod], "selector": best_mod, "quiet": True}
         return None
 
@@ -4960,10 +4962,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
         严格原则（宁可少发，不要多发）：
         - 干员大卡：必须同时命中已知干员名 + 明确数值/面板/卡片词；
-        - 技能卡 / 模组卡：明确指向某技能或某模组时触发；
+        - 技能卡 / 模组卡：同干员卡严格校验，必须命中已知干员名 + 技能/模组定位 + 明确数值/卡片词；
         - 敌人卡：必须同时命中已知敌人名 + 明确数值/面板/卡片词或「机制」触发词；
         - 材料刷取：必须命中已知材料名（或近似纠错），绝不把「今天掉率感人」当成材料报错；
-        - 光提干员名/敌人名或泛泛闲聊（「爱国者好帅」「逻各斯怎么样」）一律静默。
+        - 光提干员名/技能名/模组名/敌人名或泛泛闲聊（「孩子们」「令y模」「爱国者好帅」「逻各斯怎么样」）一律静默。
         """
         raw = str(text or "").strip()
         if len(raw) < 2 or len(raw) > 300:

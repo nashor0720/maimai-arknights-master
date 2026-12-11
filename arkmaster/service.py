@@ -440,6 +440,9 @@ class ArkService:
                 lines.append("  " + top.desc)
         for module in op.modules:
             lines.append(f"模组「{module.name}」（{module.type_label or ''}）：{module.trait or ''}")
+        if getattr(op, "is_class_change", False):
+            unlock_stage = (getattr(op, "obtain_detail", "") or op.obtain or "推进对应主线关卡").strip()
+            lines.append(f"升变解锁条件：术师阿米娅达到精英阶段 2；{unlock_stage}")
         return "\n".join(lines)
 
     def operator_with_summary(self, query: str) -> Tuple[Any, str]:

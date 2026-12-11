@@ -1349,11 +1349,13 @@ async def test_single_char_and_followup_suppression(p) -> None:
         p._item_names_1char.update({"糖", "碳"})
         p._item_names.update({"糖组", "代糖", "碳素"})
 
-        # 1. 单字干员自然语言识别（直击钩子并 abort，绝不漏进大模型）
+        # 1. 单字干员自然语言识别（直击钩子并 abort，绝不漏进大模型；技能/模组同样校验强查卡意图）
         assert p._parse_natural("芬数值") == ("operator", {"name": "芬", "quiet": True})
         assert p._parse_natural("看看黍的面板") == ("operator", {"name": "黍", "quiet": True})
-        assert p._parse_natural("令y模") == ("module", {"op": "令", "selector": "y", "quiet": True})
-        assert p._parse_natural("黍3技能是什么") == ("skill", {"op": "黍", "selector": "3", "quiet": True})
+        assert p._parse_natural("令y模") is None
+        assert p._parse_natural("黍3技能是什么") is None
+        assert p._parse_natural("令y模数值") == ("module", {"op": "令", "selector": "y", "quiet": True})
+        assert p._parse_natural("黍3技能面板") == ("skill", {"op": "黍", "selector": "3", "quiet": True})
         assert p._parse_natural("W数值") == ("operator", {"name": "W", "quiet": True})
 
         # 2. 单字干员在日常复合词里绝不误触
@@ -4259,11 +4261,13 @@ async def test_v2610_round2_audit_regressions(p: ArknightsMasterPlugin) -> None:
             assert p._fuzzy_item_name("半自动溶剂" + "很长" * 40) == "", "超 64 字文本应跳过滑窗模糊匹配"
             assert p._fuzzy_item_name("半自动溶剂怎么刷") == "半自然溶剂"
             assert p._fuzzy_item_name("半自动溶剂怎么刷") == "半自然溶剂"
-            # PL-02: 裸 "是什么" 不再误触技能查询，显式 "技能是什么" 或已缓存技能名仍命中
+            # PL-02 + 触发收紧: 自然语言全面对齐干员卡强意图，禁止无干员名的裸技能名/「是什么」误触；/ark 前缀仍支持直查
             assert p._parse_natural("今天这个是什么？") is None
             assert p._parse_natural("红豆面包是什么") is None
-            assert p._parse_natural("未知神技技能是什么") == ("skill", {"op": "", "selector": "未知神技", "quiet": True})
-            assert p._parse_natural("爆裂黎明是什么") == ("skill", {"op": "逻各斯", "selector": "爆裂黎明", "quiet": True})
+            assert p._parse_natural("未知神技技能是什么") is None
+            assert p._parse_natural("爆裂黎明是什么") is None
+            assert p._parse_command("技能 爆裂黎明") == ("skill", {"op": "", "selector": "爆裂黎明"})
+            assert p._parse_command("爆裂黎明") == ("skill", {"op": "逻各斯", "selector": "爆裂黎明"})
         finally:
             p._item_names = saved_items
             p._skill_names = saved_skills
@@ -5410,6 +5414,179 @@ def _install_quick_offline_mocks(p) -> None:
     svc.drop_card = _drop_card  # type: ignore[assignment]
 
 
+async def test_amiya_class_change_and_trigger_tighten(p) -> None:
+    """回归验证：阿米娅升变态底部升变解锁条件渲染 + 技能/模组自然语言触发全面对齐干员卡严格标准。"""
+    from arkmaster.model import parse_operator
+    from arkmaster.render import Assets, CARD_BG, CARD_PAD, INNER_W, _render_materials_card
+    from arkmaster.service import ArkService
+
+    # 1) 阿米娅升变态（近卫 / 医疗）与术师本体的解析、纯文本摘要和底部材料区渲染
+    wt_guard = """
+{{异格干员/升变}}
+{{CharinfoV2
+|干员名=阿米娅(近卫)
+|干员外文名=Amiya
+|干员id=char_1001_amiya2
+|升变=1
+|稀有度=4
+|职业=近卫
+|分支=术战者
+|位置=近战位
+}}
+{{干员获得方式
+|获得方式=主线剧情
+|上线时间=2020-11-01 16:00
+|覆盖=通关主线关卡[[JT8-2|{{color|orange|JT8-2}}]]
+}}
+{{技能|技能名=影霄·奔夜|技能7描述=攻击力+50%}}
+{{技能|技能名=影霄·绝影|技能7描述=斩击}}
+{{技能升级材料
+|一8={{材料消耗|技巧概要·卷3|4}}{{材料消耗|扭转醇|3}}|一9={{材料消耗|技巧概要·卷3|6}}{{材料消耗|异铁块|3}}|一10={{材料消耗|技巧概要·卷3|10}}{{材料消耗|双极纳米片|4}}
+|二8={{材料消耗|技巧概要·卷3|4}}{{材料消耗|糖聚块|3}}|二9={{材料消耗|技巧概要·卷3|6}}{{材料消耗|五水研磨石|3}}|二10={{材料消耗|技巧概要·卷3|10}}{{材料消耗|聚合剂|4}}
+}}
+"""
+    wt_medic = """
+{{异格干员/升变}}
+{{CharinfoV2
+|干员名=阿米娅(医疗)
+|干员外文名=Amiya
+|干员id=char_1037_amiya3
+|稀有度=4
+|职业=医疗
+|分支=咒愈师
+|位置=远程位
+}}
+{{干员获得方式
+|获得方式=主线剧情
+|上线时间=2024-05-01 16:00
+|覆盖=通关主线关卡[[14-22|{{color|orange|14-22}}]]
+}}
+{{技能|技能名=哀恸共情|技能7描述=攻速+60%}}
+{{技能|技能名=慈悲愿景|技能7描述=治疗}}
+{{技能升级材料
+|一8={{材料消耗|技巧概要·卷3|4}}{{材料消耗|扭转醇|3}}|一9={{材料消耗|技巧概要·卷3|6}}{{材料消耗|异铁块|3}}|一10={{材料消耗|技巧概要·卷3|10}}{{材料消耗|双极纳米片|4}}
+|二8={{材料消耗|技巧概要·卷3|4}}{{材料消耗|糖聚块|3}}|二9={{材料消耗|技巧概要·卷3|6}}{{材料消耗|五水研磨石|3}}|二10={{材料消耗|技巧概要·卷3|10}}{{材料消耗|聚合剂|4}}
+}}
+"""
+    wt_caster = """
+{{异格干员/升变}}
+{{CharinfoV2
+|干员名=阿米娅
+|干员外文名=Amiya
+|干员id=char_002_amiya
+|稀有度=4
+|职业=术师
+|分支=中坚术师
+|位置=远程位
+}}
+{{干员获得方式|获得方式=主线剧情}}
+{{精英化材料|精1={{材料消耗|龙门币|2w}}{{材料消耗|术师芯片|3}}|精2={{材料消耗|龙门币|12w}}{{材料消耗|术师双芯片|3}}}}
+{{技能|技能名=战术咏唱·γ型|技能7描述=攻速提升}}
+{{技能升级材料|一8={{材料消耗|技巧概要·卷3|4}}}}
+"""
+    op_guard = parse_operator(wt_guard, "阿米娅(近卫)")
+    op_medic = parse_operator(wt_medic, "阿米娅(医疗)")
+    op_caster = parse_operator(wt_caster, "阿米娅")
+
+    assert op_guard.is_class_change is True and op_guard.obtain_detail == "通关主线关卡 JT8-2", op_guard
+    assert op_medic.is_class_change is True and op_medic.obtain_detail == "通关主线关卡 14-22", op_medic
+    assert op_caster.is_class_change is False and bool(op_caster.elite_materials), op_caster
+    assert all(s.mastery_materials for s in op_guard.skills) and all(s.mastery_materials for s in op_medic.skills)
+
+    sum_guard = ArkService._format_operator_summary(op_guard)
+    sum_medic = ArkService._format_operator_summary(op_medic)
+    sum_caster = ArkService._format_operator_summary(op_caster)
+    assert "升变解锁条件：术师阿米娅达到精英阶段 2；通关主线关卡 JT8-2" in sum_guard, sum_guard
+    assert "升变解锁条件：术师阿米娅达到精英阶段 2；通关主线关卡 14-22" in sum_medic, sum_medic
+    assert "升变解锁条件" not in sum_caster, sum_caster
+
+    for op_cc in (op_guard, op_medic):
+        card = _render_materials_card(op_cc, INNER_W, Assets())
+        assert card is not None and card.width == INNER_W and card.height >= 200
+        # 校验左侧升变解锁区（x in [CARD_PAD+10, CARD_PAD+330]）存在显著非卡片背景像素（已渲染徽章与文案，而非大片空白）
+        left_crop = card.crop((CARD_PAD + 10, CARD_PAD + 40, CARD_PAD + 330, card.height - CARD_PAD)).convert("RGB")
+        non_bg = sum(1 for px in left_crop.getdata() if px != CARD_BG)
+        assert non_bg > 15000, f"{op_cc.name} 左侧升变解锁区未正确填充（non_bg={non_bg}）"
+        left_crop.close()
+        card.close()
+    # 同步覆盖「升变态且暂无专精材料」单栏紧凑兜底分支
+    op_cc_no_skill = parse_operator(wt_guard.split("{{技能升级材料")[0], "阿米娅(近卫)")
+    card_compact = _render_materials_card(op_cc_no_skill, INNER_W, Assets())
+    assert card_compact is not None and card_compact.width == INNER_W and card_compact.height >= 100
+    card_compact.close()
+    print("  ✓ 阿米娅近卫/医疗升变解锁条件解析、纯文本摘要与左侧卡片渲染通过（术师本体不受影响）")
+
+    # 2) 技能卡 / 模组卡自然语言触发防误触与正例回归
+    saved_ops = set(p._op_names)
+    saved_op1 = set(p._op_names_1char)
+    saved_sk = dict(p._skill_names)
+    saved_mod = dict(p._module_names)
+    try:
+        p._op_names = set(saved_ops) | {"铃兰", "逻各斯", "艾雅法拉", "空弦"}
+        p._op_names_1char = set(saved_op1) | {"令", "黍", "W", "w"}
+        p._skill_names = {**saved_sk, "爆裂黎明": "逻各斯", "火山": "艾雅法拉", "点燃": "艾雅法拉", "手牵手": "电弧"}
+        p._module_names = {**saved_mod, "孩子们": "铃兰", "好时节": "黍", "怀中御守": "铃兰"}
+
+        # 负例：裸模组名/裸技能名、无干员名、无强意图词的短句/闲聊/疑问句全部必须静默
+        for silent_msg in (
+            "孩子们",
+            "孩子们今天吃什么",
+            "看看孩子们",
+            "孩子们的数值",
+            "火山",
+            "火山属性",
+            "点燃效果怎么样",
+            "手牵手一起走",
+            "爆裂黎明",
+            "爆裂黎明是什么",
+            "爆裂黎明数值",
+            "爆裂黎明技能是什么",
+            "好时节",
+            "令y模",
+            "我给令开了y模",
+            "铃兰x模强吗？",
+            "铃兰模组值得开吗？",
+            "铃兰模组",
+            "逻各斯2技能",
+            "逻各斯2技能要专三吗",
+            "逻各斯2技能是什么",
+            "逻各斯技能怎么样？",
+            "逻各斯的技能",
+        ):
+            got = p._parse_natural(silent_msg)
+            assert got is None, f"{silent_msg!r} 不该触发自然语言卡片，实际命中：{got}"
+
+        # 正例：已知干员名 + 技能/模组定位 + 强查卡/数值意图词必须准确分流
+        assert p._parse_natural("铃兰x模数值") == ("module", {"op": "铃兰", "selector": "x", "quiet": True})
+        assert p._parse_natural("看看令y模面板") == ("module", {"op": "令", "selector": "y", "quiet": True})
+        assert p._parse_natural("铃兰模组卡") == ("module", {"op": "铃兰", "selector": "", "quiet": True})
+        assert p._parse_natural("铃兰模组升级材料") == ("module", {"op": "铃兰", "selector": "", "quiet": True})
+        assert p._parse_natural("空弦1模解锁任务") == ("module", {"op": "空弦", "selector": "1", "quiet": True})
+        assert p._parse_natural("逻各斯2技能数值") == ("skill", {"op": "逻各斯", "selector": "2", "quiet": True})
+        assert p._parse_natural("逻各斯技能数据") == ("skill", {"op": "逻各斯", "selector": "", "quiet": True})
+        assert p._parse_natural("逻各斯3技能专精材料") == ("skill", {"op": "逻各斯", "selector": "3", "quiet": True})
+        assert p._parse_natural("黍s3技力消耗") == ("skill", {"op": "黍", "selector": "3", "quiet": True})
+        assert p._parse_natural("铃兰技能卡") == ("skill", {"op": "铃兰", "selector": "", "quiet": True})
+
+        # 干员卡边界不串台
+        assert p._parse_natural("逻各斯基建技能") == ("operator", {"name": "逻各斯", "quiet": True})
+        assert p._parse_natural("逻各斯干员卡") == ("operator", {"name": "逻各斯", "quiet": True})
+
+        # /ark 前缀指令保持完整快捷体验
+        assert p._parse_command("令 y模") == ("module", {"op": "令", "selector": "y"})
+        assert p._parse_command("逻各斯 2技能") == ("skill", {"op": "逻各斯", "selector": "2"})
+        assert p._parse_command("技能 爆裂黎明") == ("skill", {"op": "", "selector": "爆裂黎明"})
+        assert p._parse_command("模组 孩子们") == ("module", {"op": "", "selector": "孩子们"})
+        assert p._parse_command("怀中御守") == ("module", {"op": "铃兰", "selector": "怀中御守"})
+        assert p._parse_command("铃兰") == ("operator", {"name": "铃兰"})
+    finally:
+        p._op_names = saved_ops
+        p._op_names_1char = saved_op1
+        p._skill_names = saved_sk
+        p._module_names = saved_mod
+    print("  ✓ 技能/模组自然语言触发防误触矩阵、正例分流与 /ark 前缀兼容全部通过")
+
+
 async def main(argv) -> int:
     quick = "quick" in argv
     strict = "--strict" in argv
@@ -5445,6 +5622,7 @@ async def main(argv) -> int:
              test_v267_fixlist_regressions, test_v267_round3_audit_regressions,
              test_v2610_audit_regressions, test_v2610_round2_audit_regressions,
              test_bilibili_guide, test_v2610_security_audit_full_fix,
+             test_amiya_class_change_and_trigger_tighten,
              test_recruit_scan_selected, test_webui_calendar_js,
              test_riic_removed, test_broadcast]
     if not quick:
