@@ -638,6 +638,15 @@ class AssetStore(Assets):
             name = name[3:].strip()
         elif low.startswith("file:"):
             name = name[5:].strip()
+        if (
+            not name
+            or len(name) > 200
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or any(ord(ch) < 32 for ch in name)
+        ):
+            return ""
         return name
 
     def poster(

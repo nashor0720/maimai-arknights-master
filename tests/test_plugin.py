@@ -62,7 +62,10 @@ def _reopen_globals() -> None:
     _ark_assets_global.reopen_stores()
 
 
-def make_plugin():
+_TRACKED_SUB_PLUGINS: list = []
+
+
+def make_plugin(*, _is_main: bool = False):
     p = plugin_mod.ArknightsMasterPlugin()
     if _USING_REAL_SDK:
         if getattr(p, "_ctx", None) is None:
@@ -72,6 +75,8 @@ def make_plugin():
     p.config.basic.cache_dir = os.path.join(HERE, "_cache")
     p.config.plugin.enabled = True
     p.config.render.timeout_sec = 90.0
+    if not _is_main:
+        _TRACKED_SUB_PLUGINS.append(p)
     return p
 
 
@@ -1154,9 +1159,12 @@ async def test_broadcast(p) -> None:
         p.config.broadcast.at_hour = 16
         p._announced = {}
 
-        end = time.time() + 6 * 3600  # 6 小时后结束
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        _cn_tz = _tz(_td(hours=8))
+        # 固定为「次日东八区 03:59」结束，确保 end - 6h 恒为当日 21:59（> 16:00），24 小时任意时刻运行均确定性通过
+        end = (_dt.now(_cn_tz).replace(hour=3, minute=59, second=0, microsecond=0) + _td(days=1)).timestamp()
         rows = [{"type": "activity", "name": "测试活动", "left": "剩 6.0 小时",
-                 "end": "11-08 22:00", "end_ts": end,
+                 "end": "11-08 03:59", "end_ts": end,
                  "key": f"activity:测试活动:{int(end)}"}]
         fake = _FakeCalendarSvc(rows=rows)
         p._service = fake  # type: ignore[assignment]
@@ -2162,7 +2170,10 @@ async def test_v267_fixlist_regressions(p) -> None:
         p.config.basic.cache_dir = os.path.join(tmp_b, "cache")
         p.config.broadcast.enabled = True
         p.config.broadcast.group_ids = ["828684887"]
-        end_ts = time.time() + 4 * 3600
+        from datetime import datetime as _dt2, timedelta as _td2, timezone as _tz2
+        _cn_tz2 = _tz2(_td2(hours=8))
+        # 固定为「次日东八区 03:59」结束，确保 end_ts - 4h 恒为当日 23:59（> 16:00），不受测试运行钟点影响
+        end_ts = (_dt2.now(_cn_tz2).replace(hour=3, minute=59, second=0, microsecond=0) + _td2(days=1)).timestamp()
         p._service = _FakeCalendarSvc(rows=[{
             "type": "activity", "name": "对称测试", "left": "剩 4.0 小时",
             "end": "12-04 04:00", "end_ts": end_ts, "key": f"activity:对称测试:{int(end_ts)}",
@@ -5587,11 +5598,302 @@ async def test_amiya_class_change_and_trigger_tighten(p) -> None:
     print("  ✓ 技能/模组自然语言触发防误触矩阵、正例分流与 /ark 前缀兼容全部通过")
 
 
+async def test_v2613_audit_and_recruit_before_process(p) -> None:
+    """回归验证：MaiBot 1.4.10 before_process 公招识图、OBS-1、SEC-1/2/3/5、PERF-1/2/3 与真实离线渲染冒烟（QA-1/QA-2）。"""
+    import arkmaster.net as ark_net
+    import arkmaster.service as ark_svc
+    from arkmaster import theme as _theme
+    from arkmaster.assets import AssetStore
+    from arkmaster.model import parse_enemy, parse_operator
+    from arkmaster.render import (
+        Assets,
+        CARD_BG,
+        render_module_card,
+        render_operator,
+        render_skill_card,
+    )
+
+    # 1) QA-1 & QA-2: 真实离线 PIL 渲染冒烟（不 mock render_*，零联网，覆盖干员卡 / 技能专卡 / 模组专卡）
+    if not _theme.has_cjk_font():
+        raise Skipped("当前环境缺少中文字体，跳过真实 PIL 渲染冒烟")
+    wt_smoke = """
+{{CharinfoV2
+|干员名=铃兰
+|干员外文名=Suzuran
+|干员id=char_358_lisa
+|稀有度=5
+|职业=辅助
+|分支=凝滞师
+|位置=远程位
+|标签=减速 支援 治疗
+|特性=攻击造成法术伤害，并对敌人造成短暂的停顿
+|画师=将
+|中文配音=陈婷婷
+|所属国家=东国
+}}
+{{干员获得方式|获得方式=标准寻访|上线时间=2020-07-09 16:00}}
+{{属性
+|再部署=70s|部署费用=14→16|阻挡数=1|攻击速度=1.9s
+|精英0_满级=50|精英0_满级_生命上限=980|精英0_满级_攻击=360|精英0_满级_防御=90|精英0_满级_法术抗性=15
+|精英1_满级=80|精英1_满级_生命上限=1230|精英1_满级_攻击=460|精英1_满级_防御=110|精英1_满级_法术抗性=20
+|精英2_满级=90|精英2_满级_生命上限=1480|精英2_满级_攻击=561|精英2_满级_防御=128|精英2_满级_法术抗性=25
+|信赖加成_攻击=60
+}}
+{{潜能提升|潜能2=部署费用-1|潜能3=再部署时间-4秒|潜能4=攻击力+25|潜能5=第一天赋效果增强|潜能6=部署费用-1}}
+{{天赋列表3
+|天赋=第一天赋|天赋1=技力光环·辅助|天赋1条件=精英2|天赋1效果=在场时所有【辅助】干员的技力自然回复速度+0.4/秒
+|天赋2=画地为牢|天赋2条件=精英2|天赋2效果=攻击范围内的敌人被停顿后获得20%脆弱，持续至停顿结束
+}}
+{{技能|技能名=全力以赴|技能类型1=自动回复|技能类型2=手动触发|技能7描述=攻击力+60%，攻击速度+20|技能专精3描述=攻击力+80%，攻击速度+30|技能专精3初始=15|技能专精3消耗=25|技能专精3持续=30秒}}
+{{技能|技能名=儿时的舞乐|技能类型1=自动回复|技能类型2=自动触发|技能7描述=攻击力+40%，同时攻击3个目标|技能专精3描述=攻击力+60%，同时攻击3个目标|技能专精3初始=0|技能专精3消耗=70|技能专精3持续=无限}}
+{{技能|技能名=狐火渺然|技能类型1=自动回复|技能类型2=手动触发|技能7描述=停止攻击，攻击范围扩大，每秒回复范围内友方生命|技能专精3描述=停止攻击，攻击范围扩大，使范围内所有敌人停顿并每秒回复范围内友方生命|技能专精3初始=50|技能专精3消耗=70|技能专精3持续=35秒}}
+{{后勤技能|后勤技能1-1=干劲满满|后勤技能1-1房间=加工站|后勤技能1-1阶段=精英0|后勤技能1-1描述=进驻加工站加工任意材料时，副产品产出概率提升40%}}
+{{精英化材料|精1={{材料消耗|龙门币|3w}}{{材料消耗|辅助芯片|5}}|精2={{材料消耗|龙门币|18w}}{{材料消耗|辅助双芯片|4}}}}
+{{技能升级材料
+|一8={{材料消耗|技巧概要·卷3|8}}|一9={{材料消耗|技巧概要·卷3|12}}|一10={{材料消耗|技巧概要·卷3|15}}
+|二8={{材料消耗|技巧概要·卷3|8}}|二9={{材料消耗|技巧概要·卷3|12}}|二10={{材料消耗|技巧概要·卷3|15}}
+|三8={{材料消耗|技巧概要·卷3|8}}|三9={{材料消耗|技巧概要·卷3|12}}|三10={{材料消耗|技巧概要·卷3|15}}
+}}
+== 模组 ==
+=== 怀中御守 ===
+{{模组|名称=怀中御守|类型=DEC-X|特性=攻击造成法术伤害，并对敌人造成短暂的停顿|生命=+80|攻击=+25|生命2=+110|攻击2=+35|生命3=+140|攻击3=+45|天赋2=脆弱效果提升至22%|天赋3=脆弱效果提升至24%|材料消耗={{材料消耗|模组数据块|4}}|材料消耗2={{材料消耗|模组数据块|4}}|材料消耗3={{材料消耗|模组数据块|4}}|任务1=累计造成停顿50次|任务2=3星通关主线关卡}}
+=== 孩子们 ===
+{{模组|名称=孩子们|类型=DEC-Y|特性=部署费用降低|生命=+90|攻击=+20|生命2=+120|攻击2=+30|生命3=+150|攻击3=+40|天赋2=光环+0.45/秒|天赋3=光环+0.5/秒|材料消耗={{材料消耗|模组数据块|4}}|任务1=编入队伍作战5次}}
+"""
+    op_smoke = parse_operator(wt_smoke, "铃兰")
+    for label, im in (
+        ("render_operator", render_operator(op_smoke, assets=Assets())),
+        ("render_skill_card(single)", render_skill_card(op_smoke, skill_index=2, assets=Assets())),
+        ("render_skill_card(all)", render_skill_card(op_smoke, skill_index=None, assets=Assets())),
+        ("render_module_card(single)", render_module_card(op_smoke, module_index=0, assets=Assets())),
+        ("render_module_card(all)", render_module_card(op_smoke, module_index=None, assets=Assets())),
+    ):
+        try:
+            assert im.mode == "RGB" and im.width >= 900 and im.height >= 260, (label, im.mode, im.size)
+            raw_rgb = im.tobytes()
+            bg_b = bytes(CARD_BG)
+            non_bg_px = sum(1 for off in range(0, len(raw_rgb), 3) if raw_rgb[off : off + 3] != bg_b)
+            assert non_bg_px > im.width * im.height * 0.25, f"{label} 渲染有效像素过低"
+        finally:
+            im.close()
+    print("  ✓ [QA-1/QA-2] 真实离线 PIL 渲染冒烟（operator / skill single+all / module single+all）全部通过")
+
+    # 2) MaiBot 1.4.10 chat.receive.before_process 公招识图适配 + 去重 + SEC-2 解码前限频
+    from PIL import Image as _PILImage
+    import io as _io
+
+    pb = make_plugin()
+    pb.config.basic.scan_recruit_image = True
+    pb.config.delay.send_delay_seconds = 0.0
+    pb.config.access.mode = "off"
+    tiny_png_buf = _io.BytesIO()
+    _PILImage.new("RGB", (64, 64), (245, 245, 245)).save(tiny_png_buf, format="PNG")
+    tiny_png_b64 = base64.b64encode(tiny_png_buf.getvalue()).decode("ascii")
+
+    # 2a) 普通图经 before_process 返回 None 并标记 message_id，后续 after_process 绝不重复解码
+    extract_calls = [0]
+    orig_extract = pb._extract_images
+
+    def _counting_extract(message_obj):
+        extract_calls[0] += 1
+        return orig_extract(message_obj)
+
+    pb._extract_images = _counting_extract  # type: ignore[assignment]
+    normal_msg = {
+        "message_id": "msg-norm-img-1",
+        "session_id": "sess-bp-1",
+        "processed_plain_text": "",
+        "message_info": {"user_info": {"user_id": "20001"}},
+        "raw_message": [{"type": "image", "binary_data_base64": tiny_png_b64}],
+    }
+    res_bp_norm = await pb.handle_recruit_before_process(message=normal_msg)
+    assert res_bp_norm is None and extract_calls[0] == 1, (res_bp_norm, extract_calls)
+    res_ap_norm = await pb.handle_command(message=normal_msg)
+    assert res_ap_norm is None and extract_calls[0] == 1, f"after_process 对已扫普通图重复解码：{extract_calls}"
+
+    # 2b) 公招截图经 before_process 命中出图并 _ABORT（不依赖 after_process 的 binary_data_base64）
+    fixture_png = Path(HERE).parent / "tools" / "fixtures" / "recruit_sample.png"
+    assert fixture_png.is_file(), f"缺少公招夹具：{fixture_png}"
+    rec_b64 = base64.b64encode(fixture_png.read_bytes()).decode("ascii")
+    pb.svc.recruit_scan_card = lambda _raw, _mw=0: (tiny_png_buf.getvalue(), "识别到 5 个标签，模拟公招卡")  # type: ignore[assignment]
+    rec_msg = {
+        "message_id": "msg-rec-img-1",
+        "session_id": "sess-bp-2",
+        "processed_plain_text": "",
+        "message_info": {"user_info": {"user_id": "20002"}},
+        "raw_message": [{"type": "image", "binary_data_base64": rec_b64}],
+    }
+    res_bp_rec = await pb.handle_recruit_before_process(message=rec_msg)
+    assert isinstance(res_bp_rec, dict) and res_bp_rec.get("action") == "abort", res_bp_rec
+    assert pb.ctx.send.images and pb.ctx.send.texts, "before_process 未发送公招结果图与摘要"
+
+    # 2c) SEC-2: 单用户限频耗尽后，连 base64 解码（_extract_images）都不允许进入线程池
+    extract_calls[0] = 0
+    pb._recruit_rate["20003"] = [time.monotonic()] * pb._RECRUIT_RATE_MAX
+    spam_msg = {
+        "message_id": "msg-spam-img-1",
+        "session_id": "sess-bp-3",
+        "processed_plain_text": "",
+        "message_info": {"user_info": {"user_id": "20003"}},
+        "raw_message": [{"type": "image", "binary_data_base64": rec_b64}],
+    }
+    res_spam = await pb.handle_recruit_before_process(message=spam_msg)
+    assert res_spam is None and extract_calls[0] == 0, f"超频用户仍触发了解码：{extract_calls}"
+    print("  ✓ [before_process + SEC-2] MaiBot 1.4.10 公招前置拦截、普通图不复扫与解码前限频通过")
+
+    # 3) OBS-1: 环境变量含 NO_PROXY=[::1] 时 _get_http_client() 优雅降级返回 None，不抛 InvalidURL
+    if getattr(ark_net, "_httpx", None) is not None:
+        saved_no_proxy = os.environ.get("NO_PROXY")
+        ark_net.close_http_pool()
+        ark_net.reopen_http_pool()
+        try:
+            os.environ["NO_PROXY"] = "localhost,127.0.0.1,[::1]"
+            cli_bad = ark_net._get_http_client()
+            assert cli_bad is None and ark_net._HTTPX_INIT_FAILED is True, (cli_bad, ark_net._HTTPX_INIT_FAILED)
+        finally:
+            if saved_no_proxy is None:
+                os.environ.pop("NO_PROXY", None)
+            else:
+                os.environ["NO_PROXY"] = saved_no_proxy
+            ark_net.reopen_http_pool()
+        assert ark_net._HTTPX_INIT_FAILED is False
+        print("  ✓ [OBS-1] NO_PROXY=[::1] 时 httpx 初始化失败自动降级 urllib，不再误吞为网络抖动")
+
+    # 4) SEC-1 / SEC-3 / SEC-5
+    ps = make_plugin()
+    ps.config.access.mode = "whitelist"
+    ps.config.access.group_whitelist = ["726536549"]
+    ps.config.permission.admin_users = ["2363561268"]
+    ps._session_ctx["sess-non-wl"] = {"is_group": True, "chat_id": "999999999", "ts": time.time()}
+    ps._session_ctx["sess-wl"] = {"is_group": True, "chat_id": "726536549", "ts": time.time()}
+    ps._known_sessions["999999999"] = "md5-known-non-wl"
+    # 4a) SEC-1: 非白名单群伪造管理员 user_id 或白名单 group_id 均被拦截；白名单群正常放行
+    assert ps._tool_block("arknights_operator_values", {"stream_id": "sess-non-wl", "user_id": "2363561268"}) is not None
+    assert ps._tool_block("arknights_operator_values", {"stream_id": "sess-non-wl", "group_id": "726536549"}) is not None
+    assert ps._tool_block("arknights_operator_values", {"stream_id": "md5-known-non-wl", "group_id": "726536549"}) is not None
+    assert ps._tool_block("arknights_operator_values", {"stream_id": "sess-wl", "user_id": "10001"}) is None
+    # 4b) SEC-3: LLM 人设输出过滤 CQ 码
+    assert ps._validate_persona_output("[CQ:at,qq=all] 活动要结束了") == ""
+    assert ps._validate_persona_output("&#91;CQ:image,file=x&#93; 提醒") == ""
+    assert ps._validate_persona_output("博士，活动明天凌晨四点结束，记得清体力哦。") != ""
+    # 4c) SEC-5: AssetStore._normalize_filename 自拦路径穿越与控制字符
+    for bad_fn in ("../secret.png", "a/b.png", "a\\b.png", "文件:../x.png", "ok\x00.png", "x" * 201):
+        assert AssetStore._normalize_filename(bad_fn) == "", f"{bad_fn!r} 应被拒绝"
+    assert AssetStore._normalize_filename("文件:活动预告.png") == "活动预告.png"
+    print("  ✓ [SEC-1/SEC-3/SEC-5] @Tool 防伪造提权、人设 CQ 码过滤与资产文件名穿越拦截通过")
+
+    # 5) PERF-2: 纯内存有界成品卡片 LRU 缓存（命中复用、改数据失效、超限淘汰、close 清空）
+    tmp_cache = tempfile.mkdtemp(prefix="ark_card_cache_")
+    svc_c = ark_svc.ArkService(ark_svc.ServiceConfig(cache_dir=tmp_cache))
+    orig_ren_op = ark_svc.render_operator
+    orig_ren_sk = ark_svc.render_skill_card
+    orig_ren_md = ark_svc.render_module_card
+    orig_ren_en = ark_svc.render_enemy
+    try:
+        render_hits = {"op": 0, "sk": 0, "md": 0, "en": 0}
+        stub_img = lambda: _PILImage.new("RGB", (64, 64), (30, 35, 45))
+
+        def _fake_op(op, **kw):
+            render_hits["op"] += 1
+            return stub_img()
+
+        def _fake_sk(op, **kw):
+            render_hits["sk"] += 1
+            return stub_img()
+
+        def _fake_md(op, **kw):
+            render_hits["md"] += 1
+            return stub_img()
+
+        def _fake_en(em, **kw):
+            render_hits["en"] += 1
+            return stub_img()
+
+        ark_svc.render_operator = _fake_op  # type: ignore[assignment]
+        ark_svc.render_skill_card = _fake_sk  # type: ignore[assignment]
+        ark_svc.render_module_card = _fake_md  # type: ignore[assignment]
+        ark_svc.render_enemy = _fake_en  # type: ignore[assignment]
+        svc_c.prts.operator = lambda _q: op_smoke  # type: ignore[assignment]
+        em_smoke = parse_enemy(
+            "{{敌人信息/common2|id=enemy_1|名称=爱国者|地位级别=领袖}}{{敌人信息/levelcontent|index=0|最大生命值=45000|攻击力=2000}}",
+            "爱国者",
+        )
+        svc_c.prts.enemy = lambda _q: em_smoke  # type: ignore[assignment]
+
+        b1 = svc_c.render_operator_bytes(op_smoke, max_width=1080)
+        b2 = svc_c.render_operator_bytes(op_smoke, max_width=1080)
+        assert b1 == b2 and render_hits["op"] == 1, render_hits
+        # 数据变动 -> 指纹改变 -> 自动失效重新渲染
+        op_smoke.trait = "修改后的特性"
+        _ = svc_c.render_operator_bytes(op_smoke, max_width=1080)
+        assert render_hits["op"] == 2, render_hits
+
+        s1, _ = svc_c.skill_card("铃兰", "3", max_width=1080)
+        s2, _ = svc_c.skill_card("铃兰", "3", max_width=1080)
+        assert s1 == s2 and render_hits["sk"] == 1, render_hits
+
+        m1, _ = svc_c.module_card("铃兰", "x", max_width=1080)
+        m2, _ = svc_c.module_card("铃兰", "x", max_width=1080)
+        assert m1 == m2 and render_hits["md"] == 1, render_hits
+
+        e1, _ = svc_c.enemy_card("爱国者", max_width=1080)
+        e2, _ = svc_c.enemy_card("爱国者", max_width=1080)
+        assert e1 == e2 and render_hits["en"] == 1, render_hits
+
+        # 容量淘汰与 close 清空
+        for idx in range(svc_c._CARD_CACHE_MAX_ITEMS + 6):
+            svc_c._card_cache_put(f"k:{idx}", b"x" * 1024)
+        assert len(svc_c._card_cache) <= svc_c._CARD_CACHE_MAX_ITEMS
+        svc_c.close()
+        assert len(svc_c._card_cache) == 0 and svc_c._card_cache_bytes == 0
+    finally:
+        ark_svc.render_operator = orig_ren_op  # type: ignore[assignment]
+        ark_svc.render_skill_card = orig_ren_sk  # type: ignore[assignment]
+        ark_svc.render_module_card = orig_ren_md  # type: ignore[assignment]
+        ark_svc.render_enemy = orig_ren_en  # type: ignore[assignment]
+        shutil.rmtree(tmp_cache, ignore_errors=True)
+    print("  ✓ [PERF-2] 纯内存有界成品卡片 LRU 缓存命中、指纹失效、容量淘汰与 close 清空通过")
+
+    # 6) PERF-1 (交互池背压) & PERF-3 (共享 deadline 预算)
+    pp = make_plugin()
+    pp.config.render.send_image = True
+    pp.config.render.text_fallback = True
+    pp._interactive_inflight = pp._MAX_INTERACTIVE_INFLIGHT
+    try:
+        busy_txt, busy_img = await pp._answer("operator", {"name": "铃兰"})
+        assert busy_img is None and "较多" in busy_txt, (busy_txt, busy_img)
+        busy_q_txt, busy_q_img = await pp._answer("operator", {"name": "铃兰", "quiet": True})
+        assert busy_q_txt == "" and busy_q_img is None
+    finally:
+        pp._interactive_inflight = 0
+
+    # PERF-3: 拉取耗尽共享预算后跳过渲染直接回退纯文本，不再叠加第二个完整 timeout_sec
+    pp.config.render.timeout_sec = 5.0
+    render_called = [0]
+
+    class _SlowFetchSvc:
+        def operator_with_summary(self, _name):
+            time.sleep(4.2)
+            return op_smoke, "铃兰纯文本摘要"
+
+        def render_operator_bytes(self, _op, _mw=0):
+            render_called[0] += 1
+            return b"\x89PNG"
+
+    pp._service = _SlowFetchSvc()  # type: ignore[assignment]
+    t_start = time.monotonic()
+    ans_txt, ans_img = await pp._answer("operator", {"name": "铃兰"})
+    elapsed_s = time.monotonic() - t_start
+    assert ans_txt == "铃兰纯文本摘要" and ans_img is None and render_called[0] == 0, (ans_txt, ans_img, render_called)
+    assert elapsed_s < 5.5, f"共享预算超时未生效：{elapsed_s:.2f}s"
+    print("  ✓ [PERF-1/PERF-3] 交互线程池背压降级与单次查询共享 deadline 预算通过")
+
+
 async def main(argv) -> int:
     quick = "quick" in argv
     strict = "--strict" in argv
     quick_tmp = tempfile.mkdtemp(prefix="ark_quick_") if quick else None
-    p = make_plugin()
+    p = make_plugin(_is_main=True)
     if quick_tmp is not None:
         p.config.basic.cache_dir = os.path.join(quick_tmp, "cache")
         orig_warmup = p._warmup
@@ -5623,6 +5925,7 @@ async def main(argv) -> int:
              test_v2610_audit_regressions, test_v2610_round2_audit_regressions,
              test_bilibili_guide, test_v2610_security_audit_full_fix,
              test_amiya_class_change_and_trigger_tighten,
+             test_v2613_audit_and_recruit_before_process,
              test_recruit_scan_selected, test_webui_calendar_js,
              test_riic_removed, test_broadcast]
     if not quick:
@@ -5654,9 +5957,17 @@ async def main(argv) -> int:
                 p._keyword_last_at.clear()
                 p._keyword_last_msg.clear()
                 p._recruit_rate.clear()
+                p._recruit_scanned_msgs.clear()
                 p._cmd_cooldowns.clear()
                 p._broadcast_backoff.clear()
                 p._guide_backoff.clear()
+                # QA-7: 统一清理用例内新建的临时副插件实例，防止泄漏线程池或后台协程
+                while _TRACKED_SUB_PLUGINS:
+                    sub_p = _TRACKED_SUB_PLUGINS.pop()
+                    try:
+                        await sub_p.on_unload()
+                    except Exception:
+                        pass
                 _reopen_globals()
         await p.on_unload()
     finally:

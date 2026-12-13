@@ -11,6 +11,9 @@
 /tests/guide_state.json
 __pycache__/
 *.py[cod]
+*.log
+.coverage
+htmlcov/
 .pytest_cache/
 .ruff_cache/
 

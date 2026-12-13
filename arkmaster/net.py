@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -25,7 +26,9 @@ except ImportError:  # pragma: no cover - 无 httpx 时自动回落标准库 url
 
 _HTTP_CLIENT: Any = None
 _HTTP_POOL_CLOSED: bool = False
+_HTTPX_INIT_FAILED: bool = False
 _HTTP_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 
 
 _ALLOWED_HOST_SUFFIXES = (
@@ -48,25 +51,34 @@ def _get_http_client() -> Any:
     （交由一次性 ``urllib`` 兜底），避免卸载/热重载瞬间在途线程重建无人回收的连接池；
     插件再次 ``on_load()`` 时调用 ``reopen_http_pool()`` 即可恢复复用。
     """
-    global _HTTP_CLIENT
-    if _httpx is None or _HTTP_POOL_CLOSED:
+    global _HTTP_CLIENT, _HTTPX_INIT_FAILED
+    if _httpx is None or _HTTP_POOL_CLOSED or _HTTPX_INIT_FAILED:
         return None
     cli = _HTTP_CLIENT
     if cli is not None:
         return cli
     with _HTTP_LOCK:
-        if _HTTP_POOL_CLOSED:
+        if _HTTP_POOL_CLOSED or _HTTPX_INIT_FAILED:
             return None
         if _HTTP_CLIENT is None:
-            _HTTP_CLIENT = _httpx.Client(
-                limits=_httpx.Limits(
-                    max_connections=32,
-                    max_keepalive_connections=20,
-                    keepalive_expiry=60.0,
-                ),
-                follow_redirects=False,
-                trust_env=True,
-            )
+            try:
+                _HTTP_CLIENT = _httpx.Client(
+                    limits=_httpx.Limits(
+                        max_connections=32,
+                        max_keepalive_connections=20,
+                        keepalive_expiry=60.0,
+                    ),
+                    follow_redirects=False,
+                    trust_env=True,
+                )
+            except Exception as exc:
+                _HTTPX_INIT_FAILED = True
+                _LOG.warning(
+                    "httpx 连接池初始化失败（常见原因：环境变量 NO_PROXY 含 [::1] 等不兼容项），"
+                    "已自动降级使用标准库 urllib：%s",
+                    exc,
+                )
+                return None
         return _HTTP_CLIENT
 
 
@@ -86,9 +98,10 @@ def close_http_pool() -> None:
 
 def reopen_http_pool() -> None:
     """重新允许按需创建 HTTP Keep-Alive 连接池（供插件重新加载 ``on_load`` 时调用）。"""
-    global _HTTP_POOL_CLOSED
+    global _HTTP_POOL_CLOSED, _HTTPX_INIT_FAILED
     with _HTTP_LOCK:
         _HTTP_POOL_CLOSED = False
+        _HTTPX_INIT_FAILED = False
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

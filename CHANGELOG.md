@@ -4,6 +4,27 @@
 
 ---
 
+## [2.6.13] - 2026-12-13
+
+### 🧩 MaiBot 1.4.10 公招识图适配与代理容错
+- **修复 MaiBot 1.4.10 公招截图无法识别**：MaiBot 1.4.10 在 `chat.receive.after_process` 阶段传参 `include_binary_data=False`，导致消息中的图片原始二进制数据被剥离。`plugin.py` 新增 `chat.receive.before_process` 阻塞钩子 `arknights_recruit_image_handler`，在图片二进制仍可用时自动执行公招识图，并通过有界消息去重（30s TTL / 256 条）保留 `after_process` 对旧版宿主与离线测试的兼容，避免常规图片重复扫描。
+- **修复系统代理 `NO_PROXY=[::1]` 下 `httpx` 初始化崩溃**：`arkmaster/net.py` 为 `httpx.Client(trust_env=True)` 构造增加异常兜底，在 Windows 系统代理包含 `httpx` 不兼容的 `NO_PROXY` 条目时记录一条清晰告警并自动降级为标准库 `urllib`，避免每次网络请求均因 `InvalidURL` 反复重试失败；重载时 `reopen_http_pool()` 自动重置状态。
+
+### 🛡️ 安全纵深与权限防线加固
+- **阻断 `@Tool` 路径 LLM 参数伪造管理员越权**：`plugin.py` 为 `_access_block()` 引入 `allow_admin_bypass` 开关；在 MaiBot 1.4.10 `@Tool` 无宿主 `message` 对象的调用路径下，强制关闭管理员白名单豁免，且优先采用本地受信任会话表 `_session_ctx` / `_known_sessions` 还原 `group_id`，防止被注入的 `user_id`/`group_id` 绕过群黑白名单。
+- **公招识图解前静默限频**：`plugin.py` 新增只读 `_has_recruit_quota()` 预检，在 `base64.b64decode` 与图像解析前先行拒绝超限用户的图片，降低高频刷图时的 CPU/内存开销。
+- **CQ 码注入与素材文件名纵深防护**：`plugin.py` 的 `_validate_persona_output()` 拦截 `[cq:`、`[cq,` 与 `&#91;` 等畸形/伪装 CQ 码；`arkmaster/assets.py` 在 `AssetStore._normalize_filename()` 入口统一拦截空名、超长（>200 字符）、路径分隔符、上级目录 `..` 与控制字符。
+
+### 🚀 并发背压、全链路预算与成品卡缓存
+- **纯内存有界成品卡 LRU 缓存**：`arkmaster/service.py` 为干员卡、敌人卡、技能卡与模组卡新增纯内存有界 LRU 缓存（最多 24 张、总上限 20 MiB、900s TTL，零磁盘写入不触发宿主 `watchfiles` 热重载），按对象内容 SHA-1 指纹与 `max_width` 精确寻址，并在 `sync()` 与 `close()` 时自动清空，高频热点查卡无需重复 PIL 渲染。
+- **交互线程池背压与统一超时预算**：`plugin.py` 为交互线程池新增在途请求上限（16 并发）与 `_PoolBusyError` 优雅降级；`_answer()` 为干员 / 敌人 / 技能 / 模组 / 材料掉率查询统一采用单次剩余时间预算 `_rem_budget()`，彻底消除「拉数据 + 渲染」双段串联导致的超时翻倍。
+
+### 📝 回归测试与仓库卫生
+- **消除时间窗口脆弱用例与真实渲染离线冒烟**：`tests/test_plugin.py` 修复两处依赖当前时刻偏移而在北京时间 10:00–16:00 窗口失败的播报回归用例，新增测试临时子插件自动卸载收尾与 `test_v2613_audit_and_recruit_before_process` 专项回归（覆盖真实 PIL 离线渲染冒烟、`before_process` 公招识图与去重、以及全部安全/代理/并发/缓存修复点）。
+- **清理仓库忽略项**：`.gitignore` 补充忽略 `*.log`、`.coverage`、`htmlcov/`。
+
+---
+
 ## [2.6.12] - 2026-12-11
 
 ### 🎨 阿米娅升变态干员卡材料区优化

@@ -22,8 +22,9 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .assets import AssetStore, get_store, peek_store
@@ -129,6 +130,9 @@ class ArkService:
     _STAGE_COLD_WAIT_TIMEOUT: float = 18.0
     _DROP_PREFETCH_BUDGET: float = 18.0
     _SYNC_TOTAL_BUDGET: float = 300.0
+    _CARD_CACHE_MAX_ITEMS: int = 24
+    _CARD_CACHE_MAX_BYTES: int = 20 * 1024 * 1024
+    _CARD_CACHE_TTL: float = 900.0
 
     def __init__(self, config: ServiceConfig) -> None:
         self.config = config
@@ -146,10 +150,65 @@ class ArkService:
         self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
         self._allowed_img_cache: Tuple[float, set[str]] = (0.0, set())
         self._cal_card_cache: Tuple[str, float, bytes] = ("", 0.0, b"")
+        self._card_cache: "OrderedDict[str, Tuple[float, bytes, str]]" = OrderedDict()
+        self._card_cache_bytes: int = 0
         self._webui_pool: Optional[ThreadPoolExecutor] = None
         self._closed: bool = False
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
+
+    @staticmethod
+    def _card_fingerprint(obj: Any) -> str:
+        """为已解析数据对象计算稳定的短内容指纹（数据变更即自动失效）。"""
+        try:
+            if is_dataclass(obj) and not isinstance(obj, type):
+                payload = json.dumps(asdict(obj), sort_keys=True, ensure_ascii=False, default=str)
+            else:
+                payload = repr(obj)
+        except Exception:
+            payload = repr(obj)
+        return hashlib.sha1(payload.encode("utf-8", errors="ignore"), usedforsecurity=False).hexdigest()[:16]
+
+    def _card_cache_get(self, key: str) -> Optional[Tuple[bytes, str]]:
+        """读取纯内存有界成品卡片缓存；命中刷新 LRU 顺序，过期自动淘汰。"""
+        now = time.monotonic()
+        with self._lock:
+            hit = self._card_cache.get(key)
+            if hit is None:
+                return None
+            ts, png, summary = hit
+            if now - ts > self._CARD_CACHE_TTL:
+                self._card_cache.pop(key, None)
+                self._card_cache_bytes = max(0, self._card_cache_bytes - len(png))
+                return None
+            self._card_cache.move_to_end(key)
+            return png, summary
+
+    def _card_cache_put(self, key: str, png: bytes, summary: str = "") -> None:
+        """写入纯内存有界成品卡片缓存（零磁盘写入，超条目或超 20 MiB 自动 LRU 淘汰）。"""
+        if not png or len(png) > self._CARD_CACHE_MAX_BYTES // 2:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._closed:
+                return
+            old = self._card_cache.pop(key, None)
+            if old is not None:
+                self._card_cache_bytes = max(0, self._card_cache_bytes - len(old[1]))
+            self._card_cache[key] = (now, png, summary)
+            self._card_cache.move_to_end(key)
+            self._card_cache_bytes += len(png)
+            while (
+                len(self._card_cache) > self._CARD_CACHE_MAX_ITEMS
+                or self._card_cache_bytes > self._CARD_CACHE_MAX_BYTES
+            ):
+                _k, (_ts, old_png, _sum) = self._card_cache.popitem(last=False)
+                self._card_cache_bytes = max(0, self._card_cache_bytes - len(old_png))
+
+    def _card_cache_clear(self) -> None:
+        with self._lock:
+            self._card_cache.clear()
+            self._card_cache_bytes = 0
 
     def _store_is_closed(self) -> bool:
         """只读检测共享 AssetStore 是否已关闭（绝不触发新建/复活）。"""
@@ -216,6 +275,8 @@ class ArkService:
             self._stage_inflight = None
             self._allowed_img_cache = (0.0, set())
             self._cal_card_cache = ("", 0.0, b"")
+            self._card_cache.clear()
+            self._card_cache_bytes = 0
             webui_pool = self._webui_pool
             self._webui_pool = None
         if inflight_stage is not None:
@@ -451,16 +512,22 @@ class ArkService:
         return op, self._format_operator_summary(op)
 
     def render_operator_bytes(self, op: Any, max_width: int = 0) -> bytes:
-        """从已解析的 ``Operator`` 预取素材并渲染为 PNG 字节。"""
+        """从已解析的 ``Operator`` 预取素材并渲染为 PNG 字节（带纯内存有界 LRU 成品缓存）。"""
+        ckey = f"op:{getattr(op, 'char_id', '') or getattr(op, 'name', '')}:{int(max_width or 0)}:{self._card_fingerprint(op)}"
+        cached = self._card_cache_get(ckey)
+        if cached is not None:
+            return cached[0]
         try:
             self.store.prefetch_operator(op)
         except Exception:
             pass
         img = render_operator(op, assets=self.store)
         try:
-            return to_png_bytes(img, max_width)
+            png = to_png_bytes(img, max_width)
         finally:
             img.close()
+        self._card_cache_put(ckey, png)
+        return png
 
     def operator_card(self, query: str, elite: int = 2, max_width: int = 0) -> bytes:
         op = self.prts.operator(query)
@@ -511,15 +578,22 @@ class ArkService:
     def enemy_card(self, query: str, max_width: int = 0) -> Tuple[Optional[bytes], str]:
         """敌人数值与机制卡 → (png 字节, 文本摘要)。"""
         em = self.prts.enemy(query)
+        ckey = f"en:{getattr(em, 'enemy_id', '') or getattr(em, 'name', '')}:{int(max_width or 0)}:{self._card_fingerprint(em)}"
+        cached = self._card_cache_get(ckey)
+        if cached is not None:
+            return cached
         try:
             self.store.prefetch_enemy(em)
         except Exception:
             pass
         img = render_enemy(em, assets=self.store)
         try:
-            return enemy_png_bytes(img, max_width), self._format_enemy_summary(em)
+            png = enemy_png_bytes(img, max_width)
         finally:
             img.close()
+        summary = self._format_enemy_summary(em)
+        self._card_cache_put(ckey, png, summary)
+        return png, summary
 
     # ------------------------------------------------------------ 技能卡 / 模组卡
     @staticmethod
@@ -642,6 +716,10 @@ class ArkService:
             if op is None or skill_idx is None:
                 return None, f"没找到名为「{selector}」的干员技能。"
 
+        ckey = f"sk:{getattr(op, 'char_id', '') or getattr(op, 'name', '')}:{skill_idx}:{int(max_width or 0)}:{self._card_fingerprint(op)}"
+        cached = self._card_cache_get(ckey)
+        if cached is not None:
+            return cached
         try:
             self.store.prefetch_skill(op, skill_index=skill_idx)
         except Exception:
@@ -660,6 +738,7 @@ class ArkService:
         else:
             names = "、".join(f"技能{i + 1}「{s.name}」" for i, s in enumerate(op.skills))
             summary = f"{op.name} · 全部技能（{names}）"
+        self._card_cache_put(ckey, png, summary)
         return png, summary
 
     def skill_summary(self, op_query: str = "", selector: str = "") -> str:
@@ -732,6 +811,10 @@ class ArkService:
             if op is None:
                 return None, f"没找到名为「{selector}」的干员模组。"
 
+        ckey = f"md:{getattr(op, 'char_id', '') or getattr(op, 'name', '')}:{mod_idx}:{int(max_width or 0)}:{self._card_fingerprint(op)}"
+        cached = self._card_cache_get(ckey)
+        if cached is not None:
+            return cached
         try:
             self.store.prefetch_module(op, module_index=mod_idx)
         except Exception:
@@ -750,6 +833,7 @@ class ArkService:
             summary = f"{op.name} · 模组「{m.name}」（{m.type_label}）"
         else:
             summary = f"{op.name} · 模组档案（共 {len(valid_mods)} 套）"
+        self._card_cache_put(ckey, png, summary)
         return png, summary
 
     def module_summary(self, op_query: str = "", selector: str = "") -> str:
@@ -2095,6 +2179,8 @@ class ArkService:
             self._stage_cache = None
             self._stage_cache_ts = 0.0
             self._cal_card_cache = ("", 0.0, b"")
+            self._card_cache.clear()
+            self._card_cache_bytes = 0
         if verbose:
             return "数据同步完成：\n" + "\n".join(steps)
         return "\n".join(steps)
