@@ -2041,6 +2041,11 @@ body {
   var activeTriggerEl = null;
   var dismissedSyncFin = 0;
   var lastSyncFin = 0;
+  var dismissedRefFin = 0;
+  var lastRefFin = 0;
+  var activeDrawerKind = "";
+  var syncRunningSynthetic = false;
+  var lastSyncSeenFin = 0;
   var hdCardCache = Object.create(null);
   var hdCardOrder = [];
   var hdCardBytes = 0;
@@ -2053,6 +2058,7 @@ body {
   var HD_MODAL_MAX_BYTES = 6 * 1024 * 1024;
   var HD_MAX_VIEW_UPGRADES = 48;
   var hdFailed = Object.create(null);
+  var hdTransientCount = Object.create(null);
   var hdUpgradedInView = Object.create(null);
   var hdViewUpgradeCount = 0;
   var hdQueueBusy = false;
@@ -2331,11 +2337,20 @@ body {
     var ref = (status && status.refresh) || {};
 
     if (syn.running) {
+      drawer.className = "progress-drawer open";
+      icon.innerHTML = '<span class="spin">⟳</span>';
+      activeDrawerKind = "syn";
+      if (syn.synthetic) {
+        title.textContent = syn.label || "后台定时同步运行中…";
+        meta.textContent = "定时任务后台执行中，切页不影响";
+        fill.className = "pd-bar-fill indeterminate";
+        fill.style.width = "38%";
+        chips.innerHTML = "";
+        return;
+      }
       var total = Math.max(1, Number(syn.total) || 10);
       var step = Math.max(0, Number(syn.step) || 0);
       var pct = Math.min(98, Math.max(6, Math.round((step / total) * 100)));
-      drawer.className = "progress-drawer open";
-      icon.innerHTML = '<span class="spin">⟳</span>';
       title.textContent = "全量数据同步中（" + step + "/" + total + "）：" + (syn.label || "准备中…");
       meta.textContent = (syn.elapsed ? ("已耗时 " + syn.elapsed + "s · ") : "") + "后台执行，切页不影响";
       fill.className = "pd-bar-fill";
@@ -2347,6 +2362,7 @@ body {
     if (ref.running) {
       drawer.className = "progress-drawer open";
       icon.innerHTML = '<span class="spin">↻</span>';
+      activeDrawerKind = "ref";
       title.textContent = "正在后台从 PRTS 强制刷新活动与卡池海报…";
       meta.textContent = "完成后自动更新页面（不会超时）";
       fill.className = "pd-bar-fill indeterminate";
@@ -2355,13 +2371,32 @@ body {
       return;
     }
 
-    if (syn.state === "done" || syn.state === "warn" || syn.state === "error") {
-      var fin = Number(syn.finished_at) || 0;
-      if (fin && fin === dismissedSyncFin) {
+    var synFin = Number(syn.finished_at) || 0;
+    var refFin = Number(ref.finished_at) || 0;
+    var synTerm = (syn.state === "done" || syn.state === "warn" || syn.state === "error") && !(synFin && synFin === dismissedSyncFin);
+    var refErr = (ref.state === "error") && !(refFin && refFin === dismissedRefFin);
+
+    if (refErr && (!synTerm || refFin >= synFin || (refFin === 0 && synFin === 0))) {
+      lastRefFin = refFin;
+      activeDrawerKind = "ref";
+      drawer.className = "progress-drawer open error";
+      icon.textContent = "✗";
+      title.textContent = "强制刷新失败：" + (ref.error || "PRTS 暂时不可达");
+      meta.textContent = ref.elapsed ? (ref.elapsed + "s") : "";
+      fill.className = "pd-bar-fill";
+      fill.style.width = "100%";
+      chips.innerHTML = "";
+      return;
+    }
+
+    if (synTerm) {
+      if (ref.state === "done" && refFin > synFin && synFin > 0) {
+        activeDrawerKind = "";
         drawer.classList.remove("open");
         return;
       }
-      lastSyncFin = fin;
+      lastSyncFin = synFin;
+      activeDrawerKind = "syn";
       var cls = syn.state === "done" ? "ok" : syn.state;
       drawer.className = "progress-drawer open " + cls;
       icon.textContent = syn.state === "error" ? "✗" : (syn.state === "warn" ? "⚠" : "✓");
@@ -2375,17 +2410,7 @@ body {
       return;
     }
 
-    if (ref.state === "error") {
-      drawer.className = "progress-drawer open error";
-      icon.textContent = "✗";
-      title.textContent = "强制刷新失败：" + (ref.error || "PRTS 暂时不可达");
-      meta.textContent = ref.elapsed ? (ref.elapsed + "s") : "";
-      fill.className = "pd-bar-fill";
-      fill.style.width = "100%";
-      chips.innerHTML = "";
-      return;
-    }
-
+    activeDrawerKind = "";
     drawer.classList.remove("open");
   }
 
@@ -3295,6 +3320,12 @@ body {
 
   var HD_MAX_RETRY = 3;
   var HD_RETRY_BACKOFF = [5000, 15000, 45000];
+  var HD_MAX_TRANSIENT_RETRY = 8;
+
+  function resetHdRetryState() {
+    hdFailed = Object.create(null);
+    hdTransientCount = Object.create(null);
+  }
 
   function isTransientHdError(err) {
     var msg = String((err && err.message) || err || "");
@@ -3422,6 +3453,7 @@ body {
           var cleanUrl = safeImgUrl(items[k]);
           if (cleanUrl) {
             delete hdFailed[k];
+            delete hdTransientCount[k];
             got += 1;
             if (!hasOwn(hdUpgradedInView, k)) {
               hdUpgradedInView[k] = true;
@@ -3451,8 +3483,18 @@ body {
       }
     }).catch(function (err) {
       if (isTransientHdError(err)) {
-        // 宿主限流/繁忙/超时为瞬时抖动，延迟退避重试，不消耗单图 HD_MAX_RETRY 配额
-        nextDelay = 1200;
+        // 宿主限流/繁忙/超时为瞬时抖动：指数退避重试（1.2s → 2.4s → 4.8s → 9.6s），单图最多 8 次防死循环
+        var maxTr = 1;
+        for (var m = 0; m < todo.length; m++) {
+          var fnKey = todo[m];
+          var tc = (getOwn(hdTransientCount, fnKey) || 0) + 1;
+          hdTransientCount[fnKey] = tc;
+          if (tc > maxTr) maxTr = tc;
+          if (tc >= HD_MAX_TRANSIENT_RETRY) {
+            hdFailed[fnKey] = { count: HD_MAX_RETRY, nextAt: Date.now() + 60000 };
+          }
+        }
+        nextDelay = 1200 * Math.pow(2, Math.min(maxTr - 1, 3));
       } else {
         for (var m = 0; m < todo.length; m++) {
           markHdFailed(todo[m]);
@@ -3609,6 +3651,8 @@ body {
 
     var wasRef = refreshRunning;
     var wasSyn = syncRunning;
+    var wasSynSynthetic = syncRunningSynthetic;
+    var prevSynSeenFin = lastSyncSeenFin;
     var ref = status.refresh || {};
     var syn = status.sync || {};
     if (!ignoreRef) {
@@ -3616,6 +3660,10 @@ body {
     }
     if (!ignoreSyn) {
       syncRunning = !!syn.running;
+      syncRunningSynthetic = !!(syn.running && syn.synthetic);
+      if (!syn.running && Number(syn.finished_at) > 0) {
+        lastSyncSeenFin = Math.max(lastSyncSeenFin, Number(syn.finished_at) || 0);
+      }
     }
     updateActionButtons();
 
@@ -3639,21 +3687,27 @@ body {
         showToast("强制刷新失败：" + (ref.error || "请稍后再试"), "error");
       } else {
         showToast("版本日历已强制刷新（" + (ref.elapsed || 0) + "s）", "");
-        hdFailed = Object.create(null);
+        resetHdRetryState();
         if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
     if (!ignoreSyn && wasSyn && !syncRunning) {
       pollStep = 0;
-      if (syn.state === "error") {
+      var curSynFin = Number(syn.finished_at) || 0;
+      var syntheticEnded = wasSynSynthetic && (!syn.state || syn.state === "idle" || (curSynFin > 0 && curSynFin <= prevSynSeenFin));
+      if (syntheticEnded) {
+        showToast("后台定时同步已结束", "");
+        resetHdRetryState();
+        if (!opts.fromLoadCalendar) loadCalendar(true);
+      } else if (syn.state === "error") {
         showToast("全量同步失败：" + (syn.error || "请稍后再试"), "error");
       } else if (syn.state === "warn") {
         showToast("全量同步完成，部分数据源存在警告", "warn");
-        hdFailed = Object.create(null);
+        resetHdRetryState();
         if (!opts.fromLoadCalendar) loadCalendar(true);
       } else {
         showToast("全部数据源已同步完成（" + (syn.elapsed || 0) + "s）", "");
-        hdFailed = Object.create(null);
+        resetHdRetryState();
         if (!opts.fromLoadCalendar) loadCalendar(true);
       }
     }
@@ -3757,7 +3811,7 @@ body {
       state = data;
       // 仅在非静默拉取或快照版本变更时清零失败退避，避免 60s 例行轮询架空重试上限
       if (data && !data.loading && !isDegraded && (!silent || (nextUpdated && nextUpdated !== prevUpdated))) {
-        hdFailed = Object.create(null);
+        resetHdRetryState();
       }
       render({ skipIfUnchanged: !!silent });
       if (isDegraded && !silent) {
@@ -3837,7 +3891,7 @@ body {
         calReqSeq += 1;
         silentFailCount = 0;
         state = res.data;
-        hdFailed = Object.create(null);
+        resetHdRetryState();
         render();
         document.getElementById("progressDrawer").classList.remove("open");
         var el = res.status && res.status.refresh && res.status.refresh.elapsed;
@@ -3983,7 +4037,12 @@ body {
   document.getElementById("btnRefresh").addEventListener("click", triggerForceRefresh);
   document.getElementById("btnSync").addEventListener("click", triggerFullSync);
   document.getElementById("pdClose").addEventListener("click", function () {
-    if (lastSyncFin) dismissedSyncFin = lastSyncFin;
+    if (activeDrawerKind === "ref") {
+      if (lastRefFin) dismissedRefFin = lastRefFin;
+    } else if (lastSyncFin) {
+      dismissedSyncFin = lastSyncFin;
+    }
+    activeDrawerKind = "";
     document.getElementById("progressDrawer").classList.remove("open");
   });
 

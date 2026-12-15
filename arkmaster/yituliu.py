@@ -25,6 +25,7 @@ from . import net
 BASE = "https://backend.yituliu.cn"
 _LOG = logging.getLogger(__name__)
 _STALE_RETRY_BACKOFF = 300.0
+_FAIL_COOLDOWN = 20.0
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -45,7 +46,8 @@ class Yituliu:
         self._values: Optional[Dict[str, Dict[str, Any]]] = None
         self._values_ts: float = 0.0
         self._values_sample: Optional[int] = None  # _values 对应的 sample_size
-        self._inflight: Dict[str, threading.Event] = {}
+        self._inflight: Dict[str, Any] = {}
+        self._fail_cache: Dict[str, Tuple[float, Exception]] = {}
         self._stale_hits: int = 0
         self._tls = threading.local()
         if cache_dir:
@@ -88,6 +90,14 @@ class Yituliu:
             hit = self._valid_rows(raw_hit, require_key=require_key)
             if hit is not None and hit_ts is not None:
                 return hit, False, hit_ts
+            with self._lock:
+                fail = self._fail_cache.get(name)
+            if fail is not None:
+                if time.monotonic() - fail[0] < _FAIL_COOLDOWN:
+                    raise fail[1]
+                with self._lock:
+                    if self._fail_cache.get(name) is fail:
+                        self._fail_cache.pop(name, None)
         wait_slot: Optional[Dict[str, Any]] = None
         owner_slot: Optional[Dict[str, Any]] = None
         with self._lock:
@@ -131,11 +141,15 @@ class Yituliu:
                     owner_slot["ts"] = hit_ts
                     return hit, False, hit_ts
             rows, used_stale, ts = fetcher()
+            with self._lock:
+                self._fail_cache.pop(name, None)
             owner_slot["val"] = rows
             owner_slot["stale"] = used_stale
             owner_slot["ts"] = ts
             return rows, used_stale, ts
         except Exception as exc:
+            with self._lock:
+                self._fail_cache[name] = (time.monotonic(), exc)
             if owner_slot is not None:
                 owner_slot["err"] = exc
             raise
@@ -209,6 +223,8 @@ class Yituliu:
         def _fetch_stages() -> Tuple[List[Dict[str, Any]], bool, float]:
             eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
+                if deadline is not None and time.monotonic() >= deadline - 0.1:
+                    raise TimeoutError("一图流关卡表已超过请求预算")
                 payload = net.fetch_json(
                     f"{BASE}/stage/info",
                     timeout=25,
@@ -243,10 +259,11 @@ class Yituliu:
             self._stages_ts = self._stale_mem_ts() if used_stale else ts
             return self._stages
 
-    def zone_names(self) -> Dict[str, str]:
+    def zone_names(self, *, deadline: Optional[float] = None) -> Dict[str, str]:
         """``zoneId -> zoneName``（企鹅的关卡表里没有章节名，用一图流补）。"""
         out: Dict[str, str] = {}
-        for s in self.stages():
+        stage_rows = self.stages(deadline=deadline) if deadline is not None else self.stages()
+        for s in stage_rows:
             if not isinstance(s, dict):
                 continue
             zid = str(s.get("zoneId") or "")
@@ -285,6 +302,8 @@ class Yituliu:
         def _fetch_values() -> Tuple[List[Dict[str, Any]], bool, float]:
             eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
             try:
+                if deadline is not None and time.monotonic() >= deadline - 0.1:
+                    raise TimeoutError("一图流材料价值表已超过请求预算")
                 payload = net.fetch_json(
                     f"{BASE}/item/v7/value",
                     data={"sampleSize": sample_size},
@@ -431,12 +450,15 @@ class Yituliu:
         stage_drops: Sequence[Tuple[str, int, Sequence[Tuple[str, float]]]],
         limit: int = 10,
         sample_size: Optional[int] = None,
+        *,
+        deadline: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """批量算关卡性价比（统一按等效理智价值 ``itemValueAp`` 计算）。
 
         :param stage_drops: ``[(stageId, apCost, [(材料名, 掉率)])]``
         """
-        vals = self.item_values(sample_size if sample_size is not None else (self._values_sample or 300))
+        ss = sample_size if sample_size is not None else (self._values_sample or 300)
+        vals = self.item_values(ss, deadline=deadline) if deadline is not None else self.item_values(ss)
         out: List[Dict[str, Any]] = []
         for stage_id, ap, drops in stage_drops:
             ap_f = _safe_float(ap, 0.0)

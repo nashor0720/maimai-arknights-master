@@ -1114,6 +1114,7 @@ class Phase:
             "span": fmt_ts(self.start, False) if not self.end else fmt_span(self.start, self.end),
             "left": left,
             "start_ts": self.start,
+            "end_ts": self.end,
         }
 
 
@@ -1227,7 +1228,10 @@ def parse_permanent_updates(
 _SIDE_PHASE_LINE_RE = re.compile(
     r"◆[ \t]*[「【《]?(?P<title>[^」】》\r\n：:]{1,28})[」】》]?[ \t]*(?:开启|开放)时间[ \t]*[：:][ \t]*(?P<rest>[^\r\n]*)"
 )
-_NON_STAGE_PHASE_HINTS = ("商店", "兑换", "寻访", "签到", "礼包", "售卖", "家具", "时装")
+_NON_STAGE_PHASE_HINTS = (
+    "商店", "兑换", "寻访", "签到", "礼包", "售卖", "家具", "时装",
+    "修订", "调整", "已实装", "实装", "维护", "结束", "结算", "平衡",
+)
 _NON_STAGE_ACTIVITY_KINDS = frozenset({
     "登录活动",
     "签到活动",
@@ -1238,6 +1242,61 @@ _NON_STAGE_ACTIVITY_KINDS = frozenset({
     "礼包",
     "寻访",
 })
+_STAGE_ACTIVITY_KINDS = frozenset({
+    "支线故事",
+    "故事集",
+    "微型故事集",
+    "插曲",
+    "别传",
+    "主题曲",
+    "主线",
+    "危机合约",
+    "引航者试炼",
+    "矢量突破",
+    "促融共竞",
+    "多维合作",
+    "保全派驻",
+    "视相博物馆",
+    "合作活动",
+})
+_LIGHT_ACTIVITY_HINTS = (
+    "签到",
+    "登录活动",
+    "网页活动",
+    "资源收集",
+    "掉落提升",
+    "礼包",
+    "寻访",
+    "补给签到",
+    "前瞻签到",
+    "累计登录",
+    "物资筹备",
+    "采购中心",
+)
+
+
+def is_login_or_light_activity(kind: str = "", title: str = "", full_name: str = "") -> bool:
+    """判定活动是否属于签到、登录、网页、掉落提升、礼包等轻量/非关卡福利活动。"""
+    k = str(kind or "").strip()
+    if k in _NON_STAGE_ACTIVITY_KINDS:
+        return True
+    if k in _STAGE_ACTIVITY_KINDS:
+        return False
+    blob = f"{k} {title or ''} {full_name or ''}"
+    return any(hint in blob for hint in _LIGHT_ACTIVITY_HINTS)
+
+
+def is_rerun_activity(title: str = "", full_name: str = "", kind: str = "") -> bool:
+    """判定活动（或其父活动）是否属于复刻活动。"""
+    blob = f"{title or ''} {full_name or ''} {kind or ''}"
+    return "复刻" in blob
+
+
+def is_stage_activity(act: Activity) -> bool:
+    """判定活动是否属于会开放玩法关卡的限时主体活动（供攻略监测与播报联动共用）。"""
+    if act.permanent or act.is_maintenance or not act.start:
+        return False
+    return not is_login_or_light_activity(act.kind, act.title, act.name)
 
 
 def parse_announce_phases(text: str, activity: Activity) -> List[Phase]:
@@ -2717,6 +2776,9 @@ class Calendar:
             row = item.to_dict(now)
             row["type"] = "activity"
             row["end_ts"] = item.end
+            row["is_login_light"] = is_login_or_light_activity(item.kind, item.title, item.name)
+            row["is_rerun"] = is_rerun_activity(item.title, item.name, item.kind)
+            row["is_stage_activity"] = is_stage_activity(item)
             out.append(row)
         try:
             bans = self.banners(activities=acts, now=now)
@@ -2757,6 +2819,11 @@ class Calendar:
             row["type"] = "activity"
             row["start_ts"] = item.start
             row["end_ts"] = item.end
+            row["is_login_light"] = is_login_or_light_activity(item.kind, item.title, item.name)
+            row["is_rerun"] = is_rerun_activity(item.title, item.name, item.kind)
+            row["is_stage_activity"] = is_stage_activity(item)
+            if item.start:
+                row["window_key"] = f"act:{item.title}:{int(item.start)}"
             out.append(row)
         try:
             bans = self.banners(activities=acts, now=now)
@@ -2771,6 +2838,104 @@ class Calendar:
             row["end_ts"] = banner.end
             out.append(row)
         out.sort(key=lambda row: row.get("start_ts") or 0, reverse=True)
+        return out
+
+    def starting_phases(self, now: Optional[float] = None, grace_hours: float = 12.0) -> List[Dict[str, Any]]:
+        """已经开放、且开放时间在 grace 窗口内、尚未结束的后续新关卡阶段（EX/S/MO/赛季节点等）。
+
+        使用独立 ``opened_sec`` 查询阶段，不受日历展示参数 ``phase_opened_days`` 干扰；
+        自动剔除商店/寻访等非关卡阶段，并与同名主活动开服时间（±120s）去重，避免开服日重复播报。
+        """
+        now = time.time() if now is None else float(now)
+        gh = float(grace_hours) if isinstance(grace_hours, (int, float)) and math.isfinite(float(grace_hours)) else 12.0
+        grace_sec = max(600.0, min(168.0, gh) * 3600.0)
+        floor = now - grace_sec
+
+        acts = self.activities(now)
+        act_starts: List[Tuple[str, int]] = []
+        act_by_title: Dict[str, Activity] = {}
+        phase_acts: List[Activity] = []
+        for act in acts:
+            if act.is_maintenance:
+                continue
+            if act.title and act.title not in act_by_title:
+                act_by_title[act.title] = act
+            if act.permanent and act.kind in PERMANENT_KINDS:
+                phase_acts.append(act)
+                continue
+            if not is_stage_activity(act) or not act.start:
+                continue
+            phase_acts.append(act)
+            act_starts.append((act.title, int(act.start)))
+
+        if not phase_acts:
+            return []
+        try:
+            phase_rows = self.phases(
+                phase_acts,
+                now,
+                opened_sec=grace_sec,
+                upcoming_sec=0.0,
+            )
+        except TypeError:
+            try:
+                phase_rows = self.phases(phase_acts, now)
+            except Exception:
+                phase_rows = []
+        except Exception:
+            phase_rows = []
+
+        seen: set[Tuple[str, str, int]] = set()
+        out: List[Dict[str, Any]] = []
+        for p in phase_rows:
+            p_start = int(p.get("start_ts") or 0)
+            if not p_start or not (floor <= p_start <= now):
+                continue
+            p_end = int(p.get("end_ts") or 0) or None
+            if p_end and p_end <= now:
+                continue
+            p_act = str(p.get("activity") or "").strip()
+            p_title = str(p.get("title") or "").strip()
+            if not p_act or any(bad in p_title for bad in _NON_STAGE_PHASE_HINTS):
+                continue
+            # 首日第一阶段与主活动开服时间重合（±120s 内）时不重复播报
+            if any(a_name == p_act and abs(a_ts - p_start) <= 120 for a_name, a_ts in act_starts):
+                continue
+            dedup_key = (p_act, p_title, p_start)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            parent = act_by_title.get(p_act)
+            if parent is not None and not parent.permanent and parent.end and parent.end <= now:
+                continue
+            label = f"{p_act} · {p_title}" if p_title and p_title != p_act else p_act
+            raw_end = str(p.get("end") or "").strip()
+            clean_end = "" if not p_end else (raw_end if raw_end and raw_end != "—" else fmt_ts(p_end, True))
+            out.append({
+                "type": "phase",
+                "activity": p_act,
+                "phase_title": p_title,
+                "name": label,
+                "display_name": label,
+                "kind": (parent.kind or "关卡追加") if parent is not None else "关卡追加",
+                "status": "current",
+                "start_ts": p_start,
+                "end_ts": p_end,
+                "start": str(p.get("start") or fmt_ts(p_start, True)),
+                "end": clean_end,
+                "span": str(p.get("span") or (fmt_ts(p_start, False) if not p_end else fmt_span(p_start, p_end))),
+                "note": str(p.get("note") or ""),
+                "source": str(p.get("source") or ""),
+                "is_login_light": False,
+                "is_rerun": (
+                    is_rerun_activity(parent.title, parent.name, parent.kind)
+                    if parent is not None
+                    else is_rerun_activity(p_act)
+                ),
+                "is_stage_activity": True,
+                "window_key": f"phase:{p_act}:{p_title}:{p_start}",
+            })
+        out.sort(key=lambda row: (int(row.get("start_ts") or 0), str(row.get("name") or "")), reverse=True)
         return out
 
     def guide_windows(
@@ -2798,23 +2963,13 @@ class Calendar:
         act_starts: List[Tuple[str, int]] = []
         phase_acts: List[Activity] = []
 
-        def _is_stage_activity(act: Activity) -> bool:
-            if act.permanent or act.is_maintenance or not act.start:
-                return False
-            if act.kind in _NON_STAGE_ACTIVITY_KINDS:
-                return False
-            blob = f"{act.kind} {act.title}"
-            if any(k in blob for k in ("签到", "网页活动", "资源收集", "掉落提升", "礼包", "寻访")):
-                return False
-            return True
-
         for act in acts:
             if act.is_maintenance:
                 continue
             if act.permanent and act.kind in PERMANENT_KINDS:
                 phase_acts.append(act)
                 continue
-            if not _is_stage_activity(act) or not act.start:
+            if not is_stage_activity(act) or not act.start:
                 continue
             phase_acts.append(act)
             start_ts = int(act.start)
@@ -2884,10 +3039,10 @@ class Calendar:
                     "status": status,
                 })
 
-        # 去重同一 (activity, start_ts) 并按开始时间升序排列
-        dedup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        # 去重同一 (activity, phase_title, start_ts) 并按开始时间升序排列（保留同刻开启的不同阶段，与 starting_phases 严格对齐）
+        dedup: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
         for w in windows:
-            dk = (w["activity"], int(w["start_ts"]))
+            dk = (w["activity"], str(w.get("phase_title") or ""), int(w["start_ts"]))
             prev = dedup.get(dk)
             if prev is None or (prev["kind"] == "phase" and w["kind"] == "activity"):
                 dedup[dk] = w

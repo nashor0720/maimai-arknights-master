@@ -102,10 +102,13 @@ class FontLibrary:
             self._tls.cache = cache
         return cache
 
-    # 最后兜底：扫描常见字体目录里任何名字像 CJK 字体的文件，避免落到
-    # load_default()（它画不了中文，会抛 UnicodeEncodeError 或出豆腐块）。
-    _CJK_HINTS = ("cjk", "noto", "simhei", "simsun", "msyh", "wqy", "sourcehan",
-                  "sarasa", "lxgw", "arialuni", "deng", "kaiti", "fangsong")
+    # 最后兜底：扫描常见字体目录里明确含 CJK 字形的字体文件（排除拉丁版 NotoSans-Regular），
+    # 避免落到 load_default()（画不了中文，会抛 UnicodeEncodeError 或出豆腐块）。
+    _CJK_HINTS = (
+        "cjk", "notosanssc", "notoserifsc", "notosanscjk", "notoserifcjk", "notocjk",
+        "simhei", "simsun", "msyh", "wqy", "sourcehan", "sarasa", "lxgw",
+        "arialuni", "deng", "kaiti", "fangsong", "pingfang", "hiragino", "yahei",
+    )
     _FALLBACK_DIRS = (
         r"C:\Windows\Fonts",
         "/usr/share/fonts",
@@ -131,10 +134,40 @@ class FontLibrary:
             except OSError:
                 continue
 
+    @staticmethod
+    def _font_supports_cjk(font: ImageFont.FreeTypeFont) -> bool:
+        """实测字体对常用中文是否输出非空且互异字形，拦住仅含拉丁字形的同名假 CJK 字体。"""
+        try:
+            m1 = bytes(font.getmask("中"))
+            m2 = bytes(font.getmask("一"))
+            m3 = bytes(font.getmask("日"))
+            if not any(m1) or not any(m2):
+                return False
+            return m1 != m2 or m1 != m3
+        except Exception:
+            return False
+
     def _discover_fallback_cjk(self, size: int) -> ImageFont.FreeTypeFont | None:
-        """在锁内按需扫描并记住首个可用系统 CJK 字体路径，为当前线程独立构造 FreeTypeFont。"""
+        """在锁内按需扫描并记住首个通过 CJK 字形实测的系统字体路径，失败或未命中时允许后续重试。"""
         with self._scan_lock:
-            if not self._fallback_scanned:
+            cached_path = self._fallback_cjk_path if self._fallback_scanned else None
+        if cached_path:
+            try:
+                font = ImageFont.truetype(cached_path, size)
+                if self._font_supports_cjk(font):
+                    return font
+            except OSError:
+                pass
+            with self._scan_lock:
+                if self._fallback_cjk_path == cached_path:
+                    self._fallback_cjk_path = None
+                    self._fallback_scanned = False
+
+        with self._scan_lock:
+            if self._fallback_scanned and self._fallback_cjk_path:
+                cached_path = self._fallback_cjk_path
+            else:
+                cached_path = None
                 seen: set[str] = set()
                 for path in self._iter_fallback_cjk():
                     if path in seen:
@@ -144,12 +177,13 @@ class FontLibrary:
                         font = ImageFont.truetype(path, size)
                     except OSError:
                         continue
+                    if not self._font_supports_cjk(font):
+                        continue
                     self._fallback_cjk_path = path
                     self._fallback_scanned = True
                     return font
-                self._fallback_scanned = True
+                self._fallback_scanned = False
                 return None
-            cached_path = self._fallback_cjk_path
         if cached_path:
             try:
                 return ImageFont.truetype(cached_path, size)
@@ -157,6 +191,7 @@ class FontLibrary:
                 with self._scan_lock:
                     if self._fallback_cjk_path == cached_path:
                         self._fallback_cjk_path = None
+                        self._fallback_scanned = False
         return None
 
     def get(self, size: int, weight: int = 400) -> ImageFont.FreeTypeFont:

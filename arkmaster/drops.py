@@ -27,6 +27,7 @@ from .data import item_alias
 BASE = "https://penguin-stats.cn/PenguinStats/api/v2"
 _LOG = logging.getLogger(__name__)
 _STALE_RETRY_BACKOFF = 300.0
+_FAIL_COOLDOWN = 20.0
 _VALID_SERVERS = frozenset({"CN", "US", "JP", "KR"})
 
 
@@ -57,6 +58,7 @@ class Penguin:
         self._by_key: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
         self._by_key_ts: Dict[str, float] = {}
         self._inflight: Dict[str, Dict[str, Any]] = {}
+        self._fail_cache: Dict[str, Tuple[float, Exception]] = {}
         self._stale_hits: int = 0
         self._tls = threading.local()
         if cache_dir:
@@ -140,6 +142,14 @@ class Penguin:
             hit = self._valid_payload(name, raw_hit)
             if hit is not None and hit_ts is not None:
                 return hit, False, hit_ts
+            with self._lock:
+                fail = self._fail_cache.get(name)
+            if fail is not None:
+                if time.monotonic() - fail[0] < _FAIL_COOLDOWN:
+                    raise fail[1]
+                with self._lock:
+                    if self._fail_cache.get(name) is fail:
+                        self._fail_cache.pop(name, None)
         # Single-flight：传递 (val, stale, ts, err)，避免失败惊群并支持 cache_dir=None 内存复用
         wait_slot: Optional[Dict[str, Any]] = None
         owner_slot: Optional[Dict[str, Any]] = None
@@ -209,6 +219,8 @@ class Penguin:
     ) -> Tuple[List[Dict[str, Any]], bool, float]:
         eff_deadline = deadline if deadline is not None else (time.monotonic() + 30.0)
         try:
+            if deadline is not None and time.monotonic() >= deadline - 0.1:
+                raise TimeoutError(f"企鹅物流 {name} 已超过请求预算")
             data = net.fetch_json(url, timeout=30, retries=retries, deadline=eff_deadline)
             rows = self._valid_payload(name, data)
             if rows is None:
@@ -218,9 +230,15 @@ class Penguin:
             stale = self._valid_payload(name, raw_stale)
             if stale is not None:
                 self._mark_stale()
+                with self._lock:
+                    self._fail_cache.pop(name, None)
                 _LOG.warning("企鹅物流 %s 拉取失败，降级使用旧缓存：%s", name, exc)
                 return stale, True, self._stale_mem_ts()
+            with self._lock:
+                self._fail_cache[name] = (time.monotonic(), exc)
             raise
+        with self._lock:
+            self._fail_cache.pop(name, None)
         ts = self._write(name, data)
         return rows, False, ts
 
@@ -308,22 +326,25 @@ class Penguin:
             return self._items
 
     # ------------------------------------------------------------ 索引
-    def stage_map(self, server: str = "CN") -> Dict[str, Dict[str, Any]]:
-        return {s.get("stageId", ""): s for s in self.stages(server) if s.get("stageId")}
+    def stage_map(self, server: str = "CN", *, deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        rows = self.stages(server, deadline=deadline) if deadline is not None else self.stages(server)
+        return {s.get("stageId", ""): s for s in rows if s.get("stageId")}
 
-    def item_map(self) -> Dict[str, Dict[str, Any]]:
-        return {str(i.get("itemId")): i for i in self.items() if i.get("itemId") is not None}
+    def item_map(self, *, deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        rows = self.items(deadline=deadline) if deadline is not None else self.items()
+        return {str(i.get("itemId")): i for i in rows if i.get("itemId") is not None}
 
-    def item_names(self) -> Dict[str, str]:
-        return {k: (v.get("name") or "") for k, v in self.item_map().items()}
+    def item_names(self, *, deadline: Optional[float] = None) -> Dict[str, str]:
+        imap = self.item_map(deadline=deadline) if deadline is not None else self.item_map()
+        return {k: (v.get("name") or "") for k, v in imap.items()}
 
-    def find_item(self, query: str) -> Optional[Dict[str, Any]]:
+    def find_item(self, query: str, *, deadline: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """按名称/别名找物品（企鹅的 items 带 ``alias.zh`` 列表）。"""
         q = (query or "").strip()
         if not q:
             return None
         q = self._apply_local_alias(q)
-        items = self.items()
+        items = self.items(deadline=deadline) if deadline is not None else self.items()
         # 1) 精确
         for it in items:
             if it.get("name") == q:
@@ -437,10 +458,11 @@ class Penguin:
         open_ms = entry.get("openTime") or 0
         return open_ms <= now_ms <= close_ms
 
-    def usable_stages(self, server: str = "CN") -> List[Dict[str, Any]]:
+    def usable_stages(self, server: str = "CN", *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """过滤掉不能刷的关卡（活动已关闭、伪关卡等）。"""
         out = []
-        for s in self.stages(server):
+        stage_list = self.stages(server, deadline=deadline) if deadline is not None else self.stages(server)
+        for s in stage_list:
             sid = s.get("stageId") or ""
             code = s.get("code") or ""
             if not sid or _PSEUDO_STAGE_RE.match(sid) or _PSEUDO_STAGE_RE.match(code):
@@ -470,19 +492,22 @@ class Penguin:
         min_times: int = 30,
         server: str = "CN",
         include_event: bool = True,
+        *,
+        deadline: Optional[float] = None,
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         """找出掉率最高的关卡。
 
         返回 ``(item, [{stage, rate, times, ap_cost, expected_ap}...])``，
         其中 ``expected_ap = apCost / rate`` 即"平均理智一件"。
         """
-        item = self.find_item(item_query)
+        item = self.find_item(item_query, deadline=deadline) if deadline is not None else self.find_item(item_query)
         if item is None:
             return None, []
         item_id = str(item.get("itemId"))
-        stages = self.stage_map(server)
+        stages = self.stage_map(server, deadline=deadline) if deadline is not None else self.stage_map(server)
         rows: List[Dict[str, Any]] = []
-        for row in self.matrix(server):
+        mat = self.matrix(server, deadline=deadline) if deadline is not None else self.matrix(server)
+        for row in mat:
             if str(row.get("itemId")) != item_id:
                 continue
             times = row.get("times") or 0

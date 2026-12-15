@@ -192,8 +192,8 @@ def _decompress_bounded(raw: bytes, enc: str, max_out: int, url: str = "") -> by
                 raise HttpError(url, 413, b"decompressed response too large")
             if tail:
                 out_parts.append(tail)
-            if not decomp.eof and enc in ("gzip", "x-gzip"):
-                raise EOFError("truncated gzip stream")
+            if not decomp.eof and enc in ("gzip", "x-gzip", "deflate"):
+                raise EOFError(f"truncated {enc} stream")
             return b"".join(out_parts)
         except HttpError:
             raise
@@ -308,6 +308,10 @@ def _urlopen_fetch(
         except urllib.error.HTTPError as exc:
             if exc.code in (301, 302, 303, 307, 308):
                 loc = exc.headers.get("Location") if exc.headers else None
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 if not loc:
                     raise HttpError(cur_url, exc.code, b"missing redirect location") from None
                 if _hop >= _MAX_REDIRECTS:
@@ -358,7 +362,7 @@ def _httpx_fetch_once(
                 if status in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("Location") or resp.headers.get("location")
                     if not loc:
-                        return status, b"missing redirect location"
+                        raise HttpError(cur_url, status, b"missing redirect location")
                     if _hop >= _MAX_REDIRECTS:
                         raise HttpError(cur_url, 310, b"too many redirects")
                     cur_url = _validate_url(urllib.parse.urljoin(cur_url, loc))
@@ -367,6 +371,8 @@ def _httpx_fetch_once(
                         cur_body = None
                         cur_hdrs.pop("Content-Type", None)
                     continue
+                if 300 <= status < 400:
+                    raise HttpError(cur_url, status, b"unexpected redirect response")
                 if status >= 400:
                     err_parts = []
                     got = 0
@@ -476,7 +482,7 @@ def _httpx_fetch_once(
                     getattr(resp, "headers", None) or {}
                 ).get("location")
                 if not loc:
-                    return status, b"missing redirect location"
+                    raise HttpError(cur_url, status, b"missing redirect location")
                 if _hop >= _MAX_REDIRECTS:
                     raise HttpError(cur_url, 310, b"too many redirects")
                 cur_url = _validate_url(urllib.parse.urljoin(cur_url, loc))
@@ -488,7 +494,7 @@ def _httpx_fetch_once(
             raw_content = resp.content
             if status >= 400:
                 return status, raw_content[:2000]
-            if len(raw_content) > max_decompressed_bytes:
+            if len(raw_content) > max(max_bytes, max_decompressed_bytes):
                 raise HttpError(cur_url, 413, b"response body too large")
             return status, raw_content
     raise HttpError(cur_url, 310, b"too many redirects")
@@ -574,6 +580,8 @@ def fetch(
                             deadline=deadline,
                         )
                     raise
+                if 300 <= status < 400:
+                    raise HttpError(url, status, content[:2000])
                 if status >= 400:
                     payload = content[:2000]
                     if status in (429, 500, 502, 503, 504) and attempt < retries - 1:
@@ -598,18 +606,24 @@ def fetch(
             raise
         except urllib.error.HTTPError as exc:
             payload = b""
+            code = exc.code
             try:
                 payload = exc.read(2000)
             except Exception:
                 pass
-            if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
-                last = HttpError(url, exc.code, payload)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            if code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                last = HttpError(url, code, payload)
                 sleep_s = backoff * (attempt + 1)
                 if deadline is not None and deadline - time.monotonic() <= sleep_s + 0.5:
                     break
                 time.sleep(sleep_s)
                 continue
-            raise HttpError(url, exc.code, payload) from None
+            raise HttpError(url, code, payload) from None
         except Exception as exc:  # 网络抖动
             last = exc
             if attempt < retries - 1:

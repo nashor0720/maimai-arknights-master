@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import math
 import os
 import re
 import threading
@@ -98,8 +99,47 @@ def _normalize_https(url: str) -> str:
     return raw
 
 
+_MAX_SAFE_COUNT = 1_000_000_000_000_000_000  # 1e18
+_MAX_SAFE_DURATION = 1_000_000_000_000  # 1e12 秒
+_CQ_TAG_RE = re.compile(r"\[\s*CQ\s*:", re.I)
+_HTML_BRACKET_L_RE = re.compile(r"&#(?:91|x0*5b);", re.I)
+_HTML_BRACKET_R_RE = re.compile(r"&#(?:93|x0*5d);", re.I)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CAPTION_WS_RE = re.compile(r"[\r\n\t]+")
+
+
+def _sanitize_caption_text(val: Any, *, max_len: int = 120) -> str:
+    """清洗外站（B 站标题/作者/标签）文本：中和 OneBot CQ 码与实体转义、去控制符与换行并限长。"""
+    s = str(val or "")
+    s = _CTRL_CHARS_RE.sub("", s)
+    s = _CAPTION_WS_RE.sub(" ", s)
+    s = _HTML_BRACKET_L_RE.sub("［", s)
+    s = _HTML_BRACKET_R_RE.sub("］", s)
+    s = _CQ_TAG_RE.sub("［CQ:", s)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    if max_len > 1 and len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def _safe_nonneg_int(val: Any, cap: int) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return max(0, min(cap, val))
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num) or num <= 0:
+        return 0
+    if num >= float(cap):
+        return cap
+    return int(num)
+
+
 def format_duration(seconds: int) -> str:
-    sec = max(0, int(seconds or 0))
+    sec = _safe_nonneg_int(seconds, _MAX_SAFE_DURATION)
     h, rem = divmod(sec, 3600)
     m, s = divmod(rem, 60)
     if h > 0:
@@ -108,7 +148,7 @@ def format_duration(seconds: int) -> str:
 
 
 def format_count(n: int) -> str:
-    val = max(0, int(n or 0))
+    val = _safe_nonneg_int(n, _MAX_SAFE_COUNT)
     if val >= 100_000_000:
         return f"{val / 100_000_000:.1f}亿"
     if val >= 10_000:
@@ -336,28 +376,37 @@ def format_guide_caption(
     event_label: str = "",
     extra_videos: Sequence[BiliVideo] = (),
 ) -> str:
-    """生成紧随卡片图发送的简洁固定文案（含可点击 B 站直达链接）。"""
-    title = (video.title or "").strip() or video.bvid
+    """生成紧随卡片图发送的简洁固定文案（含可点击 B 站直达链接，已清洗外站 CQ 注入）。"""
+    bvid_clean = _sanitize_caption_text(video.bvid, max_len=32)
+    title = _sanitize_caption_text(video.title, max_len=120) or bvid_clean
+    author = _sanitize_caption_text(video.author, max_len=48)
+    label_clean = _sanitize_caption_text(event_label, max_len=80)
     meta_parts: List[str] = []
-    if video.author:
-        meta_parts.append(f"UP：{video.author}")
-    if video.duration > 0:
-        dur = video.duration_text + (f" · 共{video.pages}P" if video.pages > 1 else "")
+    if author:
+        meta_parts.append(f"UP：{author}")
+    dur_val = _safe_nonneg_int(video.duration, _MAX_SAFE_DURATION)
+    pages_val = _safe_nonneg_int(video.pages, 9999)
+    if dur_val > 0:
+        dur = format_duration(dur_val) + (f" · 共{pages_val}P" if pages_val > 1 else "")
         meta_parts.append(f"时长：{dur}")
-    if event_label:
-        meta_parts.append(f"关联：{event_label}")
+    if label_clean:
+        meta_parts.append(f"关联：{label_clean}")
     lines = [f"【摆完挂机攻略】{title}"]
     if meta_parts:
         lines.append("｜".join(meta_parts))
-    if video.url:
-        lines.append(video.url)
+    url_clean = _sanitize_caption_text(video.url, max_len=200)
+    if url_clean:
+        lines.append(url_clean)
     extras = [v for v in (extra_videos or ()) if v.bvid and v.bvid != video.bvid][:3]
     if extras:
         lines.append("")
         lines.append("其他近期攻略：")
         for ev in extras:
-            who = f"[{ev.author}] " if ev.author else ""
-            lines.append(f"· {who}{ev.title} ({ev.bvid})")
+            ev_author = _sanitize_caption_text(ev.author, max_len=40)
+            ev_title = _sanitize_caption_text(ev.title, max_len=90)
+            ev_bvid = _sanitize_caption_text(ev.bvid, max_len=32)
+            who = f"[{ev_author}] " if ev_author else ""
+            lines.append(f"· {who}{ev_title} ({ev_bvid})")
     return "\n".join(lines)
 
 

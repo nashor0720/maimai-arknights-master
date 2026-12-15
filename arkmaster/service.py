@@ -146,7 +146,8 @@ class ArkService:
         self._stage_cache_ts: float = 0.0
         self._stage_inflight: Optional[Dict[str, Any]] = None
         self._stage_gen: int = 0
-        self._sk_mod_sig: Tuple[int, int] = (-1, -1)
+        self._sk_mod_sig: Optional[Tuple[int, int]] = None
+        self._sk_mod_files: Dict[str, Tuple[int, int, str, Tuple[str, ...], Tuple[str, ...]]] = {}
         self._sk_mod_cache: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
         self._allowed_img_cache: Tuple[float, set[str]] = (0.0, set())
         self._cal_card_cache: Tuple[str, float, bytes] = ("", 0.0, b"")
@@ -274,6 +275,9 @@ class ArkService:
             inflight_stage = self._stage_inflight
             self._stage_inflight = None
             self._allowed_img_cache = (0.0, set())
+            self._sk_mod_sig = None
+            self._sk_mod_files.clear()
+            self._sk_mod_cache = ({}, {})
             self._cal_card_cache = ("", 0.0, b"")
             self._card_cache.clear()
             self._card_cache_bytes = 0
@@ -650,19 +654,33 @@ class ArkService:
             i = num_map[low]
             return i if i < len(valid_mods) else None
         # 2) 类型后缀：X / Y / Δ(delta/d/三角) / 特限(α/alpha/a)
-        wanted_suffixes: Tuple[str, ...] = ()
-        if low in ("x",):
-            wanted_suffixes = ("-x", "x")
-        elif low in ("y",):
-            wanted_suffixes = ("-y", "y")
+        # PRTS type_label 形如 "EXE-Y"、"MYC-X"、"CHA-Δ"、"PIS-α"；
+        # 按尾缀/精确值匹配，严禁裸子串 `"x" in tl` 导致 EXE-Y / HEX-Y 误中 X 或 MYC-X / SKY-X 误中 Y。
+        wanted_tail: Tuple[str, ...] = ()
+        wanted_exact: Tuple[str, ...] = ()
+        wanted_contains: Tuple[str, ...] = ()
+        if low == "x":
+            wanted_tail = ("-x",)
+            wanted_exact = ("x",)
+        elif low == "y":
+            wanted_tail = ("-y",)
+            wanted_exact = ("y",)
         elif low in ("Δ", "δ", "delta", "d", "三角"):
-            wanted_suffixes = ("-δ", "-Δ", "-d", "δ", "Δ")
+            wanted_tail = ("-δ", "-Δ", "-d")
+            wanted_exact = ("δ", "Δ", "d", "delta")
+            wanted_contains = ("δ", "Δ")
         elif low in ("α", "alpha", "a", "特限", "肉鸽", "集成战略"):
-            wanted_suffixes = ("-α", "α", "特限")
-        if wanted_suffixes:
+            wanted_tail = ("-α", "-a")
+            wanted_exact = ("α", "a", "alpha")
+            wanted_contains = ("α", "特限")
+        if wanted_tail or wanted_exact or wanted_contains:
             for i, m in enumerate(valid_mods):
-                tl = (m.type_label or "").lower()
-                if any(tl.endswith(sfx) or sfx in tl for sfx in wanted_suffixes):
+                tl = (m.type_label or "").strip().lower()
+                if (
+                    tl in wanted_exact
+                    or any(tl.endswith(sfx) for sfx in wanted_tail)
+                    or any(tok in tl for tok in wanted_contains)
+                ):
                     return i
             return -1  # 明确指定了类型但该干员没有该类型模组
         # 3) 模组名匹配
@@ -878,7 +896,12 @@ class ArkService:
         return "\n".join(lines)
 
     def cached_skill_module_index(self) -> Tuple[Dict[str, str], Dict[str, str]]:
-        """扫描本地已缓存的 PRTS 干员 wikitext，构建 {技能名: 干员名} 与 {模组名: 干员名} 索引（按文件签名缓存，避免反复全盘重扫）。"""
+        """扫描本地已缓存的 PRTS 干员 wikitext，增量构建 {技能名: 干员名} 与 {模组名: 干员名} 索引。
+
+        - 逐文件按 ``(mtime_ns, size)`` 增量缓存，仅解析新增/变更文件；
+        - 先检查原文是否包含 ``{{CharinfoV2``，快速跳过日历/敌人/Cargo 缓存；
+        - 同一裸技能/模组名归属 ``>=2`` 个不同干员时（如通用技能「强力击·γ型」），从反查表剔除以防误归属。
+        """
         import json as _json
         from pathlib import Path as _Path
         from .model import parse_operator
@@ -886,46 +909,87 @@ class ArkService:
         prts_dir = _Path(self.config.cache_dir) / "prts"
         if not prts_dir.is_dir():
             return {}, {}
-        files = list(prts_dir.rglob("*.json"))
+        cur_stats: Dict[str, Tuple[int, int]] = {}
         max_mtime = 0
-        for fp in files:
+        for fp in prts_dir.rglob("*.json"):
             try:
-                mt = fp.stat().st_mtime_ns
-                if mt > max_mtime:
-                    max_mtime = mt
+                st = fp.stat()
             except OSError:
                 continue
-        sig = (len(files), max_mtime)
+            mt = int(st.st_mtime_ns)
+            sz = int(st.st_size)
+            cur_stats[str(fp)] = (mt, sz)
+            if mt > max_mtime:
+                max_mtime = mt
+        sig = (len(cur_stats), max_mtime)
         with self._lock:
-            if sig == self._sk_mod_sig and (self._sk_mod_cache[0] or self._sk_mod_cache[1]):
+            prev_files = dict(self._sk_mod_files)
+            if (
+                self._sk_mod_sig is not None
+                and sig == self._sk_mod_sig
+                and len(prev_files) == len(cur_stats)
+                and all(
+                    (entry := prev_files.get(k)) is not None
+                    and entry[0] == mt_sz[0]
+                    and entry[1] == mt_sz[1]
+                    for k, mt_sz in cur_stats.items()
+                )
+            ):
                 return dict(self._sk_mod_cache[0]), dict(self._sk_mod_cache[1])
 
-        skills_map: Dict[str, str] = {}
-        mods_map: Dict[str, str] = {}
         max_file_bytes = 2 * 1024 * 1024
-        for fp in files:
+        new_files: Dict[str, Tuple[int, int, str, Tuple[str, ...], Tuple[str, ...]]] = {}
+        for fp_key, (mt, sz) in cur_stats.items():
+            prev = prev_files.get(fp_key)
+            if prev is not None and prev[0] == mt and prev[1] == sz:
+                new_files[fp_key] = prev
+                continue
+            if sz > max_file_bytes:
+                new_files[fp_key] = (mt, sz, "", (), ())
+                continue
             try:
-                if fp.stat().st_size > max_file_bytes:
+                raw = _Path(fp_key).read_text(encoding="utf-8")
+                if "{{CharinfoV2" not in raw:
+                    new_files[fp_key] = (mt, sz, "", (), ())
                     continue
-                blob = _json.loads(fp.read_text(encoding="utf-8"))
-                data = blob.get("data")
+                blob = _json.loads(raw)
+                data = blob.get("data") if isinstance(blob, dict) else None
                 if not isinstance(data, str) or "{{CharinfoV2" not in data:
+                    new_files[fp_key] = (mt, sz, "", (), ())
                     continue
                 op = parse_operator(data, "")
-                if not op.name:
+                op_name = (op.name or "").strip()
+                if not op_name:
+                    new_files[fp_key] = (mt, sz, "", (), ())
                     continue
-                for sk in op.skills:
-                    if sk.name and len(sk.name) >= 2:
-                        skills_map[sk.name] = op.name
-                for m in op.modules:
-                    clean_name = (m.name or "").strip("《》")
-                    if clean_name and len(clean_name) >= 2:
-                        mods_map[clean_name] = op.name
+                sk_names = tuple(dict.fromkeys(
+                    sk.name for sk in op.skills if sk.name and len(sk.name) >= 2
+                ))
+                mod_names = tuple(dict.fromkeys(
+                    clean
+                    for m in op.modules
+                    if (clean := (m.name or "").strip("《》")) and len(clean) >= 2
+                ))
+                new_files[fp_key] = (mt, sz, op_name, sk_names, mod_names)
             except Exception:
+                new_files[fp_key] = (mt, sz, "", (), ())
+
+        skill_owners: Dict[str, set[str]] = {}
+        mod_owners: Dict[str, set[str]] = {}
+        for _mt, _sz, op_name, sk_names, mod_names in new_files.values():
+            if not op_name:
                 continue
+            for sname in sk_names:
+                skill_owners.setdefault(sname, set()).add(op_name)
+            for mname in mod_names:
+                mod_owners.setdefault(mname, set()).add(op_name)
+        skills_map = {k: next(iter(v)) for k, v in skill_owners.items() if len(v) == 1}
+        mods_map = {k: next(iter(v)) for k, v in mod_owners.items() if len(v) == 1}
         with self._lock:
-            self._sk_mod_sig = sig
-            self._sk_mod_cache = (dict(skills_map), dict(mods_map))
+            if not self._closed:
+                self._sk_mod_sig = sig
+                self._sk_mod_files = new_files
+                self._sk_mod_cache = (dict(skills_map), dict(mods_map))
         return skills_map, mods_map
 
     def _log_drop_warn(self, prefix: str, item: str, exc: Exception) -> None:
@@ -1003,7 +1067,7 @@ class ArkService:
             if icon_name:
                 tasks.append(lambda n=icon_name: self.store.icon("item", n))
 
-        if len(tasks) < 2:
+        if not tasks:
             return True
 
         def _safe_run(fn: Callable[[], Any]) -> None:
@@ -1053,6 +1117,7 @@ class ArkService:
             limit=max(limit * 3, 12),
             min_times=min_times,
             include_event=include_event,
+            deadline=eff_deadline,
         )
         if not raw and min_times > 5:
             # 稀有材料（例如晶体电子单元）单关样本常常很少，降低门槛再试一次
@@ -1061,14 +1126,20 @@ class ArkService:
                 limit=max(limit * 3, 12),
                 min_times=5,
                 include_event=include_event,
+                deadline=eff_deadline,
             )
             used_min_times = 5
-        zone = self._zone_map()
+        zone = self._zone_map(deadline=eff_deadline)
         for row in raw:
             row["zone_name"] = zone.get(row.get("zone_id", ""), "")
         # found 可能是 None（材料名不存在），这里不能直接 .get
-        value_ap = self.item_sanity_value((found or {}).get("name") or item)
-        rows = build_rows(raw, self._stages_cached(), value_ap, limit=limit)
+        value_ap = self.item_sanity_value((found or {}).get("name") or item, deadline=eff_deadline)
+        try:
+            stage_table = self._stages_cached(deadline=eff_deadline)
+        except Exception as exc:
+            _LOG.warning("关卡综合效率表计算失败，降级仅展示目标材料效率：%s", exc)
+            stage_table = []
+        rows = build_rows(raw, stage_table, value_ap, limit=limit)
         return found, rows, value_ap, used_min_times
 
     def drop_table(
@@ -1080,12 +1151,12 @@ class ArkService:
         )
         return found, rows, value_ap
 
-    def _resolve_item_value_info(self, name: str) -> Dict[str, Any]:
+    def _resolve_item_value_info(self, name: str, *, deadline: Optional[float] = None) -> Dict[str, Any]:
         """按材料名查找一图流估值记录；子串兜底严格要求双端 ≥2 字，防止单字「糖/碳」错配未知材料。"""
         if not name:
             return {}
         try:
-            values = self.yituliu_values()
+            values = self.yituliu_values(deadline=deadline) if deadline is not None else self.yituliu_values()
         except Exception:
             return {}
         info = values.get(name)
@@ -1103,9 +1174,9 @@ class ArkService:
                     break
         return dict(info) if isinstance(info, dict) else {}
 
-    def item_sanity_value(self, name: str) -> float:
+    def item_sanity_value(self, name: str, *, deadline: Optional[float] = None) -> float:
         """材料按理智折算的价值（一图流 itemValueAp），找不到或非有限数返回 0。"""
-        info = self._resolve_item_value_info(name)
+        info = self._resolve_item_value_info(name, deadline=deadline)
         if not info:
             return 0.0
         try:
@@ -1169,13 +1240,13 @@ class ArkService:
         )
         return png, summary
 
-    def _zone_map(self) -> Dict[str, str]:
+    def _zone_map(self, *, deadline: Optional[float] = None) -> Dict[str, str]:
         try:
-            return self.yituliu.zone_names()
+            return self.yituliu.zone_names(deadline=deadline) if deadline is not None else self.yituliu.zone_names()
         except Exception:
             return {}
 
-    def _stages_cached(self) -> List[Dict[str, Any]]:
+    def _stages_cached(self, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，统一每趟独立 single-flight 容器防惊群与误覆盖）。"""
         ttl = min(float(self.config.drops_ttl or 21600), float(self.config.yituliu_ttl or 43200))
         for _attempt in range(2):
@@ -1207,6 +1278,8 @@ class ArkService:
                     else self._STAGE_COLD_WAIT_TIMEOUT
                 )
                 wait_s = self._STAGE_WAIT_TIMEOUT if has_stale else cold_wait
+                if deadline is not None:
+                    wait_s = max(0.1, min(wait_s, deadline - time.monotonic()))
                 signaled = wait_slot["ev"].wait(timeout=wait_s)
                 if self._closed:
                     return list(self._stage_cache or [])
@@ -1218,6 +1291,8 @@ class ArkService:
                     # 有旧缓存且等待超时：立刻返回旧缓存不阻塞交互查询
                     if self._stage_cache is not None:
                         return self._stage_cache
+                    if deadline is not None and time.monotonic() >= deadline - 0.1:
+                        raise TimeoutError("关卡综合效率表计算超时")
                     if self._stage_inflight is wait_slot:
                         self._stage_gen += 1
                         owner_slot = {
@@ -1232,7 +1307,7 @@ class ArkService:
             try:
                 if owner_slot is None:
                     raise RuntimeError("stage_values owner_slot 未初始化")
-                computed = self.stage_values()
+                computed = self.stage_values(deadline=deadline) if deadline is not None else self.stage_values()
                 owner_slot["val"] = computed
                 owner_slot["ok"] = True
                 with self._lock:
@@ -1252,19 +1327,21 @@ class ArkService:
         with self._lock:
             if self._stage_cache is not None:
                 return self._stage_cache
-        return self.stage_values()
+        return self.stage_values(deadline=deadline) if deadline is not None else self.stage_values()
 
     # ------------------------------------------------------------ 性价比
-    def stage_values(self) -> List[Dict[str, Any]]:
+    def stage_values(self, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """算全关卡性价比：``Σ(掉率 × 材料价值) / 理智``。
 
         一图流没有现成的关卡效率接口，这里用「企鹅物流掉率 × 一图流材料估值」自己算。
         """
-        names = self.penguin.item_names()
-        usable = {s["stageId"]: s for s in self.penguin.usable_stages()}
+        names = self.penguin.item_names(deadline=deadline) if deadline is not None else self.penguin.item_names()
+        usable_list = self.penguin.usable_stages(deadline=deadline) if deadline is not None else self.penguin.usable_stages()
+        usable = {s["stageId"]: s for s in usable_list}
         min_times = self.config.min_samples
         agg: Dict[str, List[Tuple[str, float]]] = {}
-        for row in self.penguin.matrix():
+        mat_rows = self.penguin.matrix(deadline=deadline) if deadline is not None else self.penguin.matrix()
+        for row in mat_rows:
             sid = row.get("stageId") or ""
             if sid not in usable:
                 continue
@@ -1280,17 +1357,25 @@ class ArkService:
             (sid, int(usable[sid].get("apCost") or 0), drops)
             for sid, drops in agg.items()
         ]
-        ranked = self.yituliu.efficiency_rank(
-            payload, limit=10 ** 6, sample_size=self.config.sample_size
+        ranked = (
+            self.yituliu.efficiency_rank(
+                payload, limit=10 ** 6, sample_size=self.config.sample_size, deadline=deadline
+            )
+            if deadline is not None
+            else self.yituliu.efficiency_rank(
+                payload, limit=10 ** 6, sample_size=self.config.sample_size
+            )
         )
-        zone = self._zone_map()
+        zone = self._zone_map(deadline=deadline)
         for row in ranked:
             stage = usable.get(row["stage_id"], {})
             row["stage"] = stage.get("code") or row["stage_id"]
             row["zone"] = zone.get(stage.get("zoneId") or "", "")
         return ranked
 
-    def yituliu_values(self) -> Dict[str, Dict[str, Any]]:
+    def yituliu_values(self, *, deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        if deadline is not None:
+            return self.yituliu.item_values(self.config.sample_size, deadline=deadline)
         return self.yituliu.item_values(self.config.sample_size)
 
     def yitilium_values(self) -> Dict[str, Dict[str, Any]]:
@@ -1549,7 +1634,11 @@ class ArkService:
             rows: List[Dict[str, Any]] = []
             for row in (bans.get(bucket) or [])[:8]:
                 prog = row.get("progress")
-                prog_f = float(prog) if isinstance(prog, (int, float)) else 0.0
+                prog_f: Optional[float] = (
+                    float(prog)
+                    if isinstance(prog, (int, float)) and not isinstance(prog, bool) and math.isfinite(float(prog))
+                    else None
+                )
                 shop_set = set(row.get("shop_ops") or [])
                 lim_set = set(row.get("limited_ops") or [])
                 six_list = list(row.get("six_list") or [])[:8]
@@ -1557,7 +1646,7 @@ class ArkService:
                 rows.append({
                     **row,
                     "progress": prog_f,
-                    "progress_text": f"{prog_f:.0f}%",
+                    "progress_text": f"{prog_f:.0f}%" if prog_f is not None else "",
                     "banner_img": "",
                     "six_ops": [
                         {"name": n, "shop": n in shop_set, "limited": n in lim_set}
@@ -1575,11 +1664,15 @@ class ArkService:
             rows = []
             for row in (acts.get(bucket) or [])[:8]:
                 prog = row.get("progress")
-                prog_f = float(prog) if isinstance(prog, (int, float)) else 0.0
+                prog_f = (
+                    float(prog)
+                    if isinstance(prog, (int, float)) and not isinstance(prog, bool) and math.isfinite(float(prog))
+                    else None
+                )
                 rows.append({
                     **row,
                     "progress": prog_f,
-                    "progress_text": f"{prog_f:.0f}%",
+                    "progress_text": f"{prog_f:.0f}%" if prog_f is not None else "",
                     "thumb": "",
                 })
             enriched_acts[bucket] = rows

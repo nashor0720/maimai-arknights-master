@@ -284,11 +284,28 @@ class Recruit:
             obtain_failed = False
             if hasattr(self.prts, "recruit_pool_names"):
                 try:
-                    obtain_names = self.prts.recruit_pool_names(refresh=refresh)
+                    obtain_names = set(self.prts.recruit_pool_names(refresh=refresh) or ())
                 except Exception as exc:
                     obtain_failed = True
-                    _LOG.warning("公招 char_obtain 池拉取失败，将缩短缓存有效期并在 5 分钟后重试：%s", exc)
+                    _LOG.warning("公招 char_obtain 池拉取失败，优先沿用旧池并在 5 分钟后重试：%s", exc)
                     obtain_names = set()
+                if not obtain_names:
+                    obtain_failed = True
+            else:
+                obtain_failed = True
+
+            if obtain_failed:
+                # 若内存中已有之前完整构建的公招池，绝不用残缺兜底池覆写污染（缩短 5 分钟后自动重试刷新）
+                with self._lock:
+                    if self._pool is not None:
+                        self._pool_ts = time.time() - max(0.0, ttl - 300.0)
+                        return self._pool
+
+            # 仅冷启动且无 char_obtain 缓存时才走离线兜底：使用官方 16 名 3★ 公招白名单，排除未进公招的卡缇与 5 名预备干员
+            _FALLBACK_3STAR_RECRUIT = frozenset({
+                "克洛丝", "史都华德", "安德切尔", "安赛尔", "斑点", "月见夜", "梓兰", "泡普卡",
+                "炎熔", "玫兰莎", "空爆", "米格鲁", "翎羽", "芙蓉", "芬", "香草",
+            })
 
             pool: Dict[str, RecruitOp] = {}
             rows: List[Dict[str, str]] = []
@@ -329,7 +346,9 @@ class Recruit:
                     if rarity <= 3 and cn not in obtain_names:
                         continue
                 else:
-                    # 离线兜底：1★ 与 4★+ 必须在「公开招募」页面出现过
+                    # 离线兜底：1★ 与 4★+ 必须在「公开招募」页面出现过；3★ 严格限定官方 16 名白名单
+                    if rarity == 3 and cn not in _FALLBACK_3STAR_RECRUIT:
+                        continue
                     if (rarity == 1 or rarity >= 4) and cn not in page_names:
                         continue
 

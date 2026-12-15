@@ -29,7 +29,24 @@ _CHANGE_DIRS = {"+", "-", "up", "down", "↑", "↓", "上升", "下降", "增",
 
 
 def strip_comments(text: str) -> str:
-    return _COMMENT_RE.sub("", text)
+    """线性 O(n) 移除 HTML 注释，避免未闭合 ``<!--`` 引发正则 O(n²) 回溯。"""
+    if "<!--" not in text:
+        return text
+    out: List[str] = []
+    i = 0
+    while True:
+        j = text.find("<!--", i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        k = text.find("-->", j + 4)
+        if k < 0:
+            # 后续已不存在闭合 '-->'，保留原文剩余片段并立即终止
+            out.append(text[i:])
+            break
+        out.append(text[i:j])
+        i = k + 3
+    return "".join(out)
 
 
 def find_templates(
@@ -161,55 +178,47 @@ def parse_template(body: str) -> Tuple[str, Dict[str, str], List[str]]:
 
 
 def clean_links(text: str) -> str:
-    """消解 ``[[目标|显示文本]]``。
+    """消解 ``[[目标|显示文本]]``（线性 O(n) 栈式扫描，防未闭合 ``[[`` 退化为 O(n²)）。
 
     PRTS 的链接目标里可能出现方括号（如 ``[[术语斗[ba]d.aptopsis|凋亡损伤]]``），
-    所以不能用一个简单正则，需要按 ``[[`` / ``]]`` 配平来扫描。
+    因此按 ``[[`` / ``]]`` 配平扫描，同时对未闭合片段一次记栈不重复回扫。
     """
-    out: List[str] = []
-    i = 0
+    if "[[" not in text:
+        return text
     n = len(text)
-    while True:
-        j = text.find("[[", i)
-        if j < 0:
-            out.append(text[i:])
-            break
-        out.append(text[i:j])
-        depth = 0
-        pipe = -1
-        k = j
-        closed = False
-        while k < n:
-            if text.startswith("[[", k):
-                depth += 1
-                k += 2
-                continue
-            if text.startswith("]]", k):
-                depth -= 1
-                if depth == 0:
-                    closed = True
-                    break
-                k += 2
-                continue
-            if text[k] == "|" and depth == 1 and pipe < 0:
-                pipe = k
-            k += 1
-        if not closed:
-            # 跳过未闭合的 '[['，继续扫描后续完整链接
-            out.append(text[j : j + 2])
-            i = j + 2
+    stack: List[Tuple[int, int]] = []  # (start_idx, first_pipe_idx)
+    spans: List[Tuple[int, int, str]] = []
+    i = 0
+    while i < n:
+        if text.startswith("[[", i):
+            stack.append((i, -1))
+            i += 2
             continue
-        inner = text[j + 2 : k]
-        if pipe >= 0:
-            label = text[pipe + 1 : k]
-        else:
-            label = inner
-        # 文件/分类链接不显示文字
-        target = inner.split("|", 1)[0].strip()
-        if target.lower().startswith(("file:", "image:", "文件:", "分类:", "category:")):
-            label = ""
+        if text.startswith("]]", i) and stack:
+            start, pipe = stack.pop()
+            if not stack:
+                inner = text[start + 2 : i]
+                label = text[pipe + 1 : i] if pipe >= 0 else inner
+                target = inner.split("|", 1)[0].strip()
+                if target.lower().startswith(("file:", "image:", "文件:", "分类:", "category:")):
+                    label = ""
+                spans.append((start, i + 2, label))
+            i += 2
+            continue
+        if text[i] == "|" and len(stack) == 1 and stack[0][1] < 0:
+            stack[0] = (stack[0][0], i)
+        i += 1
+    if not spans:
+        return text
+    out: List[str] = []
+    pos = 0
+    for start, end, label in spans:
+        if start < pos:
+            continue
+        out.append(text[pos:start])
         out.append(label)
-        i = k + 2
+        pos = end
+    out.append(text[pos:])
     return "".join(out)
 
 
@@ -328,25 +337,25 @@ def parse_float(value: str, default: float = 0.0) -> float:
 
 
 def section(wikitext: str, title: str, level: int = 2) -> str:
-    """取出 ``==title==``（兼容两侧空白 ``== title ==``）到下一个同级或更高级标题之间的内容。"""
+    """取出 ``==title==``（兼容两侧空白与 CRLF 换行）到下一个同级或更高级标题之间的内容。"""
     lv = max(1, int(level))
     hdr_re = re.compile(
-        r"^={" + str(lv) + r"}[ \t]*" + re.escape(title) + r"[ \t]*={" + str(lv) + r"}[ \t]*$",
+        r"^={" + str(lv) + r"}[ \t]*" + re.escape(title) + r"[ \t]*={" + str(lv) + r"}[ \t]*\r?$",
         re.M,
     )
     hit = hdr_re.search(wikitext)
     if not hit:
         return ""
     start = hit.end()
-    pattern = re.compile(r"^={1,%d}[^=\r\n]+={1,%d}[ \t]*$" % (lv, lv), re.M)
+    pattern = re.compile(r"^={1,%d}[^=\r\n]+={1,%d}[ \t]*\r?$" % (lv, lv), re.M)
     m = pattern.search(wikitext, start)
     return wikitext[start : m.start()] if m else wikitext[start:]
 
 
 def subsections(wikitext: str, level: int = 3) -> List[Tuple[str, str]]:
-    """按指定层级切分小节，返回 ``[(标题, 内容)]``。"""
+    """按指定层级切分小节（兼容 CRLF），返回 ``[(标题, 内容)]``。"""
     lv = max(1, int(level))
-    pattern = re.compile(r"^={%d}([^=\r\n]+)={%d}[ \t]*$" % (lv, lv), re.M)
+    pattern = re.compile(r"^={%d}([^=\r\n]+)={%d}[ \t]*\r?$" % (lv, lv), re.M)
     marks = list(pattern.finditer(wikitext))
     out: List[Tuple[str, str]] = []
     for i, m in enumerate(marks):

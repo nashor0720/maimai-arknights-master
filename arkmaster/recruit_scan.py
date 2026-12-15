@@ -84,13 +84,14 @@ _NORM_H = 40          # 文字归一化后的高度
 _MIN_SCORE = 0.45     # 最佳匹配的最低相关系数
 _MIN_MARGIN = 0.10    # 与次优的最小差距（区分标签主要靠这个，不靠绝对分）
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024   # 单张待识别原图字节上限（与入口 8MB 构成双重兜底）
-_MAX_IMAGE_PIXELS = 25_000_000        # 25MP 像素上限，防止超大 PNG/JPEG 解压炸弹 OOM
-_MAX_IMAGE_DIM = 8192                 # 单边像素上限，拦住 25000000x1 极端细长图
+_MAX_IMAGE_PIXELS = 16_000_000        # 16MP 像素上限，防止超大 PNG/JPEG 解压炸弹 OOM
+_MAX_IMAGE_DIM = 4096                 # 单边像素上限，拦住极端细长图并控制解码峰值内存
 _MAX_RUNS = 100_000                   # 连通域行游程上限，防棋盘格/高频噪点 CPU DoS
 _MAX_RAW_COMPONENTS = 1500            # 原始连通域上限
 _MAX_CANDIDATE_BOXES = 64             # 单图至多评估的候选框总数
 _MAX_COLOR_CANDIDATES = 32            # 单色彩通道至多评估的候选框数
 _SCAN_TIME_BUDGET_SEC = 4.0           # 单次识图内部 CPU 预算（避免超时后后台线程被永久钉死）
+_SCAN_SEM_TIMEOUT_SEC = 2.5           # 识图并发信号量等待上限，防止上游 wait_for 超时后线程长期堆积
 _TEMPLATES_MAX = 128
 _STRETCH_CACHE_MAX = 256
 
@@ -98,7 +99,7 @@ _SCAN_LOCK = threading.Lock()
 _SCAN_SEM = threading.BoundedSemaphore(2)
 _TEMPLATES: "OrderedDict[str, Any]" = OrderedDict()
 _STRETCH_CACHE: "OrderedDict[Tuple[str, int], Any]" = OrderedDict()
-_CACHE_MAX = 4
+_CACHE_MAX = 16
 
 
 class ScanError(Exception):
@@ -646,13 +647,18 @@ def read_tags_detail(
                 _DETAIL_CACHE.move_to_end(key)
                 tags, uncertain, ui_ok = _DETAIL_CACHE[key]
                 return list(tags), list(uncertain), ui_ok
+    acquired = _SCAN_SEM.acquire(timeout=_SCAN_SEM_TIMEOUT_SEC)
+    if not acquired:
+        _LOG.debug("公招识图并发队列繁忙（等待 >%.1fs），跳过本张截图", _SCAN_SEM_TIMEOUT_SEC)
+        return [], [], False
     try:
-        with _SCAN_SEM:
-            tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
+        tags, uncertain, ui_ok = _read_tags_uncached(source, debug)
     except (ScanError, ScanUnavailable):
         raise
     except RuntimeError as exc:
         raise ScanUnavailable(str(exc)) from exc
+    finally:
+        _SCAN_SEM.release()
     if key is not None:
         with _SCAN_LOCK:
             _DETAIL_CACHE[key] = (list(tags), list(uncertain), ui_ok)
@@ -825,8 +831,14 @@ def _read_tags_uncached(
     )
 
     detect = plain | smooth
+    if time.monotonic() > deadline:
+        return [], [], False
     # 同一行的字粘成一个整体，按钮之间的空隙保持分离
-    blobs = _dilate(detect, rx=max(4, int(width * 0.006)), ry=max(2, int(height * 0.004)))
+    rx = max(4, int(width * 0.006))
+    ry = max(2, int(height * 0.004))
+    blobs = _dilate(detect, rx=rx, ry=ry)
+    if time.monotonic() > deadline:
+        return [], [], False
 
     evaluated = 0
     for box in _components(blobs):
@@ -861,7 +873,7 @@ def _read_tags_uncached(
                 break
             sx0, sy0, sx1, sy1 = seg
             sw, sh = sx1 - sx0, sy1 - sy0
-            if sw < width * 0.02 or sw > width * 0.28:
+            if sw < width * 0.02 or sw > width * 0.36:
                 continue
             if sw / max(1, sh) < 1.2 or sw / max(1, sh) > 9.0:
                 continue
@@ -881,12 +893,15 @@ def _read_tags_uncached(
                 crop_adapt,
                 gold[sy0:sy1, sx0:sx1],
             )
-            inset = int(sh * 0.14)
+            # 仅剥离膨胀引入的外沿（不超过 rx / ry），避免局部裁切或 2x/3x/4K 放大图切掉字形上下笔画
+            raw_inset = int(sh * 0.14)
+            inset_y = min(raw_inset, ry)
+            inset_x = min(raw_inset, rx)
             best_score, best_name, second, best_probe_ratio, local_box = _match_variants(
                 variants,
                 names,
-                inset_x=inset,
-                inset_y=inset,
+                inset_x=inset_x,
+                inset_y=inset_y,
                 deadline=deadline,
             )
 
@@ -922,15 +937,51 @@ def _read_tags_uncached(
 
     # 版式校验：
     # 1) 浅色背景卡片（如插件自己渲染的白底公招结果卡，bright_ratio >= 0.71）绝不当作游戏内公招截图；
-    # 2) 至少命中 2 个标签，且若只有 2 个标签时允许同行或 3+2 双行网格内的相邻两行，字高相近且按钮底色偏暗或为已勾选彩底。
+    # 2) 无论命中 2 个还是 ≥3 个标签，均校验字高一致性、紧凑 1~2 行网格排布及暗底/高亮按钮底色，
+    #    防止深色聊天记录或单行随机文本误触发公招卡片。
     ui_ok = False
     if len(tags_out) >= 2 and bright_ratio <= 0.56:
-        boxes = [found_boxes[t] for t in tags_out if t in found_boxes]
-        if len(tags_out) >= 3:
-            ui_ok = True
-        elif len(boxes) == 2:
-            t1, t2 = tags_out[0], tags_out[1]
-            b1, b2 = boxes
+        tag_box_pairs = [(t, found_boxes[t]) for t in tags_out if t in found_boxes]
+        if len(tag_box_pairs) >= 3:
+            hs = [max(1, b[3] - b[1]) for _t, b in tag_box_pairs]
+            med_h = float(np.median(hs))
+            # 过滤字高差异过大的散落文字，检查紧凑 1~2 行网格内是否至少聚集 3 个（或 ≥2 行且 ≥3 框）有效按钮
+            consistent = [
+                (t, b, max(1, b[3] - b[1]), (b[1] + b[3]) * 0.5)
+                for t, b in tag_box_pairs
+                if 0.52 * med_h <= max(1, b[3] - b[1]) <= 1.85 * med_h
+            ]
+            if len(consistent) >= 3:
+                cys = sorted(item[3] for item in consistent)
+                # 公招 3+2 网格纵跨度通常为 1~4 倍字高；超过 5.5 倍字高则属于分散聊天文本
+                # （若只有少量异常离散点，允许取最紧凑的 3+ 连续纵坐标子集）
+                compact_ok = False
+                for i_start in range(len(cys) - 2):
+                    if cys[i_start + 2] - cys[i_start] <= med_h * 5.5:
+                        compact_ok = True
+                        break
+                # 检查局部背景是否偏暗/高亮按钮，且周围（非纯黑整图单行文本）或含已勾选彩底/明显双行网格
+                valid_bg_cnt = 0
+                has_colored = False
+                for t, b, _h, _cy in consistent:
+                    if found_colored.get(t, False):
+                        has_colored = True
+                        valid_bg_cnt += 1
+                    else:
+                        bg_med = float(np.median(raw[b[1]:b[3], b[0]:b[2]]))
+                        if bg_med < 175.0:
+                            valid_bg_cnt += 1
+                # 至少 2 个按钮或双行布局 / 亮面板背景（公招面板灰白底与深灰按钮存在明显亮度差）
+                two_rows = (max(cys) - min(cys)) > med_h * 1.1 and (max(cys) - min(cys)) <= med_h * 5.5
+                panel_contrast = bright_ratio >= 0.08 or float(np.percentile(raw, 92)) >= 145.0
+                if (
+                    compact_ok
+                    and valid_bg_cnt >= max(2, (len(consistent) + 1) // 2)
+                    and (has_colored or two_rows or (len(consistent) >= 4) or panel_contrast)
+                ):
+                    ui_ok = True
+        elif len(tag_box_pairs) == 2:
+            (t1, b1), (t2, b2) = tag_box_pairs
             h1, h2 = max(1, b1[3] - b1[1]), max(1, b2[3] - b2[1])
             cy1, cy2 = (b1[1] + b1[3]) * 0.5, (b2[1] + b2[3]) * 0.5
             cx1, cx2 = (b1[0] + b1[2]) * 0.5, (b2[0] + b2[2]) * 0.5

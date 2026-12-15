@@ -4,6 +4,29 @@
 
 ---
 
+## [2.6.14] - 2026-12-15
+
+### ✨ 活动后续新关卡播报、凌晨延后与攻略实时联动
+- **后续新关卡追加播报与分项自定义开关**：`arkmaster/calendar.py` 新增 `Calendar.starting_phases()` 独立发现 EX / S / MO 关卡及赛季新序列开放节点（与 `guide_windows()` 1:1 对齐，自动过滤商店、寻访、修订/调整/实装等非关卡公告节点并与首日活动开服时间去重）；`[broadcast]` 新增 4 项开关：`notify_phases`（后续新关卡）、`include_login_events`（签到/登录/轻量福利）、`include_reruns`（复刻活动）与 `start_at_hour`（默认 `8` 点，0~23）。
+- **凌晨静默延后与跨夜补发**：开启与新关卡播报在每日 `00:00 ~ start_at_hour:00` 期间保持静默（避免凌晨 4 点开服打扰），到 `08:00` 后自动推送；跨夜掉线时按扣除静默时段后的有效经过时长（≤12 小时）补发，确保昨晚开服提醒次日早间不丢失。
+- **攻略追踪实时联动与播报文案润色**：当全局开启 `[guide].enabled`、配置有效 UP 列表且目标群在攻略推送群内时，活动开启播报自动按群 × 开启项 × UP 实时推送态带出联动提示（区分「正在蹲更新 / 已发部分攻略 / 攻略已抢先发到群里」）；重构人设播报提示词显式纠偏宿主 `DocumentReplyGenerator` 帖子腔，剥离 `SideStory` 等 Wiki 前缀并修复 `23:55–23:59` 跨日进位，无图降级时不再误提日历图。
+
+### 🧩 MaiBot 1.4.11 深度适配与核心问题修复
+- **MaiBot 1.4.11 统一数据目录与运行时契约适配**：默认缓存目录优先落至宿主 `ctx.paths.data_dir`（首次加载自动无损迁移旧 `data/` 下 4 个轻量状态 JSON，自定义 `basic.cache_dir` 的状态文件隔离存放在 `<cache_dir>/_state/` 并兼容只读回退旧 `.parent`）；声明 `config_reload_subscriptions = ("bot",)`、适配 `int` 类型 `bot.qq_account` 与新版 `personality.get_current()` 字段；同步 `_LEGACY_NUM_BOUNDS` 范围、放宽 `handle_command` 超时至 `95000ms`、防护全新会话首条消息钩子死锁，并在 90 秒窗口内恢复 `@Tool` 最新真实发言人的管理员豁免。
+- **自然语言掉率收紧防误触**：免前缀材料名表仅收录企鹅物流 `MATERIAL` 与 `CHIP`（彻底剔除公招标签、狗粮、家具、活动道具）；移除裸「在哪 / 去哪 / 怎么得 / 怎么拿」意图词并显式排除「在哪买 / 在哪看 / 在哪抽」语境；自然语言查无掉率时静默放行绝不抢答吞消息；同步支持 `/ark 刷新日历` / `/ark 刷新活动`。
+- **公招池降级保护与紧裁切/高分屏识图恢复**：`prts.recruit_pool_names()` 失败或不完整时补齐过期磁盘缓存降级，`Recruit.pool()` 在远端异常或空集合时优先保留内存中已有健康池（冷启动 3★ 兜底收紧为 PRTS 精确 16 人白名单，排除 `卡缇` 与 `预备干员`）；公招识图 `inset_x`/`inset_y` 按膨胀半径夹紧并放宽单段宽度上限，恢复局部裁切及 2x/3x 高分屏 5/5 稳定识别（含 `高级资深干员`），同时收紧深色非公招图误判校验与像素/长边/并发超时护栏。
+- **模组匹配、攻略监测与 WebUI 状态机修复**：修复 `ArkService.match_module_index` 中 `EXE-Y`/`MYC-X` 等跨类型子串误匹配；修复 `always_monitor` 模式联动崩溃、按 UP 归属精准统计及同活动同刻双阶段（如 EX + MO）重复空刷问题；WebUI 进度抽屉改为按 `finished_at` 决定终态优先级，彻底解决新「强制刷新失败」被旧「同步完成」遮蔽，合成后台定时同步改显示不确定进度条并消除 `0s` 误报，HD 海报队列瞬时 429/繁忙错误新增 8 次封顶与指数退避。
+
+### 🛡️ 网络、解析、性能与渲染加固
+- **网络与 Wikitext 加固**：`arkmaster/net.py` 对 3xx 缺 `Location` 统一抛出 `HttpError`、为 `deflate` 补齐 `decomp.eof` 截断校验并关闭 `urllib.error.HTTPError` 句柄；`arkmaster/wikitext.py` 将 `strip_comments` / `clean_links` 重写为 O(n) 线性扫描并兼容 CRLF 章节头。
+- **服务预算、增量索引与渲染防护**：`cached_skill_module_index()` 改为按 `(mtime_ns, size)` 逐文件增量缓存并剔除跨干员冲突的通用技能名；`Penguin` 与 `Yituliu` 新增 20 秒短期失败负缓存并透传 `deadline` 防止掉率查询级联超时；B 站攻略文案清洗外站 `[CQ:` / `&#91;` / 控制符；大数格式化统一防 `OverflowError`；长活动名掉率胶囊与分 P 徽章防越界截断；技能/模组卡临时图像纳入 `try/finally` 释放；Linux 字体回退避开拉丁版 `NotoSans-Regular` 并实测 CJK 字形。
+
+### 📝 文档、工程工具与离线测试套件
+- **测试套件真离线化与全量回归**：`tests/test_plugin.py` `quick` 模式自动清洗 Windows 代理 `NO_PROXY=[::1]` 并切断全部背景同步/预热/资产预取外网链路，新增 `test_v2614_broadcast_phase_and_guide_linkage` 与 `test_v2614_audit_remediation` 回归套件及 WebUI 沙盒校验（27/27 全绿 0 跳过）。
+- **文档与发版工具完善**：更新 `README.md` 与 `config.example.toml` 补充播报新开关、8 点延后与攻略联动条件说明；`tools/check_version.py` 对未跟踪本地 `config.toml` 版本差异改为温和提示，`tools/package.py` 补充 `CHANGELOG.md` 版本一致性校验。
+
+---
+
 ## [2.6.13] - 2026-12-13
 
 ### 🧩 MaiBot 1.4.10 公招识图适配与代理容错

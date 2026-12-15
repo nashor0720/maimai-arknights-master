@@ -2294,23 +2294,32 @@ def render_skill_card(
     total_h = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN)
     content_bottom = total_h - MARGIN - footer_h - CARD_GAP
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
-    d = ImageDraw.Draw(canvas)
-    y = MARGIN
-    canvas.alpha_composite(hero, (MARGIN, y))
-    y += hero.height + CARD_GAP
-    for c in body_cards:
-        if y < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
-        y += c.height + CARD_GAP
+    try:
+        d = ImageDraw.Draw(canvas)
+        y = MARGIN
+        canvas.alpha_composite(hero, (MARGIN, y))
+        y += hero.height + CARD_GAP
+        for c in body_cards:
+            if y < content_bottom:
+                crop_h = min(c.height, content_bottom - y)
+                if crop_h < c.height:
+                    cropped = c.crop((0, 0, c.width, crop_h))
+                    try:
+                        canvas.alpha_composite(cropped, (MARGIN, y))
+                    finally:
+                        cropped.close()
+                else:
+                    canvas.alpha_composite(c, (MARGIN, y))
+            y += c.height + CARD_GAP
 
-    fy = total_h - MARGIN - footer_h
-    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
-    ff = T.fonts().regular(12)
-    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 技能专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {sk0.name if single else f'全部 {len(selected)} 个技能'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
-    out_rgb = canvas.convert("RGB")
-    _close_images([hero, canvas, *body_cards])
-    return out_rgb
+        fy = total_h - MARGIN - footer_h
+        d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
+        ff = T.fonts().regular(12)
+        d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 技能专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+        d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {sk0.name if single else f'全部 {len(selected)} 个技能'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
+        return canvas.convert("RGB")
+    finally:
+        _close_images([hero, canvas, *body_cards])
 
 
 def render_module_card(
@@ -2491,20 +2500,29 @@ def render_module_card(
     total_h = min(_MAX_CANVAS_H, MARGIN + hero.height + CARD_GAP + body_h + CARD_GAP + footer_h + MARGIN)
     content_bottom = total_h - MARGIN - footer_h - CARD_GAP
     canvas = Image.new("RGBA", (WIDTH, total_h), PAGE_BG + (255,))
-    d = ImageDraw.Draw(canvas)
-    y = MARGIN
-    canvas.alpha_composite(hero, (MARGIN, y))
-    y += hero.height + CARD_GAP
-    for c in mod_cards:
-        if y < content_bottom:
-            canvas.alpha_composite(c.crop((0, 0, c.width, min(c.height, content_bottom - y))), (MARGIN, y))
-        y += c.height + CARD_GAP
+    try:
+        d = ImageDraw.Draw(canvas)
+        y = MARGIN
+        canvas.alpha_composite(hero, (MARGIN, y))
+        y += hero.height + CARD_GAP
+        for c in mod_cards:
+            if y < content_bottom:
+                crop_h = min(c.height, content_bottom - y)
+                if crop_h < c.height:
+                    cropped = c.crop((0, 0, c.width, crop_h))
+                    try:
+                        canvas.alpha_composite(cropped, (MARGIN, y))
+                    finally:
+                        cropped.close()
+                else:
+                    canvas.alpha_composite(c, (MARGIN, y))
+            y += c.height + CARD_GAP
 
-    fy = total_h - MARGIN - footer_h
-    d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
-    ff = T.fonts().regular(12)
-    d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 模组专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
-    d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {m0.name if single else f'共 {len(selected)} 套模组'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
-    out_rgb = canvas.convert("RGB")
-    _close_images([hero, canvas, *mod_cards])
-    return out_rgb
+        fy = total_h - MARGIN - footer_h
+        d.rounded_rectangle((MARGIN, fy, WIDTH - MARGIN, fy + footer_h), radius=10, fill=(228, 232, 240))
+        ff = T.fonts().regular(12)
+        d.text((MARGIN + 16, fy + footer_h / 2), ellipsize(note or "数据来源：PRTS 明日方舟 Wiki（prts.wiki） · 模组专卡", ff, 560), font=ff, fill=T.TEXT_DIM, anchor="lm")
+        d.text((WIDTH - MARGIN - 16, fy + footer_h / 2), ellipsize(f"{op.name} · {m0.name if single else f'共 {len(selected)} 套模组'}", ff, 420), font=ff, fill=T.TEXT_DIM, anchor="rm")
+        return canvas.convert("RGB")
+    finally:
+        _close_images([hero, canvas, *mod_cards])

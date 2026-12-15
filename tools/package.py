@@ -166,6 +166,7 @@ def _check_manifest() -> None:
         (ROOT / "plugin.py", r'CONFIG_VERSION\s*=\s*"([^"]+)"', "plugin.py:CONFIG_VERSION"),
         (ROOT / "arkmaster" / "__init__.py", r'__version__\s*=\s*"([^"]+)"', "arkmaster/__init__.py:__version__"),
         (ROOT / "config.example.toml", r'(?m)^\s*config_version\s*=\s*"([^"]+)"', "config.example.toml:config_version"),
+        (ROOT / "CHANGELOG.md", r"(?m)^##\s+\[([^\]]+)\]", "CHANGELOG.md:latest"),
     ]
     for fpath, pat, label in checks:
         m = re.search(pat, fpath.read_text(encoding="utf-8"))
@@ -186,7 +187,6 @@ def build() -> int:
         _copy_text(ROOT / name, TARGET / name)
     for name in INCLUDE_DIRS:
         shutil.copytree(ROOT / name, TARGET / name, ignore=_ignore)
-    (TARGET / "data").mkdir(exist_ok=True)  # 运行时缓存落点，保持空目录
 
     if ZIP.exists():
         ZIP.unlink()
@@ -194,10 +194,6 @@ def build() -> int:
         for path in sorted(TARGET.rglob("*")):
             if path.is_file():
                 zf.write(path, Path(NAME) / path.relative_to(TARGET))
-        # 显式写入空 data/ 目录项，确保解压后目录存在
-        data_info = zipfile.ZipInfo(f"{NAME}/data/")
-        data_info.external_attr = 0o755 << 16
-        zf.writestr(data_info, b"")
 
     # 产物净度强校验：严禁夹带个人 config.toml、本地覆盖配置、状态文件、系统垃圾、字节码或审计报告
     with zipfile.ZipFile(ZIP, "r") as zf:

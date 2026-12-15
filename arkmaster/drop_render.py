@@ -87,13 +87,26 @@ class DropRow:
         return max(0.0, self.stage_rel - self.target_rel)
 
 
+_MAX_SAFE_INT = 1_000_000_000_000_000_000  # 1e18
+_MAX_SAFE_FLOAT = 1e18
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
+    if isinstance(val, int):
+        return max(-_MAX_SAFE_INT, min(_MAX_SAFE_INT, val))
     try:
-        return int(val)
-    except (TypeError, ValueError):
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(num):
+        return default
+    if num >= float(_MAX_SAFE_INT):
+        return _MAX_SAFE_INT
+    if num <= -float(_MAX_SAFE_INT):
+        return -_MAX_SAFE_INT
+    return int(num)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -101,9 +114,11 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    return num if math.isfinite(num) else default
+    if not math.isfinite(num):
+        return default
+    return max(-_MAX_SAFE_FLOAT, min(_MAX_SAFE_FLOAT, num))
 
 
 def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, Any]],
@@ -166,7 +181,7 @@ def _eff_color(eff: float) -> Color:
 
 def fmt_times(times: int) -> str:
     """样本量按中文习惯缩写，避免 2209838634 这种长串。"""
-    n = _safe_float(times, 0.0)
+    n = max(0.0, _safe_float(times, 0.0))
     if n >= 1e8:
         return f"{n / 1e8:.1f} 亿"
     if n >= 1e4:
@@ -326,9 +341,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
                font=f_body, fill=T.TEXT_FAINT, anchor="la")
     else:
         best = rows[0]
-        # 右侧期望理智高亮胶囊（先算宽，便于左标题截断防重叠）
-        tag = f"期望 {best.ap_per_unit:.1f} 理智 / 个"
-        tw = lib.get(22, 700).getlength(tag) + 28
+        # 右侧期望理智高亮胶囊（先算宽并限幅，便于左标题截断防重叠）
+        f_tag = lib.get(22, 700)
+        tag = ellipsize(f"期望 {best.ap_per_unit:.1f} 理智 / 个", f_tag, 250.0)
+        tw = min(280.0, f_tag.getlength(tag) + 28)
         d.rounded_rectangle(
             (WIDTH - MARGIN - CARD_PAD - tw, y + 18, WIDTH - MARGIN - CARD_PAD, y + 58),
             radius=10,
@@ -336,7 +352,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
             outline=(184, 232, 214),
             width=1,
         )
-        d.text((WIDTH - MARGIN - CARD_PAD - tw / 2, y + 38), tag, font=lib.get(22, 700), fill=GOOD, anchor="mm")
+        d.text((WIDTH - MARGIN - CARD_PAD - tw / 2, y + 38), tag, font=f_tag, fill=GOOD, anchor="mm")
 
         label = f"最优推荐  {best.zone + ' · ' if best.zone else ''}{best.code}"
         verdict_title_w = max(180.0, WIDTH - MARGIN * 2 - CARD_PAD * 2 - tw - 24)
@@ -393,9 +409,10 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
         d.text((hx + 10, ty + ROW_H / 2 - 4), str(i), font=lib.get(18, 700), fill=rc, anchor="mm")
 
         cx = hx + c_rank
-        d.text((cx, ty + 10), row.code, font=f_code, fill=T.TEXT_STRONG, anchor="la")
+        stage_text_w = max(80.0, float(c_stage - 12))
+        d.text((cx, ty + 10), ellipsize(row.code, f_code, stage_text_w), font=f_code, fill=T.TEXT_STRONG, anchor="la")
         sub = "  ·  ".join(x for x in (row.zone, f"样本 {fmt_times(row.times)}") if x)
-        d.text((cx, ty + 34), sub, font=f_zone, fill=T.TEXT_FAINT, anchor="la")
+        d.text((cx, ty + 34), ellipsize(sub, f_zone, stage_text_w), font=f_zone, fill=T.TEXT_FAINT, anchor="la")
 
         d.text((x_ap + 4, ty + 24), str(row.ap_cost), font=f_num, fill=T.TEXT, anchor="lm")
         d.text((x_drop, ty + 24), f"{row.per_run * 100:.1f}%", font=f_num, fill=T.TEXT, anchor="lm")

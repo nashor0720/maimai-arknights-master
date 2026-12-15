@@ -8,6 +8,7 @@ UP 主圆形头像条 → 简介配队摘录与分 P 概览 + 右侧 B 站直达
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import List, Optional, Tuple
 
@@ -82,13 +83,25 @@ def _clean_inline(val: object) -> str:
     return _INLINE_WS_RE.sub(" ", str(val or "")).strip()
 
 
+_MAX_SAFE_INT = 1_000_000_000_000_000_000  # 1e18
+
+
 def _safe_int(val: object, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
+    if isinstance(val, int):
+        return max(-_MAX_SAFE_INT, min(_MAX_SAFE_INT, val))
     try:
-        return int(val)
-    except (TypeError, ValueError):
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(num):
+        return default
+    if num >= float(_MAX_SAFE_INT):
+        return _MAX_SAFE_INT
+    if num <= -float(_MAX_SAFE_INT):
+        return -_MAX_SAFE_INT
+    return int(num)
 
 
 def _cover_fit(img: Image.Image, w: int, h: int) -> Image.Image:
@@ -353,7 +366,9 @@ def render_guide(
         for idx, pt in enumerate(shown, 1):
             part_chips.append(f"P{idx} {ellipsize(pt, fonts['chip'], 150)}")
         if pages_cnt > len(shown):
-            part_chips.append(f"+{pages_cnt - len(shown)}P")
+            part_chips.append(
+                ellipsize(f"+{pages_cnt - len(shown)}P", fonts["chip"], max(60.0, left_w - 24))
+            )
 
     # 预计算分 P 胶囊布局行数（用实际放置的最大 y 计算，消除超过 2 行 break 产生的幽灵空行）
     chip_positions: List[Tuple[int, int, str, int]] = []
@@ -363,8 +378,8 @@ def render_guide(
         chip_h = 26
         chip_gap = 8
         for txt in part_chips:
-            clean_txt = _clean_inline(txt)
-            cw = int(round(fonts["chip"].getlength(clean_txt))) + 20
+            clean_txt = ellipsize(_clean_inline(txt), fonts["chip"], max(60.0, left_w - 20))
+            cw = min(left_w, int(round(fonts["chip"].getlength(clean_txt))) + 20)
             if cx > 0 and cx + cw > left_w:
                 cx = 0
                 cy += chip_h + 6

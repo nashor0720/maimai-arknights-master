@@ -42,16 +42,19 @@ def main() -> int:
         "config.example.toml": grab("config.example.toml", r'config_version\s*=\s*"([^"]+)"'),
         "CHANGELOG.md latest": grab("CHANGELOG.md", r"^##\s+\[([^\]]+)\]", flags=re.M),
     }
+    local_cfg_ver: str | None = None
     if (ROOT / "config.toml").exists():
-        values["config.toml (local)"] = grab("config.toml", r'config_version\s*=\s*"([^"]+)"')
-    width = max(len(k) for k in values)
+        local_cfg_ver = grab("config.toml", r'config_version\s*=\s*"([^"]+)"')
+    width = max([len(k) for k in values] + [len("config.toml (local)")])
     for key, val in values.items():
         print(f"  {key.ljust(width)} = {val}")
+    if local_cfg_ver is not None:
+        print(f"  {'config.toml (local)'.ljust(width)} = {local_cfg_ver}")
     print(f"  {'manifest id'.ljust(width)} = {manifest_id}")
     print(f"  {'plugin.py PLUGIN_ID'.ljust(width)} = {plugin_id}")
     print(f"  {'manifest BOM'.ljust(width)} = {bom}")
 
-    # 任何 '?'（缺文件/正则没匹配到）都算失败，不能从一致性判断里剔除掉
+    # 任何 '?'（缺文件/正则没匹配到）都算失败，不能从一致性判断里剔除掉（本地 gitignored config.toml 仅告警不阻断）
     missing = [k for k, v in values.items() if v == "?"]
     uniq = set(values.values())
     id_ok = manifest_id != "?" and plugin_id != "?" and manifest_id == plugin_id
@@ -60,6 +63,11 @@ def main() -> int:
         print(f"  未取到版本号：{', '.join(missing)}")
     if not id_ok:
         print(f"  PLUGIN_ID 不一致：manifest={manifest_id!r} vs plugin.py={plugin_id!r}")
+    if local_cfg_ver is not None and len(uniq) == 1 and local_cfg_ver != next(iter(uniq)):
+        print(
+            f"  警告：本地未跟踪 config.toml 的 config_version={local_cfg_ver!r} "
+            f"与源码版本 {next(iter(uniq))!r} 不一致（不影响发版包，将在下次加载宿主时迁移）"
+        )
 
     # 额外提醒：本地 config.toml 是否缺少 config.example.toml 中的新增段
     if (ROOT / "config.toml").exists():

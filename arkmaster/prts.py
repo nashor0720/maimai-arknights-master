@@ -1380,20 +1380,31 @@ class Prts:
                 hit_in = self._cache_read(key)
                 if isinstance(hit_in, list) and hit_in:
                     return list(hit_in)
-            rows, complete = self._cargo_paginated(
-                "char_obtain",
-                "_pageName=cn,obtainMethod",
-                where='obtainMethod LIKE "%公开招募%"',
-                order_by="_pageName",
-                dedupe_field="cn",
-                page_size=500,
-                max_pages=6,
-                refresh=True,
-            )
+            try:
+                rows, complete = self._cargo_paginated(
+                    "char_obtain",
+                    "_pageName=cn,obtainMethod",
+                    where='obtainMethod LIKE "%公开招募%"',
+                    order_by="_pageName",
+                    dedupe_field="cn",
+                    page_size=500,
+                    max_pages=6,
+                    refresh=True,
+                )
+            except Exception as exc:
+                stale = self._cache_read(key, allow_stale=True)
+                if isinstance(stale, list) and stale:
+                    _LOG.warning("公招 char_obtain 拉取失败，降级使用旧磁盘缓存（%d 名）：%s", len(stale), exc)
+                    return list(stale)
+                raise
             names = [str((r or {}).get("cn") or "").strip() for r in (rows or []) if (r or {}).get("cn")]
             names = list(dict.fromkeys(names))
             if complete and names:
                 self._cache_write(key, names)
+                return names
+            stale = self._cache_read(key, allow_stale=True)
+            if isinstance(stale, list) and stale:
+                return list(stale)
             return names
 
         return set(self._single_flight(f"recruit_pool:{int(bool(refresh))}", _load))
