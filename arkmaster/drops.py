@@ -1,8 +1,9 @@
 """企鹅物流（penguin-stats）掉落数据。
 
-三个端点：
+四个端点：
 
 * ``/PenguinStats/api/v2/stages?server=CN``          —— 关卡表（含理智消耗、掉落上限）
+* ``/PenguinStats/api/v2/zones``                     —— 章节/活动表（含权威中文活动名与复刻名）
 * ``/PenguinStats/api/v2/result/matrix?server=CN``   —— 掉落矩阵（``quantity/times`` 即掉率）
 * ``/PenguinStats/api/v2/items``                     —— 物品表（含中文别名，便于口语匹配）
 
@@ -55,6 +56,8 @@ class Penguin:
         self._matrix_ts: Dict[str, float] = {}
         self._items: Optional[List[Dict[str, Any]]] = None
         self._items_ts: float = 0.0
+        self._zones: Optional[List[Dict[str, Any]]] = None
+        self._zones_ts: float = 0.0
         self._by_key: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
         self._by_key_ts: Dict[str, float] = {}
         self._inflight: Dict[str, Dict[str, Any]] = {}
@@ -325,10 +328,54 @@ class Penguin:
             self._items_ts = self._stale_mem_ts() if used_stale else ts
             return self._items
 
+    def zones(
+        self,
+        refresh: bool = False,
+        *,
+        deadline: Optional[float] = None,
+        retries: int = 2,
+    ) -> List[Dict[str, Any]]:
+        now = time.time()
+        if not refresh:
+            with self._lock:
+                if self._zones is not None and self._zones_ts <= now + 300.0 and now - self._zones_ts <= self.ttl:
+                    return self._zones
+        rows, used_stale, ts = self._get(
+            "zones",
+            f"{BASE}/zones",
+            refresh,
+            deadline=deadline,
+            retries=retries,
+        )
+        with self._lock:
+            self._zones = rows
+            self._zones_ts = self._stale_mem_ts() if used_stale else ts
+            return self._zones
+
     # ------------------------------------------------------------ 索引
     def stage_map(self, server: str = "CN", *, deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
         rows = self.stages(server, deadline=deadline) if deadline is not None else self.stages(server)
         return {s.get("stageId", ""): s for s in rows if s.get("stageId")}
+
+    def zone_names(self, *, deadline: Optional[float] = None) -> Dict[str, str]:
+        """``zoneId -> 中文活动/章节名``（直接对齐企鹅关卡表的 ``zoneId``）。"""
+        rows = self.zones(deadline=deadline) if deadline is not None else self.zones()
+        out: Dict[str, str] = {}
+        for z in rows:
+            if not isinstance(z, dict):
+                continue
+            zid = str(z.get("zoneId") or "").strip()
+            if not zid:
+                continue
+            i18n = z.get("zoneName_i18n")
+            raw_name = ""
+            if isinstance(i18n, dict):
+                raw_name = str(i18n.get("zh") or "").strip()
+            if not raw_name:
+                raw_name = str(z.get("zoneName") or "").strip()
+            if raw_name:
+                out[zid] = raw_name.replace("・", "·")
+        return out
 
     def item_map(self, *, deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
         rows = self.items(deadline=deadline) if deadline is not None else self.items()
@@ -382,14 +429,43 @@ class Penguin:
         with self._lock:
             mat_ts = self._matrix_ts.get(server, 0.0)
         idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        now_s = time.time()
         for row in rows:
+            if not self.matrix_row_active(row, now=now_s):
+                continue
             key = (row.get("stageId", ""), str(row.get("itemId", "")))
-            idx[key] = row
+            prev = idx.get(key)
+            if prev is None or (row.get("times") or 0) >= (prev.get("times") or 0):
+                idx[key] = row
         with self._lock:
             if self._matrix_ts.get(server, 0.0) == mat_ts:
                 self._by_key[server] = idx
                 self._by_key_ts[server] = mat_ts
         return idx
+
+    @staticmethod
+    def matrix_row_active(row: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+        """掉落矩阵条目是否仍处于生效期。
+
+        企鹅物流 ``/result/matrix?show_closed_zones=false`` 仍会返回已结束的限时附加掉落
+        （例如主线第十四章首发限时掉落、历届「罗德岛物资补给」「应急理智小样」等），
+        这类条目带已过期的 ``end`` 毫秒时间戳；常驻与当期生效条目 ``end`` 为 ``None`` 或晚于当前时间。
+        """
+        if not isinstance(row, dict):
+            return False
+        end_ms = row.get("end")
+        if end_ms is None:
+            return True
+        if isinstance(end_ms, bool):
+            return True
+        try:
+            end_f = float(end_ms)
+        except (TypeError, ValueError):
+            return True
+        if not math.isfinite(end_f) or end_f <= 0:
+            return True
+        now_ms = (now if now is not None else time.time()) * 1000.0
+        return end_f > now_ms
 
     @staticmethod
     def _rate(row: Optional[Dict[str, Any]]) -> float:
@@ -407,7 +483,7 @@ class Penguin:
 
     def drop_rate(self, stage_id: str, item_id: Any, server: str = "CN") -> Optional[Dict[str, Any]]:
         row = self._matrix_index(server).get((stage_id, str(item_id)))
-        if row is None:
+        if row is None or not self.matrix_row_active(row):
             return None
         return {
             "rate": self._rate(row),
@@ -507,8 +583,11 @@ class Penguin:
         stages = self.stage_map(server, deadline=deadline) if deadline is not None else self.stage_map(server)
         rows: List[Dict[str, Any]] = []
         mat = self.matrix(server, deadline=deadline) if deadline is not None else self.matrix(server)
+        now_s = time.time()
         for row in mat:
             if str(row.get("itemId")) != item_id:
+                continue
+            if not self.matrix_row_active(row, now=now_s):
                 continue
             times = row.get("times") or 0
             if times < min_times:

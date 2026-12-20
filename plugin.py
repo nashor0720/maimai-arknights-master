@@ -92,7 +92,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.14"
+CONFIG_VERSION = "2.6.15"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (

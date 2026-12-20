@@ -2535,6 +2535,7 @@ async def test_v267_round3_audit_regressions(p: ArknightsMasterPlugin) -> None:
         svc_st.yituliu.stages = lambda *a, **kw: []  # type: ignore[assignment]
         svc_st.yituliu.item_values = lambda *a, **kw: {}  # type: ignore[assignment]
         svc_st.penguin.stages = lambda *a, **kw: []  # type: ignore[assignment]
+        svc_st.penguin.zones = lambda *a, **kw: []  # type: ignore[assignment]
         svc_st.penguin.matrix = lambda *a, **kw: []  # type: ignore[assignment]
         svc_st.penguin.items = lambda *a, **kw: []  # type: ignore[assignment]
         svc_st.recruit.pool = lambda *a, **kw: []  # type: ignore[assignment]
@@ -4086,8 +4087,10 @@ async def test_v2610_audit_regressions(p: ArknightsMasterPlugin) -> None:
                 return []
 
             svc_dl.penguin.stages = _slow_hang  # type: ignore[assignment]
+            svc_dl.penguin.zones = _slow_hang  # type: ignore[assignment]
             svc_dl.penguin.matrix = _slow_hang  # type: ignore[assignment]
             svc_dl.penguin.items = _slow_hang  # type: ignore[assignment]
+            svc_dl.yituliu.stages = _slow_hang  # type: ignore[assignment]
             svc_dl.yituliu.item_values = _slow_hang  # type: ignore[assignment]
             t0_dl = time.monotonic()
             svc_dl._prefetch_drop_sources(deadline=time.monotonic() + 0.12)
@@ -7050,6 +7053,392 @@ async def test_v2614_audit_remediation(p) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def test_drop_zone_names_and_redesign(_p) -> None:
+    """材料刷取活动名修正、过期矩阵条目过滤、相对效率归一化与卡片 v2 渲染回归测试（零外网）。"""
+    import arkmaster.drop_render as drop_render_mod
+    import arkmaster.drops as drops_mod
+    import arkmaster.service as service_mod
+
+    tmp = tempfile.mkdtemp(prefix="ark_drop_v2_")
+    try:
+        # 1) Penguin.zone_names + ArkService._zone_map 覆盖一图流「新活动关卡」占位名并归一全角点号
+        svc = service_mod.ArkService(service_mod.ServiceConfig(cache_dir=os.path.join(tmp, "svc")))
+        try:
+            svc.penguin._zones = [
+                {
+                    "zoneId": "act47sre_zone1",
+                    "zoneName": "未许之地・复刻",
+                    "zoneName_i18n": {"zh": "未许之地・复刻"},
+                },
+                {
+                    "zoneId": "main_16",
+                    "zoneName": "第十六章",
+                    "zoneName_i18n": {"zh": "第十六章"},
+                },
+                {
+                    "zoneId": "act_placeholder",
+                    "zoneName": "新活动关卡",
+                },
+            ]
+            svc.penguin._zones_ts = time.time()
+            svc.yituliu._stages = [
+                {"zoneId": "act47sre_zone1", "zoneName": "新活动关卡"},
+                {"zoneId": "act_placeholder", "zoneName": "真正的活动名"},
+                {"zoneId": "ytl_only", "zoneName": "一图流独有章节"},
+                {"zoneId": "ytl_bad", "zoneName": "新活动关卡"},
+            ]
+            svc.yituliu._stages_ts = time.time()
+
+            zmap = svc._zone_map()
+            assert zmap.get("act47sre_zone1") == "未许之地·复刻", zmap
+            assert zmap.get("main_16") == "第十六章", zmap
+            assert zmap.get("act_placeholder") == "真正的活动名", zmap
+            assert zmap.get("ytl_only") == "一图流独有章节", zmap
+            assert "ytl_bad" not in zmap, zmap
+            assert service_mod._is_placeholder_zone_name("新活动关卡", "act47sre_zone1")
+            assert not service_mod._is_placeholder_zone_name("未许之地·复刻", "act47sre_zone1")
+
+            # 2) Penguin.matrix_row_active 过滤已过期历史限时掉落（如 14 章首发限时掉落）
+            now_ms = int(time.time() * 1000)
+            past_ms = now_ms - 86400 * 1000 * 30
+            future_ms = now_ms + 86400 * 1000 * 7
+            assert drops_mod.Penguin.matrix_row_active({"end": None})
+            assert drops_mod.Penguin.matrix_row_active({"end": future_ms})
+            assert not drops_mod.Penguin.matrix_row_active({"end": past_ms})
+
+            svc.penguin._items = [
+                {"itemId": "30053", "name": "酮凝集组", "alias": {"zh": []}},
+                {"itemId": "30023", "name": "糖组", "alias": {"zh": []}},
+            ]
+            svc.penguin._items_ts = time.time()
+            svc.penguin._stages["CN"] = [
+                {
+                    "stageId": "main_14-15",
+                    "code": "14-17",
+                    "zoneId": "main_14",
+                    "stageType": "MAIN",
+                    "apCost": 24,
+                    "existence": {"CN": {"exist": True}},
+                },
+                {
+                    "stageId": "main_10-03",
+                    "code": "10-4",
+                    "zoneId": "main_10",
+                    "stageType": "MAIN",
+                    "apCost": 21,
+                    "existence": {"CN": {"exist": True}},
+                },
+            ]
+            svc.penguin._stages_ts["CN"] = time.time()
+            svc.penguin._matrix["CN"] = [
+                # 2024 已过期限时掉落（不得再被推荐，也不得计入 stage_values）
+                {"stageId": "main_14-15", "itemId": "30053", "times": 161339, "quantity": 143453, "end": past_ms},
+                # 当前真实常驻掉落
+                {"stageId": "main_14-15", "itemId": "30023", "times": 61713, "quantity": 34506, "end": None},
+                {"stageId": "main_10-03", "itemId": "30053", "times": 164000, "quantity": 90364, "end": None},
+            ]
+            svc.penguin._matrix_ts["CN"] = time.time()
+            svc.penguin._by_key.clear()
+
+            _it, best = svc.penguin.best_stages("酮凝集组", limit=5, min_times=30)
+            assert [r["code"] for r in best] == ["10-4"], f"过期限时掉落未被过滤：{best}"
+            assert svc.penguin.drop_rate("main_14-15", "30053") is None, "drop_rate 不应返回已过期限时掉落"
+
+            svc.yituliu._values = {
+                "酮凝集组": {"itemValue": 1.0, "itemValueAp": 27.6, "rarity": 3, "itemId": "30053"},
+                "糖组": {"itemValue": 1.0, "itemValueAp": 22.35, "rarity": 3, "itemId": "30023"},
+            }
+            svc.yituliu._values_ts = time.time()
+            svc.yituliu._values_sample = svc.config.sample_size
+            sv = {r["stage_id"]: r["efficiency"] for r in svc.stage_values()}
+            assert sv.get("main_14-15", 99.0) < 0.7, f"main_14-15 效率混入了过期限时掉落：{sv}"
+        finally:
+            svc.close()
+
+        # 3) build_rows 先截断再按展示集合归一化 stage_rel，保证当前所列最高关卡综合效率为 100%
+        raw_rows = [
+            {"stage_id": "s1", "code": "UR-7", "zone_name": "未许之地·复刻", "stage_type": "ACTIVITY", "ap_cost": 21, "per_run": 0.83, "times": 792000},
+            {"stage_id": "s2", "code": "16-14", "zone_name": "第十六章", "stage_type": "MAIN", "ap_cost": 21, "per_run": 0.56, "times": 555000},
+            {"stage_id": "s3", "code": "99-99", "zone_name": "隐藏高综合关", "stage_type": "MAIN", "ap_cost": 21, "per_run": 0.05, "times": 10000},
+        ]
+        stage_table = [
+            {"stage_id": "s1", "efficiency": 1.01},
+            {"stage_id": "s2", "efficiency": 0.92},
+            {"stage_id": "s3", "efficiency": 2.50},
+        ]
+        built = drop_render_mod.build_rows(raw_rows, stage_table, value_ap=25.5, limit=2)
+        assert len(built) == 2
+        assert abs(built[0].target_rel - 1.0) < 1e-6
+        assert built[0].stage_rel is not None and abs(built[0].stage_rel - 1.0) < 1e-6, built
+
+        # 4) 卡片 v2 渲染覆盖活动推荐 / 常驻推荐 / 无估值 / 空表
+        im_act = drop_render_mod.render_drop("炽合金", built, rarity=3, value_ap=25.5, include_event=True)
+        try:
+            assert im_act.width == drop_render_mod.WIDTH and im_act.height > 400
+        finally:
+            im_act.close()
+        im_noval = drop_render_mod.render_drop("炽合金", built, rarity=3, value_ap=0.0, include_event=False)
+        try:
+            assert im_noval.width == drop_render_mod.WIDTH and im_noval.height > 400
+        finally:
+            im_noval.close()
+        print("  ✓ 活动名占位覆盖、过期矩阵过滤、展示集归一化与材料卡 v2 渲染回归通过")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def test_calendar_redesign_v2(_p) -> None:
+    """版本日历 v2 渲染、跨年商店截止提取、网格布局、异常入参容错与 480px 并发预取回归（零外网）。"""
+    import arkmaster.calendar_render as cal_render
+    import arkmaster.service as service_mod
+
+    # 1) _extract_shop_deadline（含正常延后、与结束时间相同、已结束仍开放、跨年延后）
+    s1, o1 = cal_render._extract_shop_deadline(
+        {"status": "current", "end": "2026-12-26 03:59", "desc": "商店兑换截止：12-30 03:59"},
+        "2026-12-20 18:58",
+    )
+    assert s1 == "12-30 03:59" and o1 is True, (s1, o1)
+    s2, o2 = cal_render._extract_shop_deadline(
+        {"status": "current", "end": "2026-12-26 03:59", "desc": "商店兑换截止：12-26 03:59"},
+        "2026-12-20 18:58",
+    )
+    assert s2 == "" and o2 is False, (s2, o2)
+    s3, o3 = cal_render._extract_shop_deadline(
+        {"status": "ended", "end": "2026-12-28 03:59", "desc": "商店兑换截止：01-04 03:59"},
+        "2026-12-30 12:00",
+    )
+    assert s3 == "01-04 03:59" and o3 is True, f"跨年商店截止判定异常：{(s3, o3)}"
+    s4, o4 = cal_render._extract_shop_deadline(
+        {"status": "ended", "end": "2026-11-28 03:59", "desc": "商店兑换截止：12-05 03:59"},
+        "2026-12-20 18:58",
+    )
+    assert s4 == "12-05 03:59" and o4 is False, (s4, o4)
+
+    # 2) 单活动大横幅 + 常驻 1/2/3/4 四种网格 + 限定/进店/5★ + 时间轴 + 今日开放资源 + 已结束仍可换商店
+    def _mk_perm(n: int) -> list:
+        return [
+            {
+                "name": f"常驻模式{i}",
+                "kind": ["卫戍协议", "集成战略", "生息演算", "保全派驻"][(i - 1) % 4],
+                "updated": f"2026-12-{10 + i:02d} 04:00",
+                "days_ago": 0 if i == 1 else (3 if i == 2 else 30 * i),
+                "is_recent_update": i <= 2,
+                "new_season": i == 1,
+                "update_title": f"第 {i} 期超长更新标题测试内容",
+                "image": "",
+            }
+            for i in range(1, n + 1)
+        ]
+
+    base_snap = {
+        "updated": "2026-12-20 18:58",
+        "retention": {"phase_opened_days": 3, "phase_upcoming_days": 30, "recent_ended_days": 14},
+        "activities": {
+            "current": [
+                {
+                    "name": "未许之地·复刻",
+                    "kind": "支线故事",
+                    "status": "current",
+                    "span": "12-16 04:00 → 12-26 03:59",
+                    "end": "2026-12-26 03:59",
+                    "left": "剩 5.4 天",
+                    "progress": 46.2,
+                    "desc": "商店兑换截止：12-30 03:59",
+                },
+            ],
+            "upcoming": [
+                {
+                    "name": "超长预告活动标题测试" * 3,
+                    "kind": "故事集",
+                    "status": "upcoming",
+                    "span": "12-26 16:00 → 01-09 03:59",
+                    "end": "2027-01-09 03:59",
+                    "left": "5.9 天后开启",
+                },
+            ],
+            "ended": [
+                {
+                    "name": "星星不愿入睡",
+                    "kind": "支线故事",
+                    "status": "ended",
+                    "span": "12-02 12:00 → 12-16 03:59",
+                    "end": "2026-12-16 03:59",
+                    "left": "已结束",
+                    "desc": "商店兑换截止：12-23 03:59",
+                },
+            ],
+        },
+        "banners": {
+            "current": [
+                {
+                    "calendar_name": "庆典限定寻访",
+                    "series": "限定寻访",
+                    "status": "current",
+                    "span": "12-16 16:00 → 12-30 03:59",
+                    "left": "剩 9.4 天",
+                    "progress": 32.0,
+                    "six_list": ["娜斯提", "维娜·维多利亚", "阿斯卡纶", "嵯峨", "山"],
+                    "five_list": ["响石", "嘉辛塔", "火哨"],
+                    "shop_ops": ["维娜·维多利亚", "火哨"],
+                    "limited_ops": ["娜斯提"],
+                },
+                {
+                    "calendar_name": "异常数值卡池",
+                    "series": "",
+                    "status": "current",
+                    "span": "12-17 04:00 → 12-31 03:59",
+                    "left": "剩 5.0 小时",
+                    "progress": float("nan"),
+                    "six_list": [],
+                    "five_list": ["子月"],
+                    "shop_ops": ["子月"],
+                    "note": "含 NaN 进度与无六星降级渲染",
+                },
+            ],
+            "upcoming": [
+                {
+                    "calendar_name": "即将开启中坚甄选",
+                    "series": "中坚寻访",
+                    "status": "upcoming",
+                    "span": "12-24 04:00 → 01-07 03:59",
+                    "left": "3.4 天后开启",
+                    "six_list": ["山", "黑键"],
+                    "progress": True,
+                },
+            ],
+        },
+        "phases": [
+            {"activity": "未许之地·复刻", "title": "EX 突袭开放", "status": "current", "start": "2026-12-20 16:00", "left": "已开放", "note": "挑战已解锁"},
+            {"activity": "卫戍协议·规程", "title": "【序列Ⅱ】开放中", "status": "upcoming", "start": "2026-12-26 16:00", "left": "5.9 天后开放", "note": ""},
+        ],
+        "daily_resources": {
+            "weekday_cn": "周日",
+            "all_open": True,
+            "reset_left": "9.0 小时后轮换",
+            "supply": [
+                {"code": "LS", "reward": "作战记录", "open": True},
+                {"code": "CE", "reward": "龙门币", "open": True},
+                {"code": "AP", "reward": "采购凭证", "open": True},
+                {"code": "CA", "reward": "技巧概要", "open": True},
+                {"code": "SK", "reward": "碳素建材", "open": False},
+            ],
+            "chip": [
+                {"code": "PR-A", "reward": "重装 · 医疗芯片", "open": True},
+                {"code": "PR-B", "reward": "狙击 · 术师芯片", "open": False},
+            ],
+        },
+    }
+
+    # 验证：仅含 permanent_regular（permanent_recent 为空）时不渲染常驻区；phases / ended 均被忽略
+    im_no_perm = cal_render.render_calendar(
+        {
+            **base_snap,
+            "permanent_recent": [],
+            "permanent_regular": _mk_perm(3),
+        },
+        assets=None,
+    )
+    im_stripped = cal_render.render_calendar(
+        {
+            **base_snap,
+            "activities": {**base_snap["activities"], "ended": []},
+            "phases": [],
+            "permanent_recent": [],
+            "permanent_regular": [],
+        },
+        assets=None,
+    )
+    im_with_perm = cal_render.render_calendar(
+        {**base_snap, "permanent_recent": _mk_perm(2)},
+        assets=None,
+    )
+    try:
+        assert im_no_perm.height == im_stripped.height, (
+            f"phases/ended 或未更新的 permanent_regular 不应影响日历高度：{im_no_perm.height} vs {im_stripped.height}"
+        )
+        assert im_with_perm.height > im_no_perm.height, (
+            f"存在 permanent_recent 时应渲染常驻更新区：{im_with_perm.height} vs {im_no_perm.height}"
+        )
+    finally:
+        im_no_perm.close()
+        im_stripped.close()
+        im_with_perm.close()
+
+    for n_perm in (1, 2, 3, 4):
+        snap_i = {**base_snap, "permanent_recent": _mk_perm(n_perm)}
+        im_i = cal_render.render_calendar(snap_i, assets=None)
+        try:
+            assert im_i.width == cal_render.WIDTH and im_i.height > 800, (n_perm, im_i.size)
+        finally:
+            im_i.close()
+
+    # 多进行中活动分支 + 空快照 / 异常 progress
+    multi_cur = {
+        **base_snap,
+        "activities": {
+            **base_snap["activities"],
+            "current": [
+                {**base_snap["activities"]["current"][0], "name": "活动A", "left": "剩 2.0 小时", "progress": 96.0},
+                {**base_snap["activities"]["current"][0], "name": "活动B", "left": "剩 3.0 天", "progress": float("inf")},
+            ],
+        },
+        "permanent_recent": _mk_perm(2),
+    }
+    im_multi = cal_render.render_calendar(multi_cur, assets=None)
+    try:
+        assert im_multi.width == cal_render.WIDTH and im_multi.height > 800
+    finally:
+        im_multi.close()
+
+    im_empty = cal_render.render_calendar({}, max_events=-1, max_banners=-1, assets=None)
+    try:
+        assert im_empty.width == cal_render.WIDTH and im_empty.height > 200
+    finally:
+        im_empty.close()
+
+    # 3) _calendar_assets(webui=False) 仅以 480px 预取实际展示的活动、近期更新常驻与当前/即将开启卡池海报
+    tmp = tempfile.mkdtemp(prefix="ark_cal_pre_")
+    try:
+        svc = service_mod.ArkService(service_mod.ServiceConfig(cache_dir=tmp))
+        try:
+            thumb_calls = []
+
+            def _fake_submit(fn, *args, **kwargs):
+                if fn == svc.store.thumb:
+                    thumb_calls.append(args)
+                return None
+
+            svc.store.submit = _fake_submit  # type: ignore[assignment]
+            svc._calendar_assets(
+                {
+                    "activities": {
+                        "current": [{"image": "act_cur.jpg"}],
+                        "upcoming": [{"image": "act_up.jpg"}],
+                        "ended": [{"image": "act_end.jpg"}],
+                    },
+                    "permanent_recent": [{"image": "perm_recent.png"}],
+                    "permanent_regular": [{"image": "perm_old.png"}],
+                    "permanent": [{"image": "perm_recent.png"}, {"image": "perm_old.png"}],
+                    "banners": {
+                        "current": [{"image": "ban_cur.jpg", "six_list": []}],
+                        "upcoming": [{"image": "ban_up.jpg", "six_list": []}],
+                        "ended": [{"image": "ban_end.jpg", "six_list": []}],
+                    },
+                },
+                webui=False,
+                timeout=1.0,
+            )
+            names = [c[0] for c in thumb_calls]
+            widths = {c[1] for c in thumb_calls}
+            assert set(names) == {"act_cur.jpg", "act_up.jpg", "perm_recent.png", "ban_cur.jpg", "ban_up.jpg"}, thumb_calls
+            assert widths == {480}, widths
+        finally:
+            svc.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("  ✓ 版本日历 v2.1 精简区块、常驻按更新筛选、跨年商店截止、容错渲染与 480px 预取通过")
+
+
 async def main(argv) -> int:
     global _QUICK_MODE
     quick = "quick" in argv
@@ -7080,6 +7469,8 @@ async def main(argv) -> int:
              test_v2613_audit_and_recruit_before_process,
              test_v2614_broadcast_phase_and_guide_linkage,
              test_v2614_audit_remediation,
+             test_drop_zone_names_and_redesign,
+             test_calendar_redesign_v2,
              test_recruit_scan_selected, test_webui_calendar_js,
              test_riic_removed, test_broadcast]
     if not quick:

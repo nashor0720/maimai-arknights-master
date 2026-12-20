@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -57,6 +58,39 @@ def _has_webp() -> bool:
 
 
 _WEBP_SUPPORTED = _has_webp()
+
+# 一图流等第三方接口在新活动刚开时常把 zoneName 填成占位文案，需识别并优先采用企鹅物流真实章节/活动名
+_PLACEHOLDER_ZONE_EXACT = frozenset({
+    "新活动",
+    "新活动关卡",
+    "活动关卡",
+    "新章节",
+    "新关卡",
+    "未知",
+    "未知活动",
+    "未知章节",
+    "未知关卡",
+    "待定",
+    "tbd",
+    "todo",
+    "unknown",
+    "new_event",
+    "none",
+    "null",
+})
+_PLACEHOLDER_ZONE_RE = re.compile(r"^(?:新|未知|未命名|临时|待定)(?:活动|章节|关卡)", re.I)
+
+
+def _is_placeholder_zone_name(name: Any, zone_id: str = "") -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return True
+    low = clean.lower()
+    if zone_id and low == str(zone_id).strip().lower():
+        return True
+    if low in _PLACEHOLDER_ZONE_EXACT:
+        return True
+    return bool(_PLACEHOLDER_ZONE_RE.match(clean))
 
 
 def _webui_data_url(
@@ -1050,6 +1084,8 @@ class ArkService:
             tasks.append(lambda: p.items(deadline=eff_deadline, retries=1))
         if p._stages.get("CN") is None or now - p._stages_ts.get("CN", 0.0) > p.ttl:
             tasks.append(lambda: p.stages("CN", deadline=eff_deadline, retries=1))
+        if p._zones is None or now - p._zones_ts > p.ttl:
+            tasks.append(lambda: p.zones(deadline=eff_deadline, retries=1))
         if p._matrix.get("CN") is None or now - p._matrix_ts.get("CN", 0.0) > p.ttl:
             tasks.append(lambda: p.matrix("CN", deadline=eff_deadline, retries=1))
         if y._stages is None or now - y._stages_ts > y.ttl:
@@ -1076,7 +1112,7 @@ class ArkService:
             except Exception:
                 pass
 
-        pool = ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="ark-drop-pre")
+        pool = ThreadPoolExecutor(max_workers=min(7, len(tasks)), thread_name_prefix="ark-drop-pre")
         try:
             futs = [pool.submit(_safe_run, fn) for fn in tasks]
             wait_s = max(0.5, eff_deadline - time.monotonic())
@@ -1241,10 +1277,27 @@ class ArkService:
         return png, summary
 
     def _zone_map(self, *, deadline: Optional[float] = None) -> Dict[str, str]:
+        """合并企鹅物流 ``/zones``（主）与一图流 ``/stage/info``（补）的 ``zoneId -> 中文名``，过滤「新活动关卡」等占位文案。"""
+        merged: Dict[str, str] = {}
         try:
-            return self.yituliu.zone_names(deadline=deadline) if deadline is not None else self.yituliu.zone_names()
+            p_zones = self.penguin.zone_names(deadline=deadline) if deadline is not None else self.penguin.zone_names()
         except Exception:
-            return {}
+            p_zones = {}
+        for zid, raw_name in (p_zones or {}).items():
+            clean = str(raw_name or "").strip().replace("・", "·")
+            if zid and not _is_placeholder_zone_name(clean, zid):
+                merged[str(zid)] = clean
+        try:
+            y_zones = self.yituliu.zone_names(deadline=deadline) if deadline is not None else self.yituliu.zone_names()
+        except Exception:
+            y_zones = {}
+        for zid, raw_name in (y_zones or {}).items():
+            key = str(zid or "").strip()
+            clean = str(raw_name or "").strip().replace("・", "·")
+            if not key or key in merged or _is_placeholder_zone_name(clean, key):
+                continue
+            merged[key] = clean
+        return merged
 
     def _stages_cached(self, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """关卡综合效率表（按 drops/yituliu 中较短 TTL 自动过期，统一每趟独立 single-flight 容器防惊群与误覆盖）。"""
@@ -1341,7 +1394,10 @@ class ArkService:
         min_times = self.config.min_samples
         agg: Dict[str, List[Tuple[str, float]]] = {}
         mat_rows = self.penguin.matrix(deadline=deadline) if deadline is not None else self.penguin.matrix()
+        now_s = time.time()
         for row in mat_rows:
+            if not self.penguin.matrix_row_active(row, now=now_s):
+                continue
             sid = row.get("stageId") or ""
             if sid not in usable:
                 continue
@@ -2003,15 +2059,27 @@ class ArkService:
                     futs.append(fut)
         else:
             thumb_names: List[str] = []
-            for bucket in ("current", "upcoming", "ended"):
+            for bucket in ("current", "upcoming"):
                 for row in (snap.get("activities") or {}).get(bucket) or []:
                     if row.get("image"):
                         thumb_names.append(str(row["image"]))
-            for row in snap.get("permanent") or []:
-                if row.get("image"):
+            if "permanent_recent" in snap:
+                perm_prefetch = snap.get("permanent_recent") or []
+            else:
+                perm_prefetch = [
+                    r
+                    for r in (snap.get("permanent") or [])
+                    if isinstance(r, dict) and (r.get("is_recent_update") or r.get("new_season"))
+                ]
+            for row in perm_prefetch:
+                if isinstance(row, dict) and row.get("image"):
                     thumb_names.append(str(row["image"]))
+            for bucket in ("current", "upcoming"):
+                for row in (snap.get("banners") or {}).get(bucket) or []:
+                    if row.get("image"):
+                        thumb_names.append(str(row["image"]))
             for name in dict.fromkeys(thumb_names):
-                fut = submit_fn(self.store.thumb, name, 320)
+                fut = submit_fn(self.store.thumb, name, 480)
                 if fut is not None:
                     futs.append(fut)
 
@@ -2142,7 +2210,7 @@ class ArkService:
             mb = float(res.get("freed_mb") or 0.0)
             cleanup_note[0] = f"释放 {cnt} 个过期文件（{mb:.2f} MB）" if cnt else "无过期缓存"
 
-        # 按宿主站点拆分为互不干扰的并发通道：PRTS、一图流、企鹅物流(3 接口并发)、版本日历同时推进
+        # 按宿主站点拆分为互不干扰的并发通道：PRTS、一图流、企鹅物流(4 接口并发)、版本日历同时推进
         parallel_steps: List[Tuple[int, str, str, Callable[[], Any]]] = [
             (0, "PRTS 干员索引", "prts", lambda: self.prts.all_chars(refresh=True)),
             (1, "PRTS 敌人索引", "prts", lambda: self.prts.all_enemies(refresh=True)),
@@ -2150,10 +2218,11 @@ class ArkService:
             (3, "一图流 关卡表", "yituliu", lambda: self.yituliu.stages(refresh=True, deadline=sync_deadline)),
             (4, "一图流 材料估值", "yituliu", lambda: self.yituliu.item_values(self.config.sample_size, refresh=True, deadline=sync_deadline)),
             (5, "企鹅物流 关卡表", "penguin", lambda: self.penguin.stages(refresh=True, deadline=sync_deadline)),
-            (6, "企鹅物流 掉落矩阵", "penguin", lambda: self.penguin.matrix(refresh=True, deadline=sync_deadline)),
-            (7, "企鹅物流 物品表", "penguin", lambda: self.penguin.items(refresh=True, deadline=sync_deadline)),
-            (8, "公开招募 数据表", "prts", lambda: self.recruit.pool(refresh=True)),
-            (9, "版本日历与原图海报", "prts", _calendar_sync),
+            (6, "企鹅物流 章节表", "penguin", lambda: self.penguin.zones(refresh=True, deadline=sync_deadline)),
+            (7, "企鹅物流 掉落矩阵", "penguin", lambda: self.penguin.matrix(refresh=True, deadline=sync_deadline)),
+            (8, "企鹅物流 物品表", "penguin", lambda: self.penguin.items(refresh=True, deadline=sync_deadline)),
+            (9, "公开招募 数据表", "prts", lambda: self.recruit.pool(refresh=True)),
+            (10, "版本日历与原图海报", "prts", _calendar_sync),
         ]
         total_steps = len(parallel_steps) + 1
         step_lines: Dict[int, str] = {}
@@ -2190,7 +2259,7 @@ class ArkService:
                 elapsed = time.time() - t0
                 extra = f" · {cleanup_note[0]}" if label == "清理过期缓存资源" and cleanup_note[0] else ""
                 cal_stale = (
-                    order_idx == 9
+                    label == "版本日历与原图海报"
                     and isinstance(latest_snap[0], dict)
                     and bool(latest_snap[0].get("stale") or latest_snap[0].get("partial"))
                 )
@@ -2228,18 +2297,19 @@ class ArkService:
                     break
                 _exec_one(*it)
 
-        prts_lane = [parallel_steps[0], parallel_steps[1], parallel_steps[2], parallel_steps[8]]
+        prts_lane = [parallel_steps[0], parallel_steps[1], parallel_steps[2], parallel_steps[9]]
         yituliu_lane = [parallel_steps[3], parallel_steps[4]]
-        # 企鹅 3 个接口彼此独立且最慢，各自并发并受全局预算约束，超时不阻塞释放 _sync_lock
+        penguin_meta_lane = [parallel_steps[5], parallel_steps[6]]
+        # 企鹅矩阵/物品/元信息独立并发并受全局预算约束，超时不阻塞释放 _sync_lock
         pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ark-sync")
         try:
             futs = [
                 pool.submit(_run_lane, prts_lane),
                 pool.submit(_run_lane, yituliu_lane),
-                pool.submit(_exec_one, *parallel_steps[5]),
-                pool.submit(_exec_one, *parallel_steps[6]),
+                pool.submit(_run_lane, penguin_meta_lane),
                 pool.submit(_exec_one, *parallel_steps[7]),
-                pool.submit(_exec_one, *parallel_steps[9]),
+                pool.submit(_exec_one, *parallel_steps[8]),
+                pool.submit(_exec_one, *parallel_steps[10]),
             ]
             wait_s = max(0.05, sync_deadline - time.monotonic())
             _done, pending = _futures_wait(futs, timeout=wait_s)
