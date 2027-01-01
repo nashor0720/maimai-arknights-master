@@ -249,7 +249,7 @@ def install(*, copy_local_config: bool = False) -> int:
             shutil.rmtree(dest)
         shutil.copytree(ROOT / name, dest, ignore=_ignore)
     if keep is not None:
-        (INSTALLED / "config.toml").write_bytes(keep.encode("utf-8"))
+        # 保留原文件，避免改写换行符或覆盖安装期间的配置更新。
         print("已保留已安装目录里的 config.toml（个人设置不丢）")
     elif copy_local_config and (ROOT / "config.toml").exists():
         _copy_text(ROOT / "config.toml", INSTALLED / "config.toml")

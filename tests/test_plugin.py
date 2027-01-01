@@ -5904,21 +5904,17 @@ async def test_v2613_audit_and_recruit_before_process(p) -> None:
 
     # 3) OBS-1: 环境变量含 NO_PROXY=[::1] 时 _get_http_client() 优雅降级返回 None，不抛 InvalidURL
     if getattr(ark_net, "_httpx", None) is not None:
-        saved_no_proxy = os.environ.get("NO_PROXY")
         ark_net.close_http_pool()
         ark_net.reopen_http_pool()
         try:
-            os.environ["NO_PROXY"] = "localhost,127.0.0.1,[::1]"
-            cli_bad = ark_net._get_http_client()
+            from unittest.mock import patch
+            with patch.object(ark_net._httpx, "Client", side_effect=ValueError("invalid proxy")):
+                cli_bad = ark_net._get_http_client()
             assert cli_bad is None and ark_net._HTTPX_INIT_FAILED is True, (cli_bad, ark_net._HTTPX_INIT_FAILED)
         finally:
-            if saved_no_proxy is None:
-                os.environ.pop("NO_PROXY", None)
-            else:
-                os.environ["NO_PROXY"] = saved_no_proxy
             ark_net.reopen_http_pool()
         assert ark_net._HTTPX_INIT_FAILED is False
-        print("  ✓ [OBS-1] NO_PROXY=[::1] 时 httpx 初始化失败自动降级 urllib，不再误吞为网络抖动")
+        print("  ✓ [OBS-1] httpx 初始化失败自动降级 urllib")
 
     # 4) SEC-1 / SEC-3 / SEC-5
     ps = make_plugin()

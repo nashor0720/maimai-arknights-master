@@ -4177,7 +4177,7 @@ body {
   loadCalendar(false);
   var autoRefreshTimer = setInterval(function () {
     var modalOpen = document.getElementById("modalMask").classList.contains("open");
-    if (!pluginDisabled && !loadingCal && !refreshRunning && !syncRunning && !modalOpen && document.visibilityState !== "hidden") {
+    if (!loadingCal && !refreshRunning && !syncRunning && !modalOpen && document.visibilityState !== "hidden") {
       loadCalendar(true);
     }
   }, 60000);

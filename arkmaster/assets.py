@@ -22,7 +22,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-from PIL import Image, PngImagePlugin
+from PIL import Image
 
 from . import net
 from .render import Assets
@@ -31,12 +31,6 @@ _LOG = logging.getLogger(__name__)
 # 单张远端/磁盘素材解码像素上限（32MP 足够覆盖 4096×4096 高清精二立绘，拦住 144MP+ 异常大图）
 _MAX_ASSET_PIXELS = 32_000_000
 _MAX_ASSET_DIM = 10_000
-# 限制 PNG 文本块解压内存上限（默认 64 MiB 过高，收紧到 4 MiB 防 PNG tEXt/zTXt 炸弹）
-try:
-    if getattr(PngImagePlugin, "MAX_TEXT_MEMORY", 64 * 1024 * 1024) > 4 * 1024 * 1024:
-        PngImagePlugin.MAX_TEXT_MEMORY = 4 * 1024 * 1024
-except Exception:
-    pass
 # 限制同时进入 PIL 像素解码的线程数，避免 14 路预取同时展开多张大图造成内存尖峰
 _DECODE_SEM = threading.BoundedSemaphore(3)
 _CANON_ASSET_NAME_RE = re.compile(r"^[0-9a-f]{40}\.(?:png|webp|jpg)$")
@@ -1161,6 +1155,28 @@ def get_store(cache_dir: str | None = None) -> AssetStore:
             store = AssetStore(cache_dir)
             _ASSET_CACHE[key] = store
         return store
+
+
+_STORE_USERS: Dict[str, int] = {}
+
+
+def retain_directory(cache_dir):
+    key = _store_key(cache_dir)
+    with _STORE_LOCK:
+        _STORE_USERS[key] = _STORE_USERS.get(key, 0) + 1
+    return key
+
+
+def release_directory(key, *, retire=False):
+    with _STORE_LOCK:
+        users = _STORE_USERS.get(key, 0)
+        if users > 1:
+            _STORE_USERS[key] = users - 1
+            return
+        _STORE_USERS.pop(key, None)
+        store = _ASSET_CACHE.pop(key, None) if retire else None
+    if store is not None:
+        store.close()
 
 
 def close_all_stores() -> None:

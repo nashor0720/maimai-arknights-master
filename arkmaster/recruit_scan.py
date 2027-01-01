@@ -28,7 +28,7 @@ try:
     import numpy as np
 except ImportError:  # pragma: no cover - 缺包保护：避免顶层硬导入拖垮整个插件加载
     np = None  # type: ignore[assignment]
-from PIL import Image, ImageFilter, PngImagePlugin
+from PIL import Image, ImageFilter
 
 from . import theme as T
 from .recruit import TAGS
@@ -36,13 +36,6 @@ from .recruit import TAGS
 _LOG = logging.getLogger(__name__)
 _WARNED_NO_NUMPY = False
 
-try:
-    if getattr(PngImagePlugin, "MAX_TEXT_MEMORY", 64 * 1024 * 1024) > 4 * 1024 * 1024:
-        PngImagePlugin.MAX_TEXT_MEMORY = 4 * 1024 * 1024
-    if getattr(Image, "MAX_IMAGE_PIXELS", None) is None or Image.MAX_IMAGE_PIXELS > 32_000_000:
-        Image.MAX_IMAGE_PIXELS = 32_000_000
-except Exception:
-    pass
 
 # 截图上的文案 -> 规范标签（游戏里职业类标签带「干员」后缀）
 UI_LABELS: Dict[str, str] = {

@@ -9,7 +9,7 @@
 查干员、查敌人、算公招、找刷图关卡、看版本日历——在群里发一句话，回你一张图。
 
 [![Release](https://img.shields.io/github/v/release/nashor0720/maimai-arknights-master?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=3a7ad6)](https://github.com/nashor0720/maimai-arknights-master/releases/latest)
-[![MaiBot](https://img.shields.io/badge/MaiBot-1.4.9%20~%201.4.99-6c5ce7?style=flat-square)](https://github.com/Mai-with-u/MaiBot)
+[![MaiBot](https://img.shields.io/badge/MaiBot-1.4.9%20~%201.5.0-6c5ce7?style=flat-square)](https://github.com/Mai-with-u/MaiBot)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-2ea44f?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/github/license/nashor0720/maimai-arknights-master?style=flat-square&label=%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE)](LICENSE)
 
@@ -173,7 +173,7 @@ python -m pip install pillow numpy
 | 功能 | 说明 |
 | --- | --- |
 | **材料刷取推荐** | 基于[企鹅物流](https://penguin-stats.cn/)掉率与[一图流](https://ark.yituliu.cn/)估值计算综合效率，过滤低样本关卡，材料名写错几个字也能纠正。 |
-| **公开招募识图** | 识别截图中的标签（含已勾选的高亮标签），列出 1★ 小车（`3:50`）与 2★–6★ 全部可能组合，招募池与 PRTS 保持同步。 |
+| **公开招募识图** | 识别截图中的标签（含已勾选的高亮标签），列出 1★ 小车（`3:50`）与 2★–6★ 精选组合，招募池与 PRTS 保持同步。 |
 
 ### 版本日程与推送
 
@@ -207,13 +207,14 @@ python -m pip install pillow numpy
 | `/ark 敌人 <名称/简称>` | `/ark 敌人 奎隆` · `/ark 爱国者` | 敌人属性与机制 |
 | `/ark 刷 <材料>` | `/ark 刷 固源岩` · `/ark 掉率 异铁组` | 材料刷取推荐 |
 | `/ark 日历 [刷新]` | `/ark 日历` | 版本活动与卡池日历 |
+| `/ark 播报 重绑` | `/ark 播报 重绑` | 会话冲突时，由管理员在订阅群内重新绑定当前机器人会话 |
 | `/ark 播报 [测试]` | `/ark 播报 测试` | 查看本群提醒状态 / 立即试发 |
 | `/ark 攻略 [状态/测试]` | `/ark 攻略` · `/ark 攻略 状态` | 最新摆完挂机攻略（实验性） |
 | `/ark 状态` | — | 当前会话的群号与权限判定 |
 | `/ark 帮助` | — | 显示指令指南 |
 
 > [!NOTE]
-> `日历 刷新`、`播报 测试`、`攻略 测试` 仅限「管理员权限」中配置的管理员使用。
+> `日历 刷新`、`播报 测试`、`播报 重绑`、`攻略 测试` 仅限「管理员权限」中配置的管理员使用。
 
 ### 免前缀触发
 

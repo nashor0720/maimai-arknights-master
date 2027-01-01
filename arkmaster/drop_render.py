@@ -159,7 +159,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, Any]],
                value_ap: float, limit: int = 8) -> List[DropRow]:
-    """把 ``Penguin.best_stages`` 的原始行换算成综合效率行并按综合效率排序。"""
+    """把 ``Penguin.best_stages`` 的原始行换算成综合效率行并按目标材料每理智产出排序。"""
     value_ap = _safe_float(value_ap, 0.0)
     eff_map = {str(r.get("stage_id") or ""): r.get("efficiency") for r in stage_table if isinstance(r, dict)}
     out: List[DropRow] = []
@@ -177,7 +177,7 @@ def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, A
             cand_eff = _safe_float(raw_seff, -1.0)
             if cand_eff >= 0.0:
                 stage_eff_val = cand_eff
-        target_eff = per_run * value_ap / ap if value_ap > 0 else 0.0
+        target_eff = per_run * (value_ap if value_ap > 0 else 1.0) / ap
         ap_per_unit = _safe_float(raw.get("ap_per_unit"), ap / per_run)
         if ap_per_unit <= 0:
             ap_per_unit = ap / per_run
@@ -194,7 +194,7 @@ def build_rows(rows: Sequence[Dict[str, Any]], stage_table: Sequence[Dict[str, A
                 stage_eff=stage_eff_val,
             )
         )
-    out.sort(key=lambda r: (-(r.target_eff if value_ap else r.per_run), -r.per_run, -r.times))
+    out.sort(key=lambda r: (-r.target_eff, -r.per_run, -r.times))
     # 先截断到本次实际展示的行数，再做相对归一化，确保展示列表中最高材料效率与最高关卡综合均为 100%
     lim = max(0, _safe_int(limit, 8))
     out = out[:lim]
@@ -490,7 +490,7 @@ def _render_hero(
         d.text((kpi_x + 20 + vw + 8, kpi_y + 73), "理智 / 个", font=f_ku, fill=HERO_SUB + (255,), anchor="ls")
     else:
         d.text((kpi_x + 20, kpi_y + 42), "暂无估值", font=lib.title(22), fill=HERO_SUB + (255,), anchor="la")
-        d.text((kpi_x + 20, kpi_y + 72), "按单次掉率排序", font=lib.regular(12), fill=HERO_DIM + (255,), anchor="la")
+        d.text((kpi_x + 20, kpi_y + 72), "按每理智产出排序", font=lib.regular(12), fill=HERO_DIM + (255,), anchor="la")
 
     # 中部主信息区
     text_x = ped_x + ped_s + 22
@@ -774,11 +774,11 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
     # ---- 3. 候选关卡对比卡
     _draw_card(d, MARGIN, y, INNER_W, table_card_h)
     ty = y + CARD_PAD
-    hint = (f"共 {len(rows)} 关 · " if rows else "") + ("按材料效率降序" if value_ap > 0 else "按掉率降序（缺估值）")
+    hint = (f"共 {len(rows)} 关 · " if rows else "") + ("按材料效率降序" if value_ap > 0 else "按每理智产出降序（估值未知）")
     _card_header(d, MARGIN + CARD_PAD, ty, "候选关卡明细", accent, hint)
 
     # 卡片右上简洁图例
-    if value_ap > 0:
+    if rows:
         leg_items = (
             (GOOD, "≥85% 推荐"),
             (MID, "60–84% 可选"),
@@ -921,7 +921,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
             rel = row.target_rel
             bar_x = x_eff + 8
             bar_w = max(60, c_eff - 80)
-            if value_ap > 0:
+            if row.target_rel > 0:
                 c_l, c_r = _eff_grad(rel)
                 _gradient_bar(canvas, d, bar_x, row_mid_y - 5, bar_w, 10, rel, c_l, c_r)
                 d.text(
@@ -973,7 +973,7 @@ def render_drop(item_name: str, rows: Sequence[DropRow], *, rarity: int = 0,
     caption = (
         "注：材料效率以最优关卡为 100%，关卡综合（含副产物）以当前所列最高关卡为 100%；「副产物优」表示该关综合收益显著高于单材料效率。"
         if value_ap > 0
-        else "注：一图流暂无该材料理智估值，按单次掉率降序排列；关卡综合（含副产物）以当前所列最高关卡为 100%。"
+        else "注：一图流暂无该材料理智估值，按每理智产出降序排列；关卡综合（含副产物）以当前所列最高关卡为 100%。"
     )
     d.text(
         (hx, note_y + 18),

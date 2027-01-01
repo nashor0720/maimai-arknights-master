@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .assets import AssetStore, get_store, peek_store
+from .assets import AssetStore, get_store, peek_store, retain_directory, release_directory
 
 _LOG = logging.getLogger(__name__)
 from .bilibili import BilibiliClient, BiliVideo, format_guide_caption, match_guide_video
@@ -191,6 +191,7 @@ class ArkService:
         self._closed: bool = False
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._directory_key = retain_directory(config.cache_dir)
 
     @staticmethod
     def _card_fingerprint(obj: Any) -> str:
@@ -276,13 +277,17 @@ class ArkService:
             raise RuntimeError("ArkService 已关闭，禁止重新获取共享 AssetStore")
         return get_store(self.config.cache_dir)
 
-    def close(self, *, close_store: bool = False) -> None:
+    def close(self, *, close_store: bool = False, retire: bool = False) -> None:
         """释放自有内存缓存（PRTS / 掉落计算缓存）。
 
         默认不关闭全局共享的 ``AssetStore``（避免 ``on_config_update`` 重建 service 时
         把在途渲染或新实例绑定的共享 store 误置为 ``_closed=True``）；共享 store 的释放
         由插件卸载 / 热重载前的 ``close_all_stores()`` 统一负责。
         """
+        with self._lock:
+            directory, self._directory_key = self._directory_key, None
+        if directory is not None:
+            release_directory(directory, retire=retire)
         if close_store:
             try:
                 st = peek_store(self.config.cache_dir)
@@ -1147,7 +1152,6 @@ class ArkService:
         ):
             raise TimeoutError("企鹅物流数据源响应超时")
         min_times = self.config.min_samples
-        used_min_times = min_times
         found, raw = self.penguin.best_stages(
             item,
             limit=max(limit * 3, 12),
@@ -1155,16 +1159,6 @@ class ArkService:
             include_event=include_event,
             deadline=eff_deadline,
         )
-        if not raw and min_times > 5:
-            # 稀有材料（例如晶体电子单元）单关样本常常很少，降低门槛再试一次
-            found, raw = self.penguin.best_stages(
-                item,
-                limit=max(limit * 3, 12),
-                min_times=5,
-                include_event=include_event,
-                deadline=eff_deadline,
-            )
-            used_min_times = 5
         zone = self._zone_map(deadline=eff_deadline)
         for row in raw:
             row["zone_name"] = zone.get(row.get("zone_id", ""), "")
@@ -1176,7 +1170,7 @@ class ArkService:
             _LOG.warning("关卡综合效率表计算失败，降级仅展示目标材料效率：%s", exc)
             stage_table = []
         rows = build_rows(raw, stage_table, value_ap, limit=limit)
-        return found, rows, value_ap, used_min_times
+        return found, rows, value_ap, min_times
 
     def drop_table(
         self, item: str, limit: int = 8, include_event: Optional[bool] = None
@@ -1271,7 +1265,7 @@ class ArkService:
         top = rows[0]
         tail = f"{top.zone}·{top.code}" if top.zone else top.code
         summary = (
-            f"「{name}」综合效率第一：{tail}　理智 {top.ap_cost}"
+            f"「{name}」目标材料最省理智：{tail}　理智 {top.ap_cost}"
             f"　掉率 {top.per_run * 100:.1f}%/次（约 {top.ap_per_unit:.1f} 理智一个）"
         )
         return png, summary
@@ -1464,7 +1458,8 @@ class ArkService:
             return None, f"图片解析失败：{exc}"
         if len(tags) < 2:
             return None, "没能从这张图里认出公招标签，请发一张「公开招募」界面的完整截图。"
-        combos = recruit_render.build_combos(self.recruit, tags, limit=limit)
+        all_combos = recruit_render.build_combos(self.recruit, tags, limit=25)
+        combos = recruit_render.select_combos(all_combos, limit)
         if not combos:
             return None, f"识别到标签：{'、'.join(tags)}，但它们匹配不到任何干员。"
         assets = self.store
@@ -1479,14 +1474,15 @@ class ArkService:
             note = f"识别到 {len(tags)} 个标签 · 另有疑似低置信度词条（{'/'.join(uncertain)}），建议核对原图"
         elif len(tags) < 5:
             note = f"本次识别到 {len(tags)}/5 个标签，若截图被遮挡或过糊请核对"
-        img = recruit_render.render_recruit(tags, combos, assets=assets, note=note)
+        img = recruit_render.render_recruit(tags, combos, assets=assets, note=note, total_combos=len(all_combos))
         detail = recruit_render.to_png_bytes(img, max_width)
         top = combos[0]
         must_high = [c for c in combos if c.guarantee >= 4]
         must_robot = [c for c in combos if c.is_robot]
         if must_high:
             best_g = max(c.guarantee for c in must_high)
-            head = f"识别到 {len(tags)} 个标签，有必出组合：{'、'.join('+'.join(c.tags) for c in must_high[:3])}（{best_g}★ 起，设 9:00:00）"
+            best_tags = ["+".join(c.tags) for c in must_high if c.guarantee == best_g]
+            head = f"识别到 {len(tags)} 个标签，标签保留时：{'、'.join(best_tags[:3])}（{best_g}★ 起，设 9:00:00）"
             if must_robot:
                 head += f"；另可锁 1★ 小车：{'+'.join(must_robot[0].tags)}（设 3:50:00）"
         elif must_robot:
@@ -1508,11 +1504,12 @@ class ArkService:
             return f"图片解析失败：{exc}"
         if len(tags) < 2:
             return "没能从这张图里认出公招标签，请发一张「公开招募」界面的完整截图。"
-        combos = recruit_render.build_combos(self.recruit, tags, limit=limit)
+        all_combos = recruit_render.build_combos(self.recruit, tags, limit=25)
+        combos = recruit_render.select_combos(all_combos, limit)
         if not combos:
             return f"识别到标签：{'、'.join(tags)}，但它们匹配不到任何干员。"
-        lines = [f"公招识别标签：{'、'.join(tags)}"]
-        for c in combos[:6]:
+        lines = [f"公招识别标签：{'、'.join(tags)}（展示 {min(6, len(combos))}/{len(all_combos)} 组，须保留标签）"]
+        for c in recruit_render.select_combos(combos, 6):
             tag_s = "+".join(c.tags)
             ops_s = "、".join(op.name for op in c.matches[:5])
             if len(c.matches) > 5:
@@ -1849,7 +1846,7 @@ class ArkService:
             return {
                 "items": {},
                 "mode": mode_norm,
-                "missing": [str(x or "").strip() for x in files if str(x or "").strip()][:max_count],
+                "missing": [str(x or "").strip()[:200] for x in files if str(x or "").strip()][:max_count],
             }
 
         req: List[Tuple[str, str]] = []
@@ -1929,7 +1926,7 @@ class ArkService:
             else:
                 missing.append(fn)
 
-        return {"items": items, "mode": mode_norm, "missing": missing}
+        return {"items": items, "mode": mode_norm, "missing": [x[:200] for x in missing[:max_count]]}
 
     def cleanup_cache(
         self,
@@ -2120,12 +2117,16 @@ class ArkService:
                 c_fp, c_ts, c_bytes = self._cal_card_cache
                 if c_fp == fp and c_bytes and time.time() - c_ts <= 180.0:
                     return c_bytes, summary
-        self._calendar_assets(snap)
-        img = render_calendar(snap, assets=self.store)
         try:
-            png = calendar_png_bytes(img, max_width)
-        finally:
-            img.close()
+            self._calendar_assets(snap)
+            img = render_calendar(snap, assets=self.store)
+            try:
+                png = calendar_png_bytes(img, max_width)
+            finally:
+                img.close()
+        except Exception as exc:
+            _LOG.warning("日历图片生成失败，保留本次摘要：%s", exc)
+            return None, summary
         if fp and png:
             with self._lock:
                 self._cal_card_cache = (fp, time.time(), png)
@@ -2255,7 +2256,9 @@ class ArkService:
             t0 = time.time()
             stale_before = _source_stale(src_name)
             try:
-                fn()
+                result = fn()
+                if label == "PRTS 干员索引" and (not result or not all(isinstance(r, dict) and r.get("charId") and r.get("cn") for r in result)):
+                    raise ValueError("干员索引为空或字段不完整")
                 elapsed = time.time() - t0
                 extra = f" · {cleanup_note[0]}" if label == "清理过期缓存资源" and cleanup_note[0] else ""
                 cal_stale = (
@@ -2344,6 +2347,7 @@ class ArkService:
             self._cal_card_cache = ("", 0.0, b"")
             self._card_cache.clear()
             self._card_cache_bytes = 0
+        self.last_sync_results = tuple(step_records.values())
         if verbose:
             return "数据同步完成：\n" + "\n".join(steps)
         return "\n".join(steps)

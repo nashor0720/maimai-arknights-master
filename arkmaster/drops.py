@@ -423,14 +423,22 @@ class Penguin:
             existing = self._by_key.get(server)
             idx_ts = self._by_key_ts.get(server, 0.0)
             mat_ts = self._matrix_ts.get(server, 0.0)
-            if existing is not None and idx_ts == mat_ts and mat_ts <= now + 300.0 and now - mat_ts <= self.ttl:
+            if existing is not None and now < getattr(self, "_index_expiry", {}).get(server, float("inf")) and idx_ts == mat_ts and mat_ts <= now + 300.0 and now - mat_ts <= self.ttl:
                 return existing
         rows = self.matrix(server)
         with self._lock:
             mat_ts = self._matrix_ts.get(server, 0.0)
         idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
         now_s = time.time()
+        next_change = float("inf")
         for row in rows:
+            for field in ("start", "end"):
+                try:
+                    boundary = float(row.get(field) or 0) / 1000
+                    if now_s < boundary < next_change:
+                        next_change = boundary
+                except (TypeError, ValueError):
+                    continue
             if not self.matrix_row_active(row, now=now_s):
                 continue
             key = (row.get("stageId", ""), str(row.get("itemId", "")))
@@ -440,6 +448,8 @@ class Penguin:
         with self._lock:
             if self._matrix_ts.get(server, 0.0) == mat_ts:
                 self._by_key[server] = idx
+                self._index_expiry = getattr(self, "_index_expiry", {})
+                self._index_expiry[server] = next_change
                 self._by_key_ts[server] = mat_ts
         return idx
 
@@ -452,6 +462,11 @@ class Penguin:
         这类条目带已过期的 ``end`` 毫秒时间戳；常驻与当期生效条目 ``end`` 为 ``None`` 或晚于当前时间。
         """
         if not isinstance(row, dict):
+            return False
+        try:
+            if float(row.get("start") or 0) > (time.time() if now is None else now) * 1000:
+                return False
+        except (TypeError, ValueError):
             return False
         end_ms = row.get("end")
         if end_ms is None:
@@ -509,11 +524,9 @@ class Penguin:
         if not entry.get("exist"):
             return False
         close_ms = entry.get("closeTime")
-        if not close_ms:
-            return True
         now_ms = (now if now is not None else time.time()) * 1000
         open_ms = entry.get("openTime") or 0
-        return open_ms <= now_ms <= close_ms
+        return open_ms <= now_ms and (not close_ms or now_ms < close_ms)
 
     @classmethod
     def current_event(cls, stage: Dict[str, Any], server: str = "CN",
@@ -532,7 +545,7 @@ class Penguin:
             return False
         now_ms = (now if now is not None else time.time()) * 1000
         open_ms = entry.get("openTime") or 0
-        return open_ms <= now_ms <= close_ms
+        return open_ms <= now_ms < close_ms
 
     def usable_stages(self, server: str = "CN", *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """过滤掉不能刷的关卡（活动已关闭、伪关卡等）。"""

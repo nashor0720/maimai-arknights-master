@@ -92,7 +92,7 @@ from arkmaster.service import ArkService, ServiceConfig  # noqa: E402
 
 PLUGIN_ID = "github.arkmaster.arknights-master"
 # 与 _manifest.json 的 version 保持一致；改了配置结构（增删字段、改默认值语义）就递增它
-CONFIG_VERSION = "2.6.15"
+CONFIG_VERSION = "2.6.16"
 
 # 325 彩蛋默认回复文案
 _DEFAULT_325_REPLY = (
@@ -1296,6 +1296,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         self._last_platform = ""
         self._last_chat_id = ""
         self._served = {}
+        self._tool_pending: Dict[str, asyncio.Task] = {}
+        self._state_writer: Optional[ThreadPoolExecutor] = None
+        self._webui_refresh_attempt = 0.0
         self._suppress_reply_until = {}
         self._session_ctx = {}
         self._service_lock = threading.Lock()
@@ -1380,13 +1383,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             self._webui_refresh_state = self._idle_webui_refresh_state()
             self._webui_sync_state = self._idle_webui_sync_state()
 
+    def _close_retired(self, svc):
+        if isinstance(svc, ArkService):
+            svc.close(retire=Path(svc.config.cache_dir or ".").resolve() != Path(self._cache_dir()).resolve())
+        else:
+            svc.close()
+
     def _retire_service(self, old_svc: ArkService) -> None:
         """延迟关闭被配置更新替换的旧 ArkService，等待当时在途的线程池任务结束后再释放，避免在途请求撞上已关闭句柄。"""
         with self._inflight_lock:
             snap_futs = [cf for cf in self._inflight_futures if not cf.done()]
         if not snap_futs:
             try:
-                old_svc.close()
+                self._close_retired(old_svc)
             except Exception as exc:
                 self.ctx.logger.debug("关闭旧 ArkService 失败：%s", exc)
             return
@@ -1409,7 +1418,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         claimed = True
                 if claimed:
                     try:
-                        old_svc.close()
+                        self._close_retired(old_svc)
                     except Exception as exc:
                         self.ctx.logger.debug("延迟关闭旧 ArkService 失败：%s", exc)
 
@@ -1564,7 +1573,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         # 必须先原子置位 _unloading 再停止协程，杜绝卸载窗口内新请求拉起新协程或提交线程池任务
         with self._inflight_lock:
             self._unloading = True
+        pending_tools = tuple(self._tool_pending.values())
+        for task in pending_tools:
+            task.cancel()
+        if pending_tools:
+            await asyncio.gather(*pending_tools, return_exceptions=True)
         await self._stop_background_tasks(include_webui=True)
+        with self._inflight_lock:
+            writer, self._state_writer = self._state_writer, None
+        if writer is not None:
+            await asyncio.to_thread(writer.shutdown, wait=True)
         # 摘除交互池/后台池/WebUI 读池并快照在途 futures，彻底杜绝卸载窗口内新建泄漏线程池
         with self._inflight_lock:
             pools = [p for p in (self._executor, self._bg_executor, self._webui_executor) if p is not None]
@@ -1836,7 +1854,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         rem = deadline - time.monotonic()
         if cap is not None:
             rem = min(rem, cap)
-        return max(floor, rem)
+        return max(0.0, rem)
 
     @staticmethod
     def _warmup_runtime() -> None:
@@ -2000,16 +2018,19 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if not self._sync_active_lock.acquire(blocking=False):
             return False, "已有同步任务正在运行中，已跳过重复执行。"
         try:
-            if on_progress is None:
-                return True, self.svc.sync(verbose)
-            return True, self.svc.sync(verbose, on_progress=on_progress)
+            svc = self.svc
+            text = svc.sync(verbose) if on_progress is None else svc.sync(verbose, on_progress=on_progress)
+            records = getattr(svc, "last_sync_results", ())
+            if on_progress is None and (svc is not self.svc or any(r.get("status") != "ok" for r in records)):
+                return False, text
+            return True, text
         finally:
             self._sync_active_lock.release()
 
-    async def _auto_sync_once(self) -> None:
+    async def _auto_sync_once(self) -> bool:
         if self._sync_active_lock.locked():
             self.ctx.logger.info("已有数据同步正在运行，本轮定时同步跳过")
-            return
+            return False
         started = time.time()
         self.ctx.logger.info("后台更新明日方舟数据…")
         try:
@@ -2018,8 +2039,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 timeout=1800,
             )
             if not ran:
-                self.ctx.logger.info("后台定时同步跳过：%s", text)
-                return
+                self.ctx.logger.warning("同步未完成，将退避重试：%s", str(text)[:400])
+                return False
             try:
                 await self._run_bg(self._cache_names)
             except Exception as name_exc:
@@ -2030,11 +2051,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 time.time() - started,
                 str(text).replace("\n", " | ")[:400],
             )
+            return True
         except Exception as exc:
             self.ctx.logger.warning("后台更新失败：%s", exc)
+        return False
 
     async def _auto_sync_loop(self) -> None:
         """按配置的间隔在后台刷新数据；配置改动下一轮就生效。"""
+        started = time.time()
+        retry = 30.0
         while True:
             try:
                 cfg = cast(ArknightsConfig, self.config)
@@ -2043,24 +2068,17 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     continue
                 interval = max(1, int(cfg.sync.interval_hours)) * 3600
                 last = self._read_last_sync()
-                if last <= 0:
-                    if not cfg.sync.run_on_start:
-                        # 关闭「启动时补更」：重启后从头计时
-                        await self._write_last_sync_async(time.time())
-                        await asyncio.sleep(_AUTO_SYNC_TICK)
-                        continue
-                    wait = 0.0
-                else:
-                    wait = interval - (time.time() - last)
-                    if wait <= 0 and not cfg.sync.run_on_start and time.time() - last > interval * 2:
-                        # 停机太久且关闭了补更：不追这一次，重新计时
-                        await self._write_last_sync_async(time.time())
-                        await asyncio.sleep(_AUTO_SYNC_TICK)
-                        continue
+                if not cfg.sync.run_on_start and last <= started - interval:
+                    last = started
+                wait = interval - (time.time() - last) if last else 0.0
                 if wait > 0:
                     await asyncio.sleep(min(wait, _AUTO_SYNC_TICK))
                     continue
-                await self._auto_sync_once()
+                if await self._auto_sync_once():
+                    retry = 30.0
+                else:
+                    await asyncio.sleep(retry)
+                    retry = min(1800.0, retry * 2)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # 循环不能死
@@ -2089,18 +2107,48 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return {}
 
     def _write_json_state(self, name: str, data: Dict[str, Any]) -> None:
+        self._queue_state(name, data).result()
+
+    def _queue_state(self, name, data):
+        path = self._state_file(name)
+        payload = json.dumps(data, ensure_ascii=False)
+        with self._inflight_lock:
+            if not self._unloading and self._state_writer is None:
+                self._state_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ark-state")
+            writer = self._state_writer
+            if writer is not None:
+                return writer.submit(self._persist_state, path, payload)
+        done = Future()
+        done.set_result(self._persist_state(path, payload))
+        return done
+
+    def _persist_state(self, path, payload):
         try:
-            _atomic_write_text(
-                self._state_file(name), json.dumps(data, ensure_ascii=False)
-            )
+            _atomic_write_text(path, payload)
         except Exception as exc:
-            self.ctx.logger.warning("写入状态文件 %s 失败：%s", name, exc)
+            self.ctx.logger.warning("写入状态文件 %s 失败：%s", path.name, exc)
 
     def _load_broadcast_state(self) -> None:
         """载入「群号 → 会话号」与已播报记录（插件重载后不会重复播报）。"""
         sessions = self._read_json_state("group_sessions.json")
+        subscribed = set(self._broadcast_targets() + self._guide_targets())
+        self._routes = {
+            k: v for k, v in sessions.items()
+            if isinstance(v, str) and "|" in k and k.rsplit("|", 1)[-1] in subscribed
+        }
+        for gid in subscribed.intersection(sessions):
+            platform = self.config.broadcast.platform or "qq"
+            key = f"{platform}|{gid}"
+            # Only the unscoped host hash can prove a legacy route's platform.
+            old = sessions[gid]
+            if old == self._guess_stream(platform, gid):
+                self._routes[key] = old
+            else:
+                self._routes[key] = "pending"
+        if sessions != self._routes:
+            self._schedule_bg_json_write("group_sessions.json", self._routes)
         self._known_sessions = {
-            str(k): str(v) for k, v in sessions.items() if k and isinstance(v, str) and v
+            k.rsplit("|", 1)[-1]: v for k, v in self._routes.items() if v and v != "pending"
         }
         state = self._read_json_state("broadcast_state.json").get("announced")
         announced: Dict[str, float] = {}
@@ -2119,41 +2167,30 @@ class ArknightsMasterPlugin(MaiBotPlugin):
 
     async def _write_json_state_async(self, name: str, data: Dict[str, Any]) -> None:
         """在后台线程池中异步原子落盘，不阻塞事件循环且返回时保证已落盘。"""
-        try:
-            await self._run_bg(self._write_json_state, name, data)
-        except asyncio.CancelledError:
-            self._schedule_bg_json_write(name, data)
-            raise
-        except RuntimeError:
-            self._write_json_state(name, data)
+        await asyncio.shield(asyncio.wrap_future(self._queue_state(name, data)))
 
     def _schedule_bg_json_write(self, name: str, data: Dict[str, Any]) -> None:
-        """若在运行态事件循环内调用则下放后台线程池异步落盘，避免阻塞事件循环。"""
-        with self._inflight_lock:
-            if not self._unloading and self._bg_executor is not None:
-                try:
-                    cf = self._bg_executor.submit(self._write_json_state, name, data)
-                    self._inflight_futures.add(cf)
+        self._queue_state(name, data)
 
-                    def _done(fut: Future[Any]) -> None:
-                        with self._inflight_lock:
-                            self._inflight_futures.discard(fut)
-
-                    cf.add_done_callback(_done)
-                    return
-                except RuntimeError:
-                    pass
-        self._write_json_state(name, data)
-
-    def _remember_session(self, chat_id: str, stream_id: str) -> None:
+    def _remember_session(self, chat_id: str, stream_id: str, platform: str = "qq") -> None:
         """记住「群号 → 会话号」，主动播报时才有地方发（内存即时生效、写盘下放后台线程池）。"""
-        if not chat_id or not stream_id:
+        if not chat_id or not stream_id or not platform:
             return
-        if self._known_sessions.get(chat_id) == stream_id:
+        if chat_id not in self._broadcast_targets() + self._guide_targets():
             return
-        updated = {**self._known_sessions, chat_id: stream_id}
-        self._known_sessions = updated
-        self._schedule_bg_json_write("group_sessions.json", updated)
+        key = f"{platform or 'qq'}|{chat_id}"
+        routes = getattr(self, "_routes", {})
+        if routes.get(key) in (stream_id, ""):
+            return
+        if key in routes and routes[key] != "pending":
+            self.ctx.logger.warning("同平台群会话有多个账号或作用域，暂停主动投递，请核实群配置")
+            stream_id = ""
+        self._set_route(key, stream_id)
+
+    def _set_route(self, key: str, stream_id: str) -> None:
+        self._routes = {**getattr(self, "_routes", {}), key: stream_id}
+        self._known_sessions = {k.rsplit("|", 1)[-1]: v for k, v in self._routes.items() if v and v != "pending"}
+        self._schedule_bg_json_write("group_sessions.json", self._routes)
 
     @staticmethod
     def _guess_stream(platform: str, group_id: str) -> str:
@@ -2162,6 +2199,12 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def _group_stream(self, group_id: str, platform: str) -> str:
+        routes = getattr(self, "_routes", {})
+        key = f"{platform or 'qq'}|{group_id}"
+        if key in routes:
+            return "" if routes[key] == "pending" else routes[key]
+        if any(k.endswith("|" + group_id) for k in routes):
+            return ""
         return self._known_sessions.get(group_id) or self._guess_stream(platform, group_id)
 
     def _broadcast_targets(self) -> List[str]:
@@ -2843,6 +2886,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             targets = [
                 (gid, self._group_stream(gid, cfg.broadcast.platform)) for gid in self._broadcast_targets()
             ]
+        targets = [(gid, sid) for gid, sid in targets if sid]
         if not targets:
             return []
         runner = self._run if force else self._run_bg
@@ -3041,6 +3085,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         cfg = cast(ArknightsConfig, self.config)
         targets = self._broadcast_targets()
         lines = ["【活动提醒播报】"]
+        key = f"{cfg.broadcast.platform or 'qq'}|{chat_id}"
+        if is_group and getattr(self, "_routes", {}).get(key) == "":
+            lines.append("本群会话冲突，主动推送已暂停。请管理员确认机器人账号后在本群发送 /ark 播报 重绑。")
         if not cfg.broadcast.enabled:
             lines.append("状态：已关闭（插件设置 → 活动提醒播报 → 开启）")
         elif not targets:
@@ -3366,9 +3413,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return summary
 
         targets = [(gid, self._group_stream(gid, cfg.broadcast.platform)) for gid in gids]
+        targets = [(gid, sid) for gid, sid in targets if sid]
+        remaining = {sid: max(1, int(cfg.guide.max_push_per_round)) for _, sid in targets}
         target_streams = [s for _, s in targets]
         inc_kw, exc_kw = self._guide_keywords()
-        max_push = max(1, int(cfg.guide.max_push_per_round))
         pre_open_sec = max(0, int(cfg.guide.pre_open_minutes)) * 60
         png_cache: Dict[Any, Optional[bytes]] = {}
         caption_cache: Dict[Any, str] = {}
@@ -3437,7 +3485,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         if self._guide_backoff.get(stream, (0, 0.0))[1] > stamp:
                             continue
                         with self._guide_state_lock:
-                            todo = [v for v in matched if f"{v.bvid}@{stream}" not in self._guide_sent][:max_push]
+                            todo = [v for v in matched if f"{v.bvid}@{stream}" not in self._guide_sent][:remaining[stream]]
                         for idx, vid in enumerate(todo):
                             if idx > 0:
                                 await asyncio.sleep(1.5)
@@ -3450,6 +3498,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                                 background=True,
                             )
                             if ok:
+                                remaining[stream] -= 1
                                 self._guide_backoff.pop(stream, None)
                                 with self._guide_state_lock:
                                     self._guide_sent[f"{vid.bvid}@{stream}"] = stamp
@@ -3558,8 +3607,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                                     self._guide_done[f"{w_key}@{mid}@{stream}"] = stamp
                                 state_dirty = True
                             continue
-                        todo = unsent[:max_push]
-                        has_backlog = len(unsent) > max_push
+                        todo = unsent[:remaining[stream]]
+                        has_backlog = len(unsent) > len(todo)
                         stream_sent = 0
                         stream_failed = False
                         for idx, vid in enumerate(todo):
@@ -3574,6 +3623,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                                 background=True,
                             )
                             if ok:
+                                remaining[stream] -= 1
                                 self._guide_backoff.pop(stream, None)
                                 with self._guide_state_lock:
                                     self._guide_sent[f"{vid.bvid}@{stream}"] = stamp
@@ -4312,7 +4362,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     except Exception:
                         fuzzy_enemy = None
                     if fuzzy_enemy:
-                        return await self._answer("enemy", {"name": fuzzy_enemy})
+                        return await asyncio.wait_for(self._answer("enemy", {"name": fuzzy_enemy}), self._rem_budget(deadline))
                 if params.get("quiet"):
                     # 自然语言问的、又查不到：静默，绝不回「没找到干员…」
                     return "", None
@@ -4610,26 +4660,35 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 rem_cd = self._check_cmd_cooldown("cmd:calendar:refresh", self._CMD_REFRESH_COOLDOWN)
                 if rem_cd > 0:
                     return f"日历刷新冷却中，请 {rem_cd} 秒后再试。", None
+            deadline = params.get("_deadline", time.monotonic() + 85)
             image = None
             summary = ""
             if cfg.render.send_image:
                 try:
                     image, summary = await asyncio.wait_for(
                         self._run(self.svc.calendar_card, cfg.render.max_width, refresh),
-                        timeout=min(75.0, max(30.0, cfg.render.timeout_sec * 2)),
+                        timeout=self._rem_budget(deadline, cap=70.0),
                     )
                 except Exception as exc:
                     self.ctx.logger.warning("版本日历渲染失败：%s", exc)
                 if image:
-                    return "", image
+                    return summary, image
                 if not cfg.render.text_fallback:
                     return "版本日历卡片渲染失败，请稍后再试。", None
             if summary:
                 return summary, None
+            if self._rem_budget(deadline) <= 0:
+                return "版本日历查询超时，请稍后再试。", None
             try:
+                svc = self.svc
+                def read_summary():
+                    if refresh and not cfg.render.send_image:
+                        return svc.calendar_summary(svc.calendar_snapshot(True))
+                    return svc.calendar_summary()
+
                 summary = await asyncio.wait_for(
-                    self._run(self.svc.calendar_summary),
-                    timeout=25.0,
+                    self._run(read_summary),
+                    timeout=self._rem_budget(deadline, cap=20.0),
                 )
             except Exception as exc:
                 self.ctx.logger.warning("版本日历摘要失败：%s", exc)
@@ -4638,6 +4697,18 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if kind == "broadcast":
             req_ctx = params.get("_ctx") or {}
             user_id = str(req_ctx.get("user_id") or params.get("user_id") or "").strip()
+            if params.get("action") == "rebind":
+                if not self._is_admin(str(req_ctx.get("user_id") or "").strip()):
+                    return "仅限插件管理员重绑本群推送会话。", None
+                gid = str(req_ctx.get("chat_id") or "").strip()
+                platform = req_ctx.get("platform")
+                stream = str(req_ctx.get("stream_id") or "").strip()
+                if (not req_ctx.get("is_group") or not stream or not gid
+                        or platform != (self.config.broadcast.platform or "qq")
+                        or gid not in self._broadcast_targets() + self._guide_targets()):
+                    return "请在已订阅活动或攻略推送的目标平台群聊中操作。", None
+                self._set_route(f"{platform}|{gid}", stream)
+                return "已重新绑定本群推送会话。若有多个机器人账号，请确保仅一个账号接收本群消息。", None
             if params.get("action") == "test":
                 if not self._is_admin(user_id):
                     return "「/ark 播报 测试」仅限管理员使用；查看播报状态请发送「/ark 播报」。", None
@@ -4813,7 +4884,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "▸ 当前会话",
                 scene_line,
                 f"  触发账号：{user_id or '未知'}" + ("（管理员）" if is_adm else ""),
-                f"  会话号：{stream_id or '未知'}",
+                f"  会话号：{stream_id if is_adm else '已隐藏'}",
                 "",
                 "▸ 访问与触发策略",
                 f"  名单模式：{mode_label}（{pass_txt}）",
@@ -4845,6 +4916,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if image and stream_id:
             ok = await self._send_image(image, stream_id, started_at=started_at)
             if ok:
+                kwargs["_image_sent"] = True
                 return True
             if text and cfg.render.text_fallback:
                 return await self._send_text_delayed(text, stream_id, started_at=started_at)
@@ -4983,6 +5055,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         name="arknights_recruit_image_handler",
         description="在入站消息预处理前识别公开招募界面截图并出图（兼容 MaiBot 1.4.10+）",
         mode=HookMode.BLOCKING,
+        timeout_ms=95000,
     )
     async def handle_recruit_before_process(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
         """MaiBot 1.4.10+ 中 ``after_process`` 默认剥离 ``binary_data_base64``，
@@ -5012,7 +5085,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         _platform, is_group, chat_id = self._chat_context(message, known_sessions=self._known_sessions)
         unknown_scope = bool(not is_group and not chat_id and not user_id and stream_id)
         if is_group and chat_id and stream_id:
-            self._remember_session(chat_id, stream_id)
+            self._remember_session(chat_id, stream_id, _platform)
         msg_id = str(
             message.get("message_id") or message.get("msg_id")
             or msg_info.get("message_id") or ""
@@ -5042,6 +5115,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         timeout_ms=95000,
     )
     async def handle_command(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        kwargs["_deadline"] = time.monotonic() + 88.0
         message = kwargs.get("message", {})
         if not isinstance(message, dict) or message.get("is_notify"):
             return None
@@ -5106,7 +5180,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 self._session_ctx = kept
         if is_group and chat_id and stream_id:
             # 记下群会话号：活动提醒要靠它才能主动推送到该群
-            self._remember_session(chat_id, stream_id)
+            self._remember_session(chat_id, stream_id, platform)
 
         # -1) 关键词固定回复：优先级最高，命中即延迟回复并中止
         if text:
@@ -5298,6 +5372,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         cfg = cast(ArknightsConfig, self.config)
         if not cfg.basic.scan_recruit_image:
             return False
+        if msg_id:
+            msg_id = json.dumps([self._chat_context(message)[0], stream_id, chat_id, msg_id])
         if msg_id and self._was_recruit_scanned(msg_id):
             return False
         raw_segs = message.get("raw_message")
@@ -5408,11 +5484,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 )
             except Exception as exc:
                 self.ctx.logger.warning("公招纯文本识别失败：%s", exc)
-                await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
-                return True
-            if text_out:
-                await self._send_text_delayed(text_out, stream_id)
-            return True
+                return await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
+            return bool(text_out and await self._send_text_delayed(text_out, stream_id))
 
         try:
             data, head = await asyncio.wait_for(
@@ -5421,8 +5494,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             )
         except asyncio.TimeoutError:
             self.ctx.logger.warning("公招识图渲染超时")
-            await self._send_text_delayed("公招截图识别超时了，稍后再试一次。", stream_id)
-            return True
+            return await self._send_text_delayed("公招截图识别超时了，稍后再试一次。", stream_id)
         except Exception as exc:
             self.ctx.logger.error("公招识图失败：%s", exc)
             if cfg.render.text_fallback and hasattr(self.svc, "recruit_scan_summary"):
@@ -5432,12 +5504,10 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                         timeout=max(15.0, float(cfg.render.timeout_sec)),
                     )
                     if fb_text:
-                        await self._send_text_delayed(fb_text, stream_id)
-                        return True
+                        return await self._send_text_delayed(fb_text, stream_id)
                 except Exception as fb_exc:
                     self.ctx.logger.debug("公招识图纯文本降级失败：%s", fb_exc)
-            await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
-            return True
+            return await self._send_text_delayed("这张公招截图没算出来，稍后再试一次。", stream_id)
 
         sent = False
         if data:
@@ -5501,29 +5571,47 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         cfg = cast(ArknightsConfig, self.config)
         req_ctx = params.get("_ctx") or {}
         params.setdefault("user_id", str(req_ctx.get("user_id") or ""))
+        params["_round"] = self._round_id(kwargs)
+        if kind == "drop":
+            params.setdefault("include_event", cfg.data.include_event_stages)
         if cfg.basic.log_queries:
             self.ctx.logger.info("指令查询 kind=%s params=%s", kind, self._sanitize_params_for_log(params))
         try:
-            answer, image = await self._answer(kind, params)
+            deadline = kwargs.get("_deadline", started_at + 88)
+            params["_deadline"] = deadline
+            answer, image = await asyncio.wait_for(self._answer(kind, params), self._rem_budget(deadline))
         except Exception as exc:
             self.ctx.logger.error("查询失败 kind=%s: %s", kind, exc)
             if not params.get("quiet"):
-                await self._send_text_delayed(
+                return await self._send_text_delayed(
                     "查询暂时失败了（可能是数据源网络波动），请稍后再试。",
                     stream_id,
                     started_at=started_at,
                 )
-                # 已发出错误提示文案，返回 True 阻止自然语言路径继续进 LLM 产生双重回复
-                return True
             return False
         if not answer and not image:
             return False
+        kwargs.pop("_image_sent", None)
         sent_ok = await self._reply(kwargs, answer, image, started_at=started_at)
-        if sent_ok:
+        if sent_ok and kwargs.get("_image_sent"):
             self._mark_served(kind, params, stream_id)
         return sent_ok
 
     # ------------------------------------------------------------ 去重
+    @staticmethod
+    def _round_id(kwargs):
+        message = kwargs.get("message") or {}
+        if not isinstance(message, dict):
+            message = {}
+        info = message.get("message_info") or {}
+        mid = (kwargs.get("message_id") or message.get("message_id") or message.get("msg_id")
+               or (info.get("message_id") if isinstance(info, dict) else ""))
+        if mid:
+            return f"msg:{mid}"
+        # MaiBot 1.5 工具上下文通常只有发言人和会话号。
+        uid = str(kwargs.get("user_id") or "").strip()
+        return f"user:{uid}" if uid else ""
+
     @staticmethod
     def _dedupe_key(kind: str, params: Dict[str, Any], stream_id: str) -> str:
         raw = (
@@ -5536,7 +5624,14 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             or params.get("target")
             or ""
         )
-        return f"{stream_id}|{kind}|{str(raw).strip().lower()}"
+        extra = ""
+        if kind == "drop":
+            try:
+                limit = max(1, min(20, int(float(params.get("limit") or 8))))
+            except (ValueError, TypeError, OverflowError):
+                limit = 8
+            extra = f"|{limit}|{params.get('include_event', '')}"
+        return f"{stream_id}|{kind}|{str(raw).strip().lower()}{extra}|{params.get('_round', '')}"
 
     def _mark_served(self, kind: str, params: Dict[str, Any], stream_id: str) -> None:
         """记录「这条查询刚刚已经由插件发过了」。"""
@@ -5609,7 +5704,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if lowered.startswith("播报") or lowered.startswith("提醒"):
             rest = body[2:].strip().lower()
             action = "test" if rest.startswith("测试") or rest.startswith("试") else "status"
-            return "broadcast", {"action": action}
+            return "broadcast", {"action": "rebind" if rest == "重绑" else action}
         m_guide = re.match(r"^(?:摆完挂机|b站攻略|视频攻略|攻略|作业)\s*(.*)$", body, re.I)
         if m_guide:
             rest = (m_guide.group(1) or "").strip().lower()
@@ -6076,8 +6171,28 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if blocked:
             return blocked
         stream_id = self._resolve_stream(kwargs)
+        params = {"name": name}
+        params["_round"] = self._round_id(kwargs)
+        key = self._dedupe_key("operator", params, stream_id)
+        return await self._share_tool(key, lambda: self._operator_result(name, stream_id, started_at, params))
+
+    async def _share_tool(self, key, run):
+        if self._unloading:
+            raise asyncio.CancelledError
+        task = self._tool_pending.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(run())
+            self._tool_pending[key] = task
+            def forget(finished):
+                if self._tool_pending.get(key) is finished:
+                    self._tool_pending.pop(key, None)
+
+            task.add_done_callback(forget)
+        return await asyncio.shield(task)
+
+    async def _operator_result(self, name, stream_id, started_at, params):
         # 同一条消息里的前缀指令已经发过卡片时，这里不再重复发图
-        if stream_id and self._already_served("operator", {"name": name}, stream_id):
+        if stream_id and self._already_served("operator", params, stream_id):
             self._suppress_followup_reply(stream_id)
             self.ctx.logger.info("跳过重复发图：干员 %s 刚刚已由前缀指令发出", name)
             return {
@@ -6088,7 +6203,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         try:
             text, image = await self._answer("operator", {"name": name})
         except Exception as exc:
-            self.ctx.logger.error("工具查询失败 name=%s: %s", name, exc)
+            self.ctx.logger.error("工具查询失败（%s）", type(exc).__name__)
             return {
                 "name": "arknights_operator_values",
                 "content": f"查询「{name}」失败，请直接告诉用户稍后再试，不要猜测数据。",
@@ -6098,7 +6213,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 # 先等实际发送结果再写去重标记，避免发图失败时误拦后续 8 秒内的正常重试
                 sent = await self._send_image(image, stream_id, started_at=started_at)
                 if sent:
-                    self._mark_served("operator", {"name": name}, stream_id)
+                    self._mark_served("operator", params, stream_id)
                     self._suppress_followup_reply(stream_id)
                     return {
                         "name": "arknights_operator_values",
@@ -6132,7 +6247,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="limit",
                 param_type=ToolParamType.INTEGER,
-                description="返回几条关卡推荐，默认 5",
+                description="返回几条关卡推荐，默认 8",
                 required=False,
             ),
         ],
@@ -6143,8 +6258,15 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if blocked:
             return blocked
         stream_id = self._resolve_stream(kwargs)
+        params = {"item": item, "limit": limit}
+        params["_round"] = self._round_id(kwargs)
+        params["include_event"] = self.config.data.include_event_stages
+        key = self._dedupe_key("drop", params, stream_id)
+        return await self._share_tool(key, lambda: self._drop_result(item, limit, stream_id, started_at, params))
+
+    async def _drop_result(self, item, limit, stream_id, started_at, params):
         # 与 tool_operator 对齐：去重检查放在渲染之前，避免并发调用重复发图
-        if stream_id and self._already_served("drop", {"item": item}, stream_id):
+        if stream_id and self._already_served("drop", params, stream_id):
             self._suppress_followup_reply(stream_id)
             return {
                 "name": "arknights_material_drop",
@@ -6152,9 +6274,9 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "content": f"「{item}」的刷取推荐图刚刚已经发在聊天里了；本轮已完成，严禁调用 reply，请直接调用 wait 结束本轮。",
             }
         try:
-            text, image = await self._answer("drop", {"item": item, "limit": limit})
+            text, image = await self._answer("drop", params)
         except Exception as exc:
-            self.ctx.logger.error("工具掉率查询失败 item=%s: %s", item, exc)
+            self.ctx.logger.error("工具掉率查询失败（%s）", type(exc).__name__)
             return {
                 "name": "arknights_material_drop",
                 "content": f"查询「{item}」掉率失败，请直接告诉用户稍后再试，不要猜测数据。",
@@ -6162,7 +6284,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if image:
             sent = await self._send_image(image, stream_id, started_at=started_at) if stream_id else False
             if sent:
-                self._mark_served("drop", {"item": item}, stream_id)
+                self._mark_served("drop", params, stream_id)
                 self._suppress_followup_reply(stream_id)
                 return {
                     "name": "arknights_material_drop",
@@ -6230,12 +6352,16 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "error": "",
             }
 
+        self._webui_refresh_attempt = time.time()
+
         async def _worker() -> None:
             try:
                 snap = await asyncio.wait_for(
                     self._run_bg(self.svc.calendar_snapshot, True),
                     timeout=60.0,
                 )
+                if not snap or snap.get("stale") or snap.get("partial"):
+                    raise RuntimeError("数据源不完整或沿用旧缓存，请稍后重试")
                 if isinstance(snap, dict):
                     try:
                         await asyncio.wait_for(
@@ -6405,7 +6531,8 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                     # 本轮已被超时/取消/新一轮同步取代：迟到的结果绝不覆盖现有状态
                     self.ctx.logger.info("WebUI 同步结果已过期（世代 %s≠%s），丢弃", my_gen, stale_gen)
                     return
-                await self._write_last_sync_async(fin)
+                if not has_issue:
+                    await self._write_last_sync_async(fin)
                 self.ctx.logger.info(
                     "WebUI 手动全量同步完成（%.1fs）：%s",
                     fin - t0,
@@ -6696,7 +6823,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
         if refresh_flag:
             in_progress = bool(self._webui_refresh_task is not None and not self._webui_refresh_task.done())
             with self._webui_state_lock:
-                last_ok = self._webui_refresh_last_ok
+                last_ok = max(self._webui_refresh_last_ok, self._webui_refresh_attempt)
             if not in_progress and last_ok > 0.0:
                 rem_cd = self._WEBUI_REFRESH_COOLDOWN - (time.time() - last_ok)
                 if rem_cd > 0.0:
@@ -6729,7 +6856,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             }
         in_progress = bool(self._webui_refresh_task is not None and not self._webui_refresh_task.done())
         with self._webui_state_lock:
-            last_ok = self._webui_refresh_last_ok
+            last_ok = max(self._webui_refresh_last_ok, self._webui_refresh_attempt)
         if not in_progress and last_ok > 0.0:
             rem_cd = self._WEBUI_REFRESH_COOLDOWN - (time.time() - last_ok)
             if rem_cd > 0.0:
@@ -6767,7 +6894,7 @@ class ArknightsMasterPlugin(MaiBotPlugin):
                 "status": status,
             }
         data = await self._api_calendar_with_deadline(refresh=False, deadline=deadline)
-        if data.get("degraded") or (not data.get("updated") and not data.get("loading")):
+        if data.get("stale") or data.get("partial") or data.get("degraded") or (not data.get("updated") and not data.get("loading")):
             return {
                 "done": True,
                 "running": False,
@@ -6863,18 +6990,22 @@ class ArknightsMasterPlugin(MaiBotPlugin):
             return {"items": {}, "mode": mode_norm, "missing": []}
         if self._webui_media_sem is None:
             self._webui_media_sem = asyncio.Semaphore(2)
-        try:
+        deadline = time.monotonic() + 8.5
+
+        async def fetch():
             async with self._webui_media_sem:
                 return await asyncio.wait_for(
                     self._run_webui(
                         lambda: self.svc.calendar_media_batch(
                             raw_list,
                             mode=mode_norm,
-                            timeout=6.5,
+                            timeout=self._rem_budget(deadline, cap=6.5),
                         )
                     ),
-                    timeout=8.5,
+                    timeout=self._rem_budget(deadline),
                 )
+        try:
+            return await asyncio.wait_for(fetch(), self._rem_budget(deadline))
         except Exception as exc:
             self.ctx.logger.warning("WebUI 高清海报拉取失败 mode=%s: %s", mode_norm, exc)
             safe_missing = [s[:120] for s in raw_list[:12]]

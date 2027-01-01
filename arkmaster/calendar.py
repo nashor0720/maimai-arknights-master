@@ -2771,7 +2771,7 @@ class Calendar:
         out: List[Dict[str, Any]] = []
         acts = self.activities(now)
         for item in acts:
-            if item.permanent or item.is_maintenance or not wanted(item.end):
+            if (item.start and item.start > now) or item.permanent or item.is_maintenance or not wanted(item.end):
                 continue
             row = item.to_dict(now)
             row["type"] = "activity"
@@ -2785,7 +2785,7 @@ class Calendar:
         except Exception:
             bans = []
         for banner in bans:
-            if banner.permanent or banner.is_maintenance or not wanted(banner.end):
+            if (banner.start and banner.start > now) or banner.permanent or banner.is_maintenance or not wanted(banner.end):
                 continue
             row = banner.to_dict(now)
             row["type"] = "banner"

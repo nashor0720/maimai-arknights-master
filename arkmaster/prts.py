@@ -997,6 +997,7 @@ class Prts:
                     return hit
             rows: List[Dict[str, Any]] = []
             complete = False
+            stale_before = self.thread_stale_hits()
             try:
                 rows, complete = self._cargo_paginated(
                     "chara",
@@ -1007,7 +1008,11 @@ class Prts:
                     max_pages=10,
                     refresh=True,
                 )
+                if (self.thread_stale_hits() != stale_before or not complete or not rows
+                        or not all(isinstance(r, dict) and r.get("charId") and r.get("cn") for r in rows)):
+                    raise RuntimeError("干员分页不完整或已过期")
             except Exception as exc:
+                rows, complete = [], False
                 stale = self._cache_read(paged_key, allow_stale=True)
                 if isinstance(stale, list) and stale:
                     self._mark_stale()
@@ -1020,6 +1025,8 @@ class Prts:
                         if legacy_rows:
                             self._mark_stale()
                             rows = legacy_rows
+                if not rows:
+                    self._mark_stale()
             if complete and rows:
                 self._cache_write(paged_key, rows)
             with self._lock:

@@ -114,8 +114,17 @@ def build_combos(recruit: Recruit, tags: Sequence[str], limit: int = 12) -> List
             matches.sort(key=lambda o: (-o.rarity, o.name))
             combos.append(Combo(tuple(picked), matches))
     combos.sort(key=lambda c: (-_combo_tier(c), -c.best, len(c.matches), -len(c.tags)))
+    return select_combos(combos, limit)
+
+
+def select_combos(combos: Sequence[Combo], limit: int) -> List[Combo]:
     lim = max(0, int(limit))
-    return combos[:lim]
+    selected = list(combos[:lim])
+    if lim >= 2 and not any(c.is_robot for c in selected):
+        robot = next((c for c in combos[lim:] if c.is_robot), None)
+        if robot:
+            selected[-1] = robot
+    return selected
 
 
 # --------------------------------------------------------------------- 辅助
@@ -240,7 +249,7 @@ def _render_hero(tags: Sequence[str], accent: Color) -> Image.Image:
 
 
 def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
-                   assets=None, note: str = "") -> Image.Image:
+                   assets=None, note: str = "", total_combos: int = 0) -> Image.Image:
     """画出公开招募可能性卡片（统一罗德岛战术档案风）。"""
     lib = T.fonts()
     f_chip_s = lib.get(15, 600)
@@ -298,7 +307,7 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
             label = f"必出 {best_g}★"
             stars_disp = "★" * best_g
             dur = "建议时长 9:00:00"
-            line1 = "必出高星组合：" + "  、  ".join("+".join(c.tags) for c in must_high[:3])
+            line1 = "保留标签时：" + "  、  ".join(["+".join(c.tags) for c in must_high if c.guarantee == best_g][:3])
             if must_robot:
                 line1 += f"（另有小车 3:50：{'+'.join(must_robot[0].tags)}）"
         elif must_robot:
@@ -389,7 +398,7 @@ def render_recruit(tags: Sequence[str], combos: Sequence[Combo],
     d.rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + table_card_h), radius=RADIUS,
                         fill=CARD_BG, outline=CARD_BORDER, width=1)
     ty = y + CARD_PAD
-    ty += _card_header(d, MARGIN + CARD_PAD, ty, "标签组合明细", accent, "按保底星级与最高可出星级排序")
+    ty += _card_header(d, MARGIN + CARD_PAD, ty, f"标签组合 · {len(combos_vis)}/{total_combos or len(combos)} 组", accent, "按保底星级与最高可出星级排序")
 
     hx = MARGIN + CARD_PAD
     d.rounded_rectangle((hx - 6, ty, WIDTH - MARGIN - CARD_PAD + 6, ty + 30), radius=8, fill=SUB_BG)

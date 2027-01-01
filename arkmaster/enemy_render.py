@@ -120,6 +120,7 @@ def _draw_pill(
     h: int = 24,
     outline: Optional[Color] = None,
 ) -> float:
+    text = " ".join(text.splitlines())
     tw = font.getlength(text)
     w = tw + px * 2
     draw.rounded_rectangle(
@@ -144,6 +145,7 @@ def _draw_pill_right(
     px: int = 10,
     h: int = 24,
 ) -> float:
+    text = " ".join(text.splitlines())
     tw = font.getlength(text)
     w = tw + px * 2
     left = x_right - w
@@ -294,16 +296,18 @@ def _render_hero(enemy: Enemy, assets) -> Image.Image:
     name_max_w = max(220, content_max_w - (av_size + 18))
     name_size = 34
     f_name = T.fonts().title(name_size)
-    while name_size > 20 and f_name.getlength(enemy.name) > name_max_w:
+    name = " ".join(enemy.name.splitlines())
+    while name_size > 20 and f_name.getlength(name) > name_max_w:
         name_size -= 2
         f_name = T.fonts().title(name_size)
-    d.text((tx, ty + 34), ellipsize(enemy.name, f_name, name_max_w), font=f_name, fill=HERO_TEXT + (255,), anchor="la")
+    d.text((tx, ty + 34), ellipsize(name, f_name, name_max_w), font=f_name, fill=HERO_TEXT + (255,), anchor="la")
 
     # 种族 / 伤害类型 / 攻击方式 / 行动方式 胶囊
     pills = [p for p in (enemy.race, enemy.damage_type, enemy.attack_type, enemy.motion) if p]
     px_cur = float(tx)
     py_cur = ty + 34 + name_size + 12
     for p in pills:
+        p = " ".join(p.splitlines())
         pw = f_meta.getlength(p) + 20
         if px_cur + pw > tx + name_max_w + 10:
             break
